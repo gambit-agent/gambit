@@ -156,8 +156,9 @@ test "what every agent is told is kept once" {
             let config = AgentConfig { agent_prompt: "guide", review_prompt: "review", system_prompt: "main", ..plain.config.clone() }
             board.add(task(id, "", false), Work.Agent(AgentWork { config, ..plain.clone() }))
         }
-        let kept = board.state.with { mut state => state.entries.map { entry => if entry.work is .Agent(agent) { agent.config.agent_prompt.len() + agent.config.system_prompt.len() } else { 9 } } }
-        assert kept == [0, 0]
+        // Both have the same settings, which the board keeps once and without the long texts.
+        let kept = board.state.with { mut state => state.kits.map { kit => kit.config.agent_prompt.len() + kit.config.review_prompt.len() + kit.config.system_prompt.len() } }
+        assert kept == [0]
         let .Some((_, .Agent(found))) = board.work_of(2) else { assert false; return }
         assert found.config.agent_prompt == "guide" && found.config.review_prompt == "review"
     })
@@ -352,4 +353,370 @@ test "places for reviews are taken together or not at all, and given up when it 
         board.give_reviews(2)
         assert board.take_reviews(REVIEWS_AT_ONCE, { => false }) && !board.take_reviews(1, { => true })
     })
+}
+
+test "what all agents share is kept once, and one that begins gets it back" {
+    let ran = with_board({ board =>
+        let hooks = gambit.hooks.Hooks {}
+        hooks.put_env(["A=1"])
+        let config = AgentConfig { workspace: gambit.tools.Workspace { root: "/w" }, model: "m", agent_prompt: "guide", review_prompt: "review", git: gambit.sandbox.Git { program: "git2", variables: [("A", "1")] }, hooks }
+        for id in ["a", "b"] {
+            let task = Task { id: id.clone(), kind: .Agent, title: id.clone(), status: .Waiting, background: true, session: "s" }
+            board.add(task, Work.Agent(AgentWork { role: gambit.roles.built_in()[0].clone(), prompt: "p", first: "p", isolated: false, config: config.clone() }))
+        }
+        // On the board an agent has neither the long texts nor the user's environment.
+        let .Some(found) = board.assignment(1) else { assert false; return }
+        let .Some(.Agent(kept)) = found.work else { assert false; return }
+        assert found.task.id == "a" && found.commons.guide == "guide" && found.commons.variables == [("A", "1")]
+        assert kept.config.agent_prompt.is_empty() && kept.config.review_prompt.is_empty() && kept.config.git.variables.is_empty()
+        assert kept.config.hooks == gambit.hooks.Hooks {} && kept.config.git.program == "git2"
+        let .Some((_, .Agent(whole))) = board.work_of(2) else { assert false; return }
+        assert whole.config == config
+        // An agent that begins gets what it needs of it: no environment for hooks that run in a shell.
+        let commons = board.commons(kept)
+        assert commons.guide == "guide" && commons.variables == [("A", "1")] && commons.env.is_empty()
+        let direct = gambit.hooks.Hooks { list: [gambit.hooks.Hook { event: "Stop", command: "c", args: .Some([]), limit_ns: 1, source: "f" }] }
+        let reviewer = AgentWork { role: gambit.roles.Role { name: "reviewer", ..kept.role.clone() }, config: AgentConfig { hooks: direct, ..kept.config.clone() }, ..kept.clone() }
+        assert board.commons(reviewer).guide == "review" && board.commons(reviewer).env == ["A=1"]
+        // One without them, such as the agent of an agent, changes nothing of what is kept.
+        let task = Task { id: "c", kind: .Agent, title: "c", status: .Waiting, background: true, session: "s" }
+        board.add(task, Work.Agent(AgentWork { role: gambit.roles.built_in()[0].clone(), prompt: "p", first: "p", isolated: false, config: kept.config.clone() }))
+        assert board.commons(kept).variables == [("A", "1")] && board.commons(kept).guide == "guide"
+        // The copy that stays behind for the board leaves the settings as they are.
+        let mine = config.clone()
+        let lean = mine.lean()
+        assert mine == config && lean.git.variables.is_empty() && lean.hooks == gambit.hooks.Hooks {} && lean.agent_prompt == "guide"
+        assert !gambit.hooks.Hooks {}.wants_env()
+    })
+    assert ran
+}
+
+test "work is found by its id, also after other work has left the board" {
+    let ran = with_board({ board =>
+        for id in ["a", "b", "c", "b"] {
+            board.add(task(id, "", false), work("", 0))
+        }
+        // The first of two with one id, as before there was a list of them.
+        board.finish(2, .Completed, "first", "", 5)
+        assert board.output("b") == "first" && seen(board, "c").status == TaskStatus.Waiting && board.task("nope").is_none()
+        board.forget("a")
+        assert board.task("a").is_none() && board.output("b") == "first" && board.has_mail("c") == false
+        board.forget("b")
+        assert board.task("b").is_none() && seen(board, "c").id == "c"
+        // Those that are over, in the order of the board, whatever the order they are asked for in.
+        board.add(task("d", "", false), work("", 0))
+        board.add(task("e", "", false), work("", 0))
+        let wanted: std.Set<str> = std.Set.new()
+        for id in ["e", "gone", "d", "c"] {
+            let _ = wanted.insert(id.clone())
+        }
+        assert board.first_over(wanted).is_none() && board.look_for_ends(wanted) == ([], 3)
+        board.finish(6, .Completed, "", "", 5)
+        board.finish(5, .Failed, "", "x", 5)
+        assert board.first_over(wanted) == .Some("d") && board.look_for_ends(wanted).1 == 1 && board.look_for_ends(wanted).0.len() == 2
+    })
+    assert ran
+}
+
+test "whoever asks often whether it was stopped is told at once, without looking each time" {
+    let ran = with_board({ board =>
+        board.add(task("a", "", false), work("", 0))
+        board.add(task("b", "a", false), work("", 0))
+        board.add(task("c", "", false), work("", 0))
+        let (mine, other) = (std.sync.Atomic.new(std.u64.MAX), std.sync.Atomic.new(std.u64.MAX))
+        assert !board.is_stopped_since(1, mine) && !board.is_stopped_since(3, other)
+        // Nothing was stopped since, and nobody looked at the board.
+        assert mine.load(.SeqCst) == board.changed.stops() && !board.is_stopped_since(1, mine)
+        board.stop("c")
+        assert board.is_stopped_since(3, other) && !board.is_stopped_since(1, mine) && !board.is_stopped_since(2, mine)
+        // What it started stops with it, and what is not on the board any more counts as stopped.
+        board.stop("a")
+        assert board.is_stopped_since(1, mine) && board.is_stopped_since(2, mine) && board.is_stopped_since(3, other)
+        board.add(task("d", "", false), work("", 0))
+        let last = std.sync.Atomic.new(std.u64.MAX)
+        assert !board.is_stopped_since(4, last)
+        board.forget("d")
+        assert board.is_stopped_since(4, last)
+    })
+    assert ran
+}
+
+test "a stop that comes just before an agent begins to wait for its answer is noticed at once" {
+    assert with_board({ board =>
+        board.add(task("a", "", false), work("", 0))
+        let began = std.perf.now_ns()
+        let stops = board.changed.stops()
+        // The agent has looked, and was not stopped yet.
+        board.stop("a")
+        let seen = board.changed.count_one(7)
+        assert board.await_answer(1, 7, stops, seen).is_none() && std.perf.now_ns() - began < 10_000_000_000
+    })
+}
+
+test "every one of many that are stopped while they ask notices it" {
+    provide { std.tasks.PoolTasks } {
+        let ran = with_board({ board =>
+            let many: u64 = 24
+            for n in 0..many {
+                board.add(task("t${n}", "", false), work("", 0))
+            }
+            let noticed = std.sync.Atomic.new(0u64)
+            scope {
+                let askers: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+                for n in 0..many {
+                    askers.push_linear(fork {
+                        let checked = std.sync.Atomic.new(std.u64.MAX)
+                        let end = std.perf.now_ns() + 20_000_000_000
+                        while !board.is_stopped_since(n + 1, checked) && std.perf.now_ns() < end {
+                            let _ = std.perf.now_ns()
+                        }
+                        if board.is_stopped_since(n + 1, checked) {
+                            let _ = noticed.fetch_add(1, .SeqCst)
+                        }
+                    })
+                }
+                for n in 0..many {
+                    board.stop("t${n}")
+                }
+                std.Vec.drain_with(move askers, { move one => std.tasks.Task.join_ok(move one) })
+            }
+            assert noticed.load(.SeqCst) == many
+        })
+        assert ran
+    }
+}
+
+test "whoever shows the board is told of what is shown, and whoever keeps the time is left alone by agents" {
+    let ran = with_board({ board =>
+        let (shown, few, all) = (board.shown(), board.changed.count_few(), board.changed.count())
+        // Nobody waits for an agent to be there or to begin: both are only shown.
+        board.add(task("a", "", false), work("", 0))
+        assert board.shown() == shown + 1 && board.changed.count() == all
+        assert board.begin(1, 5)
+        assert board.shown() == shown + 2 && board.changed.count() == all
+        board.note_progress(1, "Thinking")
+        board.note_progress(1, "Thinking")
+        assert board.shown() == shown + 3
+        let _ = board.note_usage(1, gambit.providers.Usage { cost: 1.0 }, 0)
+        board.add_output(1, "x")
+        board.set_output(1, "y")
+        tell_news(board, "a", Event.Notice { text: "n" })
+        assert board.shown() == shown + 7
+        board.finish(1, .Completed, "", "", 9)
+        assert board.shown() == shown + 8 && board.changed.count() == all + 1
+        // None of that is for whoever keeps the time. A letter, a stop and other kinds of work are.
+        assert board.changed.count_few() == few
+        let _ = board.post("", Letter.User { text: "hi" })
+        board.stop("a")
+        board.add(Task { kind: .Command, ..task("c", "", true) }, Work.Command { workspace: gambit.tools.Workspace { root: "/w" }, command: gambit.tools.Command { text: "true", folder: "/w", timeout_ms: .None }, data_dir: "" })
+        assert board.changed.count_few() == few + 3 && board.shown() == shown + 11
+        // Whoever watches does not sleep when something came between looking and waiting.
+        let started = std.perf.now_ns()
+        board.wait_shown(shown, 20_000_000_000)
+        assert std.perf.now_ns() - started < 10_000_000_000
+    })
+    assert ran
+}
+
+/// What `run_job` does around the work `number`: says that it will run what the end of it calls,
+/// and takes that.
+priv fn handed_to(board: Board, number: u64, end: || -> ()) -> Vec<u64> {
+    board.state.with { mut state => state.helpers.push(number) }
+    end()
+    board.take_handed(number)
+}
+
+test "the job of an agent that ends is handed the next of its batch, and nobody else is called for it" {
+    assert with_board({ board =>
+        for id in ["a", "b", "c", "d"] {
+            board.add(task(id, "", false), work("x", 1))
+        }
+        while called(board) > 0 {}
+        assert begins(board, 1) == 1 && board.begin(1, 1)
+        // Its job is there to take the next one, so the dispatcher is not called.
+        assert handed_to(board, 1, { => board.finish(1, .Completed, "", "", 2) }) == [2] && called(board) == 0
+        assert begins(board, 2) == 2 && board.begin(2, 2)
+        // Without such a job the dispatcher is called, as when other work ends an agent.
+        board.finish(2, .Completed, "", "", 3)
+        assert called(board) == 3 && begins(board, 3) == 3 && board.begin(3, 3)
+        // Nobody is left out when the one that is handed over was stopped before its turn.
+        board.stop("d")
+        assert called(board) == 4
+        assert handed_to(board, 3, { => board.finish_agent(3, AgentWork { history: [gambit.providers.user_message("hi")], ..plain_work() }, .Some(.Steps), .Completed, "out", "", 4) }) == [4]
+        assert begins(board, 4) == 4 && !board.begin(4, 5)
+        assert handed_to(board, 4, { => board.finish(4, .Cancelled, "", "", 5) }).is_empty() && called(board) == 0
+        // The end of an agent keeps what it knew and why it hurried, with its end.
+        let .Some((ended, .Agent(kept))) = board.work_of(3) else { assert false; return }
+        assert ended.status == TaskStatus.Completed && ended.hurried == .Some(Hurry.Steps) && kept.history.len() == 1 && board.output("c") == "out"
+        assert board.state.with { mut state => state.helpers.is_empty() && state.handed.is_empty() }
+    })
+}
+
+test "the end of an agent begins no other one once Gambit is being closed" {
+    assert with_board({ board =>
+        for id in ["a", "b", "c"] {
+            board.add(task(id, "", false), work("x", 1))
+        }
+        while called(board) > 0 {}
+        assert begins(board, 1) == 1 && board.begin(1, 1)
+        std.sync.Channel.close(board.queue)
+        assert handed_to(board, 1, { => board.finish(1, .Completed, "", "", 2) }).is_empty()
+        assert seen(board, "b").status is .Waiting && seen(board, "c").status is .Waiting
+        assert board.state.with { mut state => state.helpers.is_empty() && state.handed.is_empty() }
+    })
+}
+
+priv fn plain_work() -> AgentWork {
+    let .Agent(found) = work("x", 1) else { return AgentWork { role: gambit.roles.built_in()[0].clone(), prompt: "", isolated: false, config: AgentConfig { workspace: gambit.tools.Workspace { root: "/w" }, model: "m" } } }
+    found.clone()
+}
+
+test "many agents ask at the same time, and each gets its own answer without a wait" {
+    provide { std.tasks.PoolTasks } {
+        assert with_board({ board =>
+            let many: u64 = 24
+            for i in 0..many {
+                board.add(task("a${i}", "", true), work("", 0))
+                let _ = board.begin(i + 1, 1)
+            }
+            let wrong = std.sync.Atomic.new(0u64)
+            let started = std.perf.now_ns()
+            scope {
+                let agents = fork {
+                    scope {
+                        let asking: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+                        for i in 0..many {
+                            asking.push_linear(fork {
+                                // Every second one is refused, with its own number as the reason.
+                                let wanted = if i % 2 == 0 { Response.Judged { verdict: .Allow } } else { Response.Judged { verdict: .Deny("no ${i + 1}") } }
+                                for _ in 0..40u64 {
+                                    if board.ask(i + 1, an_ask("a${i}", false)) != .Some(wanted.clone()) {
+                                        let _ = wrong.fetch_add(1, .SeqCst)
+                                    }
+                                }
+                            })
+                        }
+                        std.Vec.drain_with(move asking, { move one => std.tasks.Task.join_ok(move one) })
+                    }
+                    std.sync.Channel.close(board.asks)
+                }
+                board.answer_asks(3, 1, { move ask, _ => Step.Done(.Judged { verdict: if ask.number % 2 == 1 { .Allow } else { .Deny("no ${ask.number}") } }) }, { _ => .Judged { verdict: .Allow } })
+                std.tasks.Task.join_ok(move agents)
+            }
+            // An answer that was missed would have cost a minute, and one for somebody else is wrong.
+            assert wrong.load(.SeqCst) == 0 && std.perf.now_ns() - started < 30_000_000_000
+            assert board.state.with { mut state => state.answers.is_empty() && state.asking.is_empty() }
+        })
+    }
+}
+
+/// What agents are given, each with settings of its own kind.
+priv fn kit_works() -> Vec<AgentWork> {
+    let roles = gambit.roles.built_in()
+    let hooks = gambit.hooks.Hooks { list: [gambit.hooks.Hook { event: "Stop", command: "c", args: .Some([]), limit_ns: 1, source: "f" }], root: "/w" }
+    let config = AgentConfig { workspace: gambit.tools.Workspace { root: "/w", readable: ["/skills/of/the/user"] }, model: "m", session: "s", data_dir: "/data", tools: .Some(["read", "grep"]), hooks }
+    [
+        AgentWork { role: roles[0].clone(), prompt: "one", first: "one", isolated: false, config: AgentConfig { me: "a", ..config.clone() } },
+        AgentWork { role: roles[0].clone(), prompt: "two", first: "two", isolated: false, config: AgentConfig { me: "b", ..config.clone() } },
+        // A folder of its own, another role, other tools: each of them is not what the first two have.
+        AgentWork { role: roles[0].clone(), prompt: "three", first: "three", isolated: true, config: AgentConfig { me: "c", workspace: gambit.tools.Workspace { root: "/tree" }, ..config.clone() } },
+        AgentWork { role: roles[1].clone(), prompt: "four", first: "four", isolated: false, config: AgentConfig { me: "d", ..config.clone() } },
+        AgentWork { role: roles[0].clone(), prompt: "five", first: "five", isolated: false, config: AgentConfig { me: "e", tools: .None, ..config.clone() } },
+    ]
+}
+
+priv fn kit_task(i: u64) -> Task { Task { id: "t${i}", kind: .Agent, title: "t${i}", status: .Waiting, background: true, session: "s" } }
+
+test "agents with the same role and settings share them on the board, and each gets back its own" {
+    let ran = with_board({ board =>
+        let works = kit_works()
+        for i in 0..works.len() {
+            board.add(kit_task(i), Work.Agent(works[i].clone()))
+        }
+        assert board.state.with { mut state => state.kits.len() == 4 }
+        // On the board an agent has what is its own, and which kit is its. A kit is nobody's own.
+        let is_lean = board.state.with { mut state =>
+            let (.Agent(first), .Agent(second), .Agent(third)) = (state.entries[0].work.clone(), state.entries[1].work.clone(), state.entries[2].work.clone()) else { return false }
+            first.kit == second.kit && third.kit != first.kit && first.me == "a" && second.me == "b" && first.prompt == "one" && first.data_dir == "/data" && state.kits.all({ kit => kit.config.me.is_empty() })
+        }
+        assert is_lean && std.mem.size_of<Entry>() < 800
+        // Whoever takes work off the board gets it as it was given, and whoever carries it out as well.
+        for i in 0..works.len() {
+            let .Some((_, .Agent(whole))) = board.work_of(i + 1) else { assert false; return }
+            assert whole == works[i]
+            let .Some(found) = board.assignment(i + 1) else { assert false; return }
+            let .Some(.Agent(mine)) = found.work else { assert false; return }
+            assert mine == works[i]
+        }
+        // What an agent leaves behind when it ends is shared again, with what it knew and its new settings.
+        let now = AgentWork { history: [gambit.providers.user_message("hi")], config: AgentConfig { tools: .Some(["read"]), ..works[1].config.clone() }, ..works[1].clone() }
+        let _ = board.begin(2, 1)
+        board.finish_agent(2, now.clone(), .None, .Completed, "out", "", 2)
+        assert board.state.with { mut state => state.kits.len() == 5 }
+        let .Some((ended, .Agent(kept))) = board.work_of(2) else { assert false; return }
+        assert ended.status == TaskStatus.Completed && kept == now
+        // One that has finished and is written to goes on with all it had, and with what it is told now.
+        assert board.reopen("t1", "and now?", false)
+        let .Some(again) = board.assignment(2) else { assert false; return }
+        let .Some(.Agent(mine)) = again.work else { assert false; return }
+        assert mine == AgentWork { prompt: "and now?", ..now.clone() } && again.task.status == TaskStatus.Waiting
+    })
+    assert ran
+}
+
+test "what is written down of an agent has its role, its folder and its tools, though the board keeps them elsewhere" {
+    let ran = with_board({ board =>
+        let works = kit_works()
+        for i in 0..works.len() {
+            board.add(kit_task(i), Work.Agent(works[i].clone()))
+        }
+        let papers: Vec<(str, SavedTask)> = board.state.with { mut state =>
+            let out: Vec<(str, SavedTask)> = []
+            for i in 0..state.entries.len() {
+                out.push(paper_of(state, i))
+            }
+            out
+        }
+        for i in 0..works.len() {
+            let .Some(agent) = papers[i].1.agent else { assert false; return }
+            assert papers[i].0 == task_folder("/data", "s", "t${i}")
+            assert agent.role == works[i].role && agent.root == works[i].config.workspace.root && agent.tools == (works[i].config.tools ?? []) && agent.prompt == works[i].first && agent.depth == works[i].config.depth
+        }
+    })
+    assert ran
+}
+
+test "settings that no agent on the board has any more are thrown away, and no others" {
+    let ran = with_board({ board =>
+        let works = kit_works()
+        // Agents in folders of their own, more of them than kits are kept without a look.
+        let many = KITS_ROOM + 8
+        for i in 0..many {
+            let work = AgentWork { passing: true, config: AgentConfig { workspace: gambit.tools.Workspace { root: "/tree/${i}" }, ..works[0].config.clone() }, ..works[0].clone() }
+            board.add(kit_task(i), Work.Agent(work))
+        }
+        // Nothing is thrown away while agents have them.
+        assert board.state.with { mut state => state.kits.len() == many && state.kits_room == KITS_ROOM * 2 }
+        // All but the last four leave the board.
+        board.state.with { mut state =>
+            state.entries.retain { entry => entry.number > many - 4 }
+            index_again(mut state)
+        }
+        // Still there, until there are too many again: then only those of agents on the board stay.
+        for i in 0..KITS_ROOM * 2 - many {
+            board.add(kit_task(many + i), Work.Agent(AgentWork { config: AgentConfig { workspace: gambit.tools.Workspace { root: "/other/${i}" }, ..works[0].config.clone() }, ..works[0].clone() }))
+        }
+        assert board.state.with { mut state => state.kits.len() == KITS_ROOM * 2 }
+        board.add(kit_task(999), Work.Agent(works[3].clone()))
+        let left = KITS_ROOM * 2 - many + 4
+        assert board.state.with { mut state => state.kits.len() == left + 1 && state.kits_room == std.num.max(left * 2, KITS_ROOM) }
+        // And each of those that stayed still has its own.
+        for number in many - 3..=many {
+            let .Some((_, .Agent(whole))) = board.work_of(number) else { assert false; return }
+            assert whole.config.workspace.root == "/tree/${number - 1}" && whole.role == works[0].role && whole.config.tools == works[0].config.tools
+        }
+        let .Some((_, .Agent(last))) = board.work_of(KITS_ROOM * 2 + 1) else { assert false; return }
+        assert last == works[3]
+    })
+    assert ran
 }

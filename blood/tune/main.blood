@@ -1,0 +1,77 @@
+/// To be named to Blood as its clang; see the Makefile. It finds the real one like Blood does, unless
+/// `GAMBIT_CLANG` names it. `GAMBIT_TUNE` is the list, when that is not the one here. With `record FOLDER`
+/// it makes the list instead; see `record.blood`.
+namespace gambit.tune
+
+const LIST: str = "blood/tune/functions.txt"
+
+fn bytes_of(text: str) -> std.bytes.Bytes { std.bytes.Bytes.from_vec(std.bytes.of_str(text)) }
+
+/// Writes the module at `path` anew beside it.
+fn tuned_file(path: str, list: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let marks = read_marks(std.sys.Fs.read_text(list) catch {
+        std.sys.IoError { kind, .. } => fail std.sys.IoError { path: list.clone(), kind }
+        std.Malformed { .. } => fail std.sys.IoError { path: list.clone(), kind: .Invalid }
+    })
+    let fresh = "${path}.tuned.ll"
+    std.sys.Fs.write_atomic(fresh, tune(std.sys.Fs.read(path)?, marks).view_of())?
+    fresh
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let words = std.os.args_bytes()
+        if words.len() == 2 && words[0].view_of().eq(b"record") {
+            return record(words[1].to_str() ?? "", std.sys.Env.var_non_empty("GAMBIT_TUNE") ?? LIST)
+        }
+        let .Some(clang) = find_clang() else {
+            std.sys.Stdio.eprintln("tune: ${NO_CLANG}")
+            return 1
+        }
+        let argv: Vec<std.bytes.Bytes> = [bytes_of(clang)]
+        let left_over: Option<str> = .None
+        let module: Option<str> = if words.is_empty() { .None } else { (try words[words.len() - 1].to_str()).ok() }
+        if module is .Some(path) && path.ends_with(".ll") {
+            if words.any({ word => std.bytes.starts_with(word.view_of(), b"-fprofile-generate") }) {
+                // A program that counts: also what is so small that it is inlined at once, and each call.
+                for option in ["-disable-preinline", "-pgo-instrument-entry"] {
+                    argv.push(bytes_of("-mllvm"))
+                    argv.push(bytes_of(option))
+                }
+            } else {
+                let made = try tuned_file(path, std.sys.Env.var_non_empty("GAMBIT_TUNE") ?? LIST)
+                match made {
+                    .Ok(fresh) => left_over = .Some(fresh.clone()),
+                    .Err(error) => {
+                        std.sys.Stdio.eprintln("tune: ${error.path}: ${std.text.show(error.kind)}")
+                        return 1
+                    }
+                }
+            }
+        }
+        for word in words {
+            argv.push(word.clone())
+        }
+        if left_over is .Some(fresh) {
+            argv.truncate(argv.len() - 1)
+            argv.push(bytes_of(fresh))
+        }
+        let ended = try std.sys.run_raw_inherit(std.sys.RawCommand.new(move argv), std.sys.SpawnOptions { stdin: .Inherit, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: false })
+        if left_over is .Some(fresh) {
+            std.sys.Fs.remove(fresh) ?? ()
+        }
+        // Blood keeps what a compiler has made for as long as that says it is the same one.
+        if words.len() == 1 && words[0].view_of().eq(b"--version") {
+            let list = std.sys.Fs.read(std.sys.Env.var_non_empty("GAMBIT_TUNE") ?? LIST) ?? []
+            std.sys.Stdio.write_out("gambit.tune ${std.enc.hex_str(std.crypto.sha256(list))}\n") ?? ()
+        }
+        match ended {
+            .Ok(.Code(code)) => code,
+            .Ok(_) => 1,
+            .Err(error) => {
+                std.sys.Stdio.eprintln("tune: ${clang} cannot be started (${std.text.show(error.kind)}). Set GAMBIT_CLANG to the clang that Blood takes.")
+                1
+            }
+        }
+    }
+}

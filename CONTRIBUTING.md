@@ -37,6 +37,7 @@ Commands on one store cancel each other. To run several at the same time, give e
 - Look for a package first: `std` and Blood's own packages do a lot (`blood pkg add`). Write code only for what is Gambit's own.
 - Everything outside a package is a service, so that tests run without network, disk or terminal.
 - The built-in skills `gambit` and `gambit-config` in `.agents/skills/` describe Gambit to its users. Change them with each feature, then run `blood run gambit.pack.main`.
+- The same command writes down the schemas of the tools in `gambit.tools` and `gambit.agent` (`schemas.blood`). Run it after changing the arguments of a tool there; a test fails until you do.
 
 ## Commit conventions
 

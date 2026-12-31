@@ -64,8 +64,9 @@ pub fn shelves(root: str, data_dir: str, home: Option<str>) -> Vec<Shelf> {
     out
 }
 
-fn parse_skill(text: str, folder: str, dir: str, scope: Scope) -> Option<Skill> {
-    let doc = gambit.files.parse(text)
+/// `whole` is false for one of which only the list is wanted: then its body is left out and empty.
+fn parse_skill(text: str, folder: str, dir: str, scope: Scope, whole: bool) -> Option<Skill> {
+    let doc = if whole { gambit.files.parse(text) } else { gambit.files.parse_head(text) }
     let description = gambit.files.one_line(doc.get("description"))
     if description.is_empty() {
         return .None
@@ -83,11 +84,21 @@ fn parse_skill(text: str, folder: str, dir: str, scope: Scope) -> Option<Skill> 
 }
 
 /// The skills that can be used, by name. One on an earlier shelf hides others of its name.
-pub fn installed(shelves: Vec<Shelf>) -> Vec<Skill> needs { std.sys.Fs } {
+pub fn installed(shelves: Vec<Shelf>) -> Vec<Skill> needs { std.sys.Fs } { listed(shelves, true) }
+
+/// What a model reads to choose among the skills on these shelves, or nothing when there are none:
+/// `catalog(installed(shelves))` without reading more than the header of each skill. Every agent
+/// asks for it when it begins, and the built-in skills alone are fifty kilobytes.
+pub fn catalog_on(shelves: Vec<Shelf>) -> str needs { std.sys.Fs } {
+    let skills = listed(shelves, false)
+    if skills.is_empty() { "" } else { catalog(skills) }
+}
+
+fn listed(shelves: Vec<Shelf>, whole: bool) -> Vec<Skill> needs { std.sys.Fs } {
     let out: Vec<Skill> = []
     for shelf in shelves {
         if shelf.scope is .BuiltIn {
-            out.append_move(built_in(shelf).filter { skill => !out.any({ other => other.name == skill.name }) })
+            out.append_move(built_in(shelf, whole).filter { skill => !out.any({ other => other.name == skill.name }) })
             continue
         }
         let folders = std.sys.Fs.list(shelf.dir) ?? []
@@ -95,7 +106,7 @@ pub fn installed(shelves: Vec<Shelf>) -> Vec<Skill> needs { std.sys.Fs } {
         for entry in folders {
             let dir = gambit.paths.join(shelf.dir, entry.name)
             let .Some(text) = gambit.files.read(gambit.paths.join(dir, "SKILL.md")) else { continue }
-            if parse_skill(text, entry.name, dir, shelf.scope) is .Some(skill) && !out.any({ other => other.name == skill.name }) {
+            if parse_skill(text, entry.name, dir, shelf.scope, whole) is .Some(skill) && !out.any({ other => other.name == skill.name }) {
                 out.push(skill)
             }
         }

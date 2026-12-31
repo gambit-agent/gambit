@@ -93,10 +93,10 @@ fn scene_colors(theme: Look) -> Vec<ui.tokens.PackedColor> {
 fn scene_spans(mut v: tui.View<Msg>, scene: Scene, colors: Vec<ui.tokens.PackedColor>, row: u64, from: u64, to: u64) {
     let at = from
     while at < to {
-        let level = scene.cells[row * scene.columns + at].level
+        let level = scene.shown[row * scene.columns + at].level
         let text: str = ""
-        while at < to && scene.cells[row * scene.columns + at].level == level {
-            std.text.push_char(mut text, std.text.Char(scene.cells[row * scene.columns + at].char))
+        while at < to && scene.shown[row * scene.columns + at].level == level {
+            std.text.push_char(mut text, std.text.Char(scene.shown[row * scene.columns + at].char))
             at += 1
         }
         v.span(text, tui.Style { foreground: if level == 0 { ui.tokens.PackedColor.default() } else { colors[level.to_u64() - 1] } })
@@ -111,14 +111,17 @@ fn draw_welcome(mut s: AppState, mut v: tui.View<Msg>, cols: u64, rows: u64) {
         width: std.num.min(width, cols),
         height: std.num.min(lines.len(), rows),
     }
-    let ready = if s.scene is .Some(scene) { scene.columns == cols && scene.rows == rows } else { false }
+    // The very first screen does not wait for the piece. It is there a frame later, before anyone looks.
+    let is_first = s.first_at == .Some(v.now())
+    let ready = if s.scene is .Some(scene) { scene.columns == cols && scene.rows == rows && scene.is_rough == is_first } else { false }
     if !ready {
-        s.scene = .Some(Scene.new(cols, rows, s.piece))
+        s.scene = .Some(Scene.new(cols, rows, s.piece, is_first))
     }
     let colors = scene_colors(s.look)
     let theme = s.look.clone()
     let .Some(scene) = std.mem.take(mut s.scene) else { return }
     scene.paint(s.scene_seconds, text)
+    scene.settle()
     for row in 0..rows {
         v.row(tui.Box { width: .Fill, height: .fixed(1), clip: true }) { mut v =>
             v.rich(tui.TextOptions { width: .Fill }) { mut v =>
@@ -389,10 +392,15 @@ fn draw_screen(mut s: AppState, mut v: tui.View<Msg>) {
     let cols = if width > 2 { width - 2 } else { 1 }
     let passed = v.now() - std.num.min(s.now, v.now())
     // After a pause the piece goes on from where it was.
-    if s.focused && s.now > 0 {
+    if s.active_at == 0 {
+        s.active_at = v.now()
+    }
+    if is_turning(s) && s.now > 0 {
         s.scene_seconds += std.num.min(passed, 250_000_000).to_f32() / 1_000_000_000.0
     }
     s.now = v.now()
+    s.drawn_at = s.now
+    s.first_at = .Some(s.first_at ?? s.now)
     let frame = s.now / 100_000_000
 
     if s.viewer.is_some() {

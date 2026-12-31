@@ -1,0 +1,178 @@
+/// Making `functions.txt` from runs of a Gambit that counts what it does.
+///
+/// Such a program is built like the small one, see the Makefile, but with `--pgo generate=FOLDER`. Each run
+/// leaves a file, with a name that begins with the kind of work:
+/// `LLVM_PROFILE_FILE=FOLDER/search-%p.profraw`. `first` is for runs that only open the question about a
+/// new folder and quit there, and `start` for those that open the start screen and quit. The kinds are
+/// looked at one by one, or a long run of one would hide the others. Then `tune-clang record FOLDER`
+/// writes the list; see `docs/architecture.md`.
+namespace gambit.tune
+
+/// The functions that make up so much of the work of one kind, in thousandths, are to be fast.
+const HOT_SHARE: u64 = 999
+/// What runs less often than this cannot matter.
+const LEAST_COUNT: u64 = 4_000
+/// A function with so many calls for a thousand steps of the whole work is to be inlined where Blood wants
+/// it to be.
+const CALL_SHARE: u64 = 5
+/// The kinds of the runs that do nothing but start.
+const FIRST: str = "first"
+const START: str = "start"
+
+/// The numbers in a line, added up.
+fn sum_of(text: str) -> u64 {
+    let (sum, number): (u64, u64) = (0, 0)
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c >= '0' && c <= '9' {
+            number = number * 10 + (c - '0').to_u64()
+        } else {
+            sum += number
+            number = 0
+        }
+    }
+    sum + number
+}
+
+/// How much a function did.
+@derive(std.Eq, std.Show)
+pub struct Count {
+    pub name: str,
+    /// Whatever each of them takes.
+    pub steps: u64,
+    pub calls: u64,
+}
+
+/// How much each function did, from what `llvm-profdata show --all-functions --counts` writes, with those
+/// first that did most. Those that did nothing are left out, and all versions of one count as one.
+pub fn read_counts(report: str) -> Vec<Count> {
+    let counts: Map<str, (u64, u64)> = Map.new()
+    let name = ""
+    for line in report.lines() {
+        if line.starts_with("  ") && !line.starts_with("   ") && line.trim_end().ends_with(":") {
+            // Before it stands the file, for one that only that file knows.
+            let parts = line.replace(":", "").trim().clone().split(";")
+            name = (std.bytes.to_str(plain_name(std.bytes.of_str(parts[parts.len() - 1]))) ?? "").clone()
+        } else if line.contains("Block counts:") || line.contains("Function count:") {
+            let numbers = line[(line.find(":") ?? 0) + 1..].clone()
+            // The first block is where each call begins.
+            let first = numbers.find(",") ?? numbers.len()
+            let (steps, calls) = (sum_of(numbers), sum_of(numbers[0..first]))
+            if steps > 0 && !name.is_empty() {
+                let (all_steps, all_calls) = counts.lookup(name) ?? (0, 0)
+                counts.insert(name.clone(), (all_steps + steps, all_calls + calls))
+            }
+        }
+    }
+    let out: Vec<Count> = []
+    for (known, (steps, calls)) in counts.entries() {
+        out.push(Count { name: known.clone(), steps, calls })
+    }
+    out.sort_by { a, b => if a.steps == b.steps { std.text.cmp(a.name, b.name) } else { b.steps.cmp(a.steps) } }
+    out
+}
+
+/// Adds what one kind of work needs to the list. `counts` begins with those that did most.
+pub fn note_kind(mut marks: Map<str, Mark>, kind: str, counts: Vec<Count>) {
+    let total: u64 = 0
+    for count in counts {
+        total += count.steps
+    }
+    let left = total * HOT_SHARE / 1_000
+    for count in counts {
+        let mark = marks.lookup(count.name) ?? Mark {}
+        if kind == FIRST {
+            mark.stage = .First
+        } else if kind == START {
+            mark.stage = if mark.stage == Stage.First { .First } else { .Start }
+        } else if left > 0 && count.steps >= LEAST_COUNT {
+            mark.hot = true
+            mark.inlined = mark.inlined || count.calls * 1_000 >= total * CALL_SHARE
+            left -= std.num.min(left, count.steps)
+        } else {
+            break
+        }
+        marks.insert(count.name.clone(), mark)
+    }
+}
+
+/// The list as `read_marks` takes it.
+pub fn list_of(marks: Map<str, Mark>) -> str {
+    let names: Vec<str> = []
+    for (name, _) in marks.entries() {
+        names.push(name.clone())
+    }
+    names.sort_by { a, b => std.text.cmp(a, b) }
+    let out: str = ""
+    for name in names {
+        let mark = marks.lookup(name) ?? Mark {}
+        let stage = match mark.stage {
+            .First => "1",
+            .Start => "2",
+            .Later => ".",
+        }
+        out.push("${if mark.inlined { "!" } else if mark.hot { "*" } else { "." }}${stage} ${name}\n")
+    }
+    out
+}
+
+/// What the counting program of LLVM says about some runs.
+fn counts_of(files: Vec<str>, merged: str) -> Vec<Count> needs { std.sys.Process, std.sys.Env } fails { std.sys.IoError, std.sys.Nonzero } {
+    let program = std.sys.Env.var_non_empty("LLVM_PROFDATA") ?? "llvm-profdata"
+    let merge = std.sys.command(program)
+    for word in ["merge", "-o", merged.clone()] {
+        std.sys.arg(mut merge, word)
+    }
+    for file in files {
+        std.sys.arg(mut merge, file)
+    }
+    let _ = std.sys.Process.run(merge)?
+    let show = std.sys.command(program)
+    for word in ["show", "--all-functions", "--counts", merged.clone()] {
+        std.sys.arg(mut show, word)
+    }
+    read_counts(std.text.from_utf8_lossy(std.sys.Process.run(show)?.stdout))
+}
+
+/// The first line of the list. It names no function, and `/review` leaves out files that say this.
+const HEADING: str = "# Generated by `gambit.tune record`, do not edit. See docs/architecture.md.\n"
+
+/// Writes the list from the runs in a folder.
+fn record(folder: str, list: str) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Env } {
+    try {
+        let kinds: Vec<(str, Vec<str>)> = []
+        for entry in std.sys.Fs.list(folder)? {
+            let parts = entry.name.split("-")
+            if parts.len() < 2 || !entry.name.ends_with(".profraw") {
+                continue
+            }
+            let (kind, file) = (parts[0].clone(), "${folder}/${entry.name}")
+            if kinds.find_index({ one => one.0 == kind }) is .Some(i) {
+                kinds[i].1.push(file)
+            } else {
+                kinds.push((kind, [file]))
+            }
+        }
+        let marks: Map<str, Mark> = Map.new()
+        for (kind, files) in kinds {
+            let counts = counts_of(files, "${folder}/${kind}.profdata")?
+            note_kind(mut marks, kind, counts)
+            std.sys.Stdio.eprintln("${kind}: ${counts.len()} functions ran")
+        }
+        if kinds.is_empty() {
+            std.sys.Stdio.eprintln("${folder} has no runs of a counting Gambit.")
+            return 1
+        }
+        std.sys.Fs.write_atomic(list, std.bytes.of_str("${HEADING}${list_of(marks)}"))?
+        0
+    } catch {
+        std.sys.IoError { path, kind } => {
+            std.sys.Stdio.eprintln("${path}: ${std.text.show(kind)}")
+            1
+        }
+        std.sys.Nonzero { .. } => {
+            std.sys.Stdio.eprintln("llvm-profdata cannot read what is in ${folder}. It has to be as new as the clang that Blood uses.")
+            1
+        }
+    }
+}

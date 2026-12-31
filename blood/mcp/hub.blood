@@ -45,6 +45,8 @@ struct Link {
     replies: Vec<(mcp.client.CallId, Result<mcp.client.Response, McpError>)> = [],
     /// Its tools are others than those last listed.
     has_changed: bool = false,
+    /// So many wait for an answer of its program.
+    awaited: u64 = 0,
 }
 
 pub struct HubState {
@@ -331,9 +333,23 @@ fn Hub.await_ready(hub: Hub, number: u64, name: str, limit_ms: u64, stopped: || 
     }
 }
 
+fn Hub.count_awaited(hub: Hub, number: u64, more: bool) {
+    hub.state.with { mut state =>
+        if find_link(state, number) is .Some(i) {
+            let now = state.links[i].awaited
+            state.links[i].awaited = if more { now + 1 } else { now - std.num.min(now, 1) }
+        }
+    }
+}
+
+/// Whether someone waits for an answer of a program.
+fn Hub.is_awaited(hub: Hub, number: u64) -> bool { hub.state.with { mut state => if find_link(state, number) is .Some(i) { state.links[i].awaited > 0 } else { false } } }
+
 /// Leaves a request for the task that listens to a program, and waits for the reply.
 fn Hub.ask_program(hub: Hub, number: u64, question: Question, limit_ms: u64, stopped: || -> bool) -> mcp.client.Response fails { McpError } {
     let call = hub.put(number, question)?
+    hub.count_awaited(number, true)
+    defer hub.count_awaited(number, false)
     hub.changed.ring()
     let end = now_ms() + limit_ms
     loop {

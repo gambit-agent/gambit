@@ -35,40 +35,49 @@ fn ink_of(tint: gambit.markdown.Tint) -> Ink {
     }
 }
 
-fn piece_of(span: gambit.markdown.Span) -> Piece {
-    Piece {
-        text: span.text.clone(),
-        ink: ink_of(span.tint),
-        ground: if span.tint == gambit.markdown.Tint.CodeInline { .Some(.CodeInlineGround) } else { .None },
-        bold: span.bold,
-        italic: span.italic,
-        underline: span.underline,
-        strike: span.strike,
+fn piece_of(move span: gambit.markdown.Span) -> Piece {
+    let gambit.markdown.Span { text, tint, bold, italic, underline, strike } = move span
+    Piece { text, ink: ink_of(tint), ground: if tint == gambit.markdown.Tint.CodeInline { .Some(.CodeInlineGround) } else { .None }, bold, italic, underline, strike }
+}
+
+fn width_of_pieces(pieces: Vec<Piece>) -> u64 {
+    let out: u64 = 0
+    for piece in pieces {
+        out += gambit.markdown.width_of(piece.text)
     }
+    out
 }
 
 /// Rows moved in from the edges. A background covers only what is between them.
-fn inset(rows: Vec<Row>, cols: u64) -> Vec<Row> {
-    let out: Vec<Row> = []
-    for row in rows {
-        let pieces: Vec<Piece> = [Piece { text: blanks(INSET) }]
-        let used: u64 = 0
-        for piece in fit(row.pieces, cols) {
-            used += gambit.markdown.width_of(piece.text)
-            pieces.push(Piece { ground: if piece.ground.is_some() { piece.ground } else { row.ground }, ..piece.clone() })
+fn inset(move rows: Vec<Row>, cols: u64) -> Vec<Row> {
+    let out: Vec<Row> = Vec.with_capacity(rows.len())
+    for row in move rows {
+        let Row { pieces: old, ground, image } = move row
+        let used = width_of_pieces(old)
+        if used > cols {
+            old = fit(old, cols)
+            used = width_of_pieces(old)
         }
-        if row.ground.is_some() && used < cols {
-            pieces.push(Piece { text: blanks(cols - used), ground: row.ground })
+        let pieces: Vec<Piece> = Vec.with_capacity(old.len() + 2)
+        pieces.push(Piece { text: blanks(INSET) })
+        for piece in move old {
+            if piece.ground.is_none() {
+                piece.ground = ground
+            }
+            pieces.push(piece)
         }
-        out.push(Row { pieces, image: row.image })
+        if ground.is_some() && used < cols {
+            pieces.push(Piece { text: blanks(cols - used), ground })
+        }
+        out.push(Row { pieces, image })
     }
     out
 }
 
 fn plain_rows(text: str, ink: Ink, cols: u64) -> Vec<Row> {
     let out: Vec<Row> = []
-    for line in gambit.markdown.wrap_text(text.trim_end().replace("\t", "    "), cols) {
-        out.push(Row { pieces: [Piece { text: line.clone(), ink }] })
+    for line in move gambit.markdown.wrap_text(text.trim_end().replace("\t", "    "), cols) {
+        out.push(Row { pieces: [Piece { text: line, ink }] })
     }
     out
 }
@@ -88,11 +97,9 @@ fn user_rows(text: str, files: Vec<str>, label: str, cols: u64, open: bool) -> V
     }
     let bar = Piece { text: "│", ink: .Accent }
     let out: Vec<Row> = [Row { pieces: [bar.clone()], ground: .Some(.UserGround) }]
-    for row in body {
+    for row in move body {
         let pieces: Vec<Piece> = [bar.clone(), Piece { text: "  " }]
-        for piece in row.pieces {
-            pieces.push(piece.clone())
-        }
+        pieces.append_move(row.pieces)
         out.push(Row { pieces, ground: .Some(.UserGround) })
     }
     out.push(Row { pieces: [bar], ground: .Some(.UserGround) })
@@ -101,12 +108,13 @@ fn user_rows(text: str, files: Vec<str>, label: str, cols: u64, open: bool) -> V
 
 fn markdown_rows(text: str, cols: u64) -> Vec<Row> {
     let out: Vec<Row> = []
-    for line in gambit.markdown.render(text, cols) {
-        let pieces: Vec<Piece> = []
-        for span in line.spans {
-            pieces.push(piece_of(span))
+    for line in move gambit.markdown.render(text, cols) {
+        let gambit.markdown.Line { spans, code } = move line
+        let pieces: Vec<Piece> = Vec.with_capacity(spans.len())
+        for span in move spans {
+            pieces.push(piece_of(move span))
         }
-        out.push(Row { pieces, ground: if line.code { .Some(.CodeGround) } else { .None } })
+        out.push(Row { pieces, ground: if code { .Some(.CodeGround) } else { .None } })
     }
     out
 }
@@ -192,6 +200,8 @@ pub struct Laid {
     /// How much of a text that still grows is laid out for good, and in how many of the rows.
     settled: u64 = 0,
     settled_rows: u64 = 0,
+    /// Whether it is a call that is shown with others in one line, and for which call that was found out.
+    quiet: Option<(u64, bool)> = .None,
 }
 
 /// What a click on a row is about.
@@ -204,51 +214,91 @@ pub enum Target {
 }
 
 /// One thing on the screen: a block, or a line that stands for several calls.
-enum Item {
+@derive(Copy)
+pub enum Item {
     One { index: u64, open: bool },
-    Summary { text: str, first: u64 },
+    /// So many calls from the block `first` on, with the thoughts before them.
+    Summary { first: u64, calls: u64, thoughts: u64 },
 }
 
 /// Finished calls being gathered into one line.
+@derive(Copy)
 struct Gathered {
-    calls: Vec<u64> = [],
+    first: u64 = 0,
+    calls: u64 = 0,
     thoughts: u64 = 0,
 }
 
+/// The blocks of a gathered line. Between them there are only thoughts that are not shown.
+fn calls_from(s: AppState, first: u64, calls: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let i = first
+    while out.len() < calls && i < s.blocks.len() {
+        if s.blocks[i].call.is_some() {
+            out.push(i)
+        }
+        i += 1
+    }
+    out
+}
+
 fn put_group(s: AppState, mut group: Gathered, mut out: Vec<Item>) {
-    if group.calls.is_empty() {
+    if group.calls == 0 {
         return
     }
-    let names: Vec<str> = []
-    for i in group.calls {
-        if s.blocks[i].call is .Some(call) {
-            names.push(call.name.clone())
-        }
-    }
-    let first = group.calls[0]
-    let open = s.blocks[first].group_open
-    out.push(.Summary { text: "${if open { "−" } else { "+" }} ${summarize_calls(names, group.thoughts)}", first })
-    if open {
-        for i in group.calls {
+    let Gathered { first, calls, thoughts } = group
+    out.push(.Summary { first, calls, thoughts })
+    if s.blocks[first].group_open {
+        for i in calls_from(s, first, calls) {
             out.push(.One { index: i, open: true })
         }
     }
     group = Gathered {}
 }
 
+/// The line that stands for calls.
+fn summary_text(s: AppState, first: u64, calls: u64, thoughts: u64) -> str {
+    let names: Vec<str> = []
+    for i in calls_from(s, first, calls) {
+        if s.blocks[i].call is .Some(call) {
+            names.push(call.name.clone())
+        }
+    }
+    "${if s.blocks[first].group_open { "−" } else { "+" }} ${summarize_calls(names, thoughts)}"
+}
+
+/// Whether a block is a call that is gathered with others. Found out once, when the call has ended:
+/// that takes reading its arguments.
+fn is_gathered(mut laid: Laid, block: Block) -> bool {
+    let .Some(call) = block.call else { return false }
+    if call.status.is_none() {
+        return false
+    }
+    // Another call can take its place, when the beginning of a conversation is read later.
+    let mark = (call.output.len() * 1_024 + call.arguments.len()) * 64 + call.name.len()
+    if laid.quiet is .Some((known, quiet)) && known == mark {
+        return quiet
+    }
+    let quiet = is_quiet(call)
+    laid.quiet = .Some((mark, quiet))
+    quiet
+}
+
 /// Groups finished calls. Thoughts that are not shown are counted with the calls after them.
-fn items_of(s: AppState) -> Vec<Item> {
-    let out: Vec<Item> = []
+fn items_of(mut s: AppState) -> Vec<Item> {
+    let out: Vec<Item> = Vec.with_capacity(s.items.len() + 8)
     let group = Gathered {}
     let thoughts: u64 = 0
     for i in 0..s.blocks.len() {
-        let block = s.blocks[i]
-        if block.kind == BlockKind.Reasoning && !s.show_thinking && !s.open_all {
+        if s.blocks[i].kind == BlockKind.Reasoning && !s.show_thinking && !s.open_all {
             thoughts += 1
             continue
         }
-        if !s.open_all && block.call is .Some(call) && is_quiet(call) {
-            group.calls.push(i)
+        if !s.open_all && is_gathered(mut s.laid[i], s.blocks[i]) {
+            if group.calls == 0 {
+                group.first = i
+            }
+            group.calls += 1
             group.thoughts += thoughts
             thoughts = 0
             continue
@@ -346,12 +396,14 @@ pub fn lay_out(mut s: AppState, cols: u64, frame: u64) -> u64 {
         s.laid.push(Laid {})
     }
     let total: u64 = 0
+    s.is_moving = false
     let style = image_style(s)
     let img_key = image_key(style)
     // Rows that are laid out, and the first block that may have some.
     let kept: u64 = 0
     let oldest: u64 = 0
-    for item in items_of(s) {
+    s.items = items_of(mut s)
+    for item in s.items.clone() {
         if total > 0 {
             total += 1
         }
@@ -363,6 +415,7 @@ pub fn lay_out(mut s: AppState, cols: u64, frame: u64) -> u64 {
                     .Some(call) => (call.output.len(), call.status.is_none()),
                     .None => (block.text.len() + block.time.len() + block.files.len() + block.images.len(), false),
                 }
+                s.is_moving = s.is_moving || moving
                 let shown = is_shown(block, open)
                 let flags: u64 = (if shown { 1 } else { 0 }) + (if block.streaming { 2 } else { 0 }) + (if moving { 4 } else { 0 }) + (if block.flipped { 8 } else { 0 })
                 let key = LaidKey { cols, size, flags, frame: if moving { frame } else { 0 }, img: if block.images.is_empty() { 0 } else { img_key } }
@@ -370,14 +423,14 @@ pub fn lay_out(mut s: AppState, cols: u64, frame: u64) -> u64 {
                     if block.streaming && block.kind == BlockKind.Assistant {
                         let old = s.laid[i].key
                         if old.cols != cols || old.flags != flags || old.size > size {
-                            s.laid[i] = Laid {}
+                            s.laid[i] = Laid { quiet: s.laid[i].quiet }
                         }
                         lay_out_growing(mut s.laid[i], block.text, cols)
                         s.laid[i].key = key
                         s.laid[i].count = s.laid[i].rows.len()
                     } else {
                         let rows = block_rows(block, cols, shown, frame, style)
-                        s.laid[i] = Laid { key, count: rows.len(), rows }
+                        s.laid[i] = Laid { key, count: rows.len(), rows, quiet: s.laid[i].quiet }
                     }
                 }
                 total += s.laid[i].count
@@ -402,11 +455,11 @@ pub struct Placed {
     pub target: Target,
 }
 
-/// The laid out rows `from..to`.
+/// The rows `from..to`, as `lay_out` has laid them out last.
 pub fn rows_between(s: AppState, from: u64, to: u64) -> Vec<Placed> {
     let out: Vec<Placed> = []
     let at: u64 = 0
-    for item in items_of(s) {
+    for item in s.items {
         if at >= to {
             break
         }
@@ -417,8 +470,9 @@ pub fn rows_between(s: AppState, from: u64, to: u64) -> Vec<Placed> {
             at += 1
         }
         match item {
-            .Summary { text, first } => {
+            .Summary { first, calls, thoughts } => {
                 if at >= from && at < to {
+                    let text = summary_text(s, first, calls, thoughts)
                     out.push(Placed { line: at, row: Row { pieces: [Piece { text: "${blanks(INSET)}${text}", ink: .Muted }] }, target: .Group(first) })
                 }
                 at += 1

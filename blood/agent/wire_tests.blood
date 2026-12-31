@@ -200,3 +200,248 @@ test "a request while the model is asked gives a side conversation its messages 
         assert ran
     }
 }
+
+priv fn a_turn() -> gambit.providers.Turn {
+    gambit.providers.Turn { model: .Some("m"), message: gambit.providers.assistant_message(.Some("ab"), []), usage: gambit.providers.Usage {}, reasoning: "", finish_reason: .Some("stop") }
+}
+
+priv fn an_access() -> gambit.providers.Access { gambit.providers.Access { base_url: "http://127.0.0.1:1", key: "" } }
+
+test "an agent sleeps until its answer is complete, and whoever sends its request shows what comes" {
+    provide { std.tasks.PoolTasks, Archive.Nothing } {
+        assert with_board({ board =>
+            board.add(task("a", "", false), work("", 0))
+            let who = Listener { number: 1, id: "a", root: "/w", home: "" }
+            let rung = std.sync.Atomic.new(0u64)
+            let done = scope {
+                // Stands for the task that sends the request.
+                let sender = fork {
+                    let number = board.queue.recv() ?? 0
+                    let number = if number == 1 { board.queue.recv() ?? 0 } else { number }
+                    let before = board.changed.count_one(number)
+                    let last = std.sync.Atomic.new(0u64)
+                    for event in [gambit.providers.Event.Reasoning("hm"), gambit.providers.Event.Text("a"), gambit.providers.Event.Text("b")] {
+                        assert board.hear_quietly(number, number, event, last)
+                    }
+                    // Nobody was woken for any of it.
+                    rung.store(board.changed.count_one(number) - before, .SeqCst)
+                    answer_wire(board, number, .Ok(a_turn()))
+                }
+                let done = try board.ask_model_quietly(an_access(), gambit.providers.ChatRequest { crowd: "x", ..a_request() }, .Some(who), { => board.is_stopped(1) })
+                std.tasks.Task.join_ok(move sender)
+                done
+            }
+            assert done is .Ok(answer) && answer.message.content == .Some("ab") && rung.load(.SeqCst) == 0
+            // The agent was shown as it would have shown itself: what it does, and the news in their order.
+            assert seen(board, "a").progress == "Writing its answer"
+            let news: Vec<News> = []
+            while board.news.try_recv() is .Ok(one) {
+                news.push(one)
+            }
+            assert news.map({ one => one.event.clone() }) == [Event.Reasoning { text: "hm" }, Event.Text { text: "a" }, Event.Text { text: "b" }]
+            assert news.all({ one => one.id == "a" && one.root == "/w" })
+            // How long it waited for the first sign is noted once, as for every request of its like.
+            assert board.state.with { mut state => state.wires.is_empty() && state.crowds.len() == 1 && state.crowds[0].answered == 1 }
+        })
+    }
+}
+
+test "the wait for an answer that is nothing but calls of tools is noted, too" {
+    provide { std.tasks.PoolTasks, Archive.Nothing } {
+        assert with_board({ board =>
+            for round in 1..4u64 {
+                let done = scope {
+                    let sender = fork { answer_wire(board, board.queue.recv() ?? 0, .Ok(a_turn())) }
+                    let asked = gambit.providers.ChatRequest { crowd: "x", ..a_request() }
+                    // Both ways count alike.
+                    let done = if round == 3 { try board.ask_model(an_access(), asked, { _ => () }, { => false }) } else { try board.ask_model_quietly(an_access(), asked, .None, { => false }) }
+                    std.tasks.Task.join_ok(move sender)
+                    done
+                }
+                assert done.is_ok() && board.state.with { mut state => state.crowds[0].answered == round && state.crowds[0].waits.len() == round }
+            }
+        })
+    }
+}
+
+test "of two copies of a request only the one that begins first is shown" {
+    provide { std.tasks.PoolTasks, Archive.Nothing } {
+        assert with_board({ board =>
+            board.add(task("a", "", false), work("", 0))
+            let who = Listener { number: 1, id: "a", root: "/w", home: "" }
+            let quiet = Quiet { listener: .Some(who), posted: 0, crowd: "x", has_rival: true }
+            board.state.with { mut state =>
+                add_wire(mut state, Wire { number: 8, asker: 8, access: an_access(), request: .None, quiet: .Some(quiet.clone()) })
+                add_wire(mut state, Wire { number: 9, asker: 8, access: an_access(), request: .None, quiet: .Some(quiet) })
+            }
+            let (first, second) = (std.sync.Atomic.new(0u64), std.sync.Atomic.new(0u64))
+            assert board.hear_quietly(9, 8, .Text("b"), second) && board.hear_quietly(8, 8, .Text("a"), first) && board.hear_quietly(9, 8, .Text("c"), second)
+            let shown: Vec<Event> = []
+            while board.news.try_recv() is .Ok(one) {
+                shown.push(one.event.clone())
+            }
+            assert shown == [Event.Text { text: "b" }, Event.Text { text: "c" }]
+            // Whoever asked wakes up and takes the same one.
+            assert board.state.with { mut state => !take_heard(mut state, 8, false).is_sign() && take_heard(mut state, 9, false).is_sign() && state.crowds[0].answered == 1 }
+        })
+    }
+}
+
+test "an agent that is stopped while its provider is silent keeps what has come" {
+    provide { std.tasks.PoolTasks, Archive.Nothing } {
+        assert with_board({ board =>
+            board.add(task("a", "", false), work("", 0))
+            let started = std.perf.now_ns()
+            let done = scope {
+                let sender = fork {
+                    let number = board.queue.recv() ?? 0
+                    let number = if number == 1 { board.queue.recv() ?? 0 } else { number }
+                    let last = std.sync.Atomic.new(0u64)
+                    assert board.hear_quietly(number, number, gambit.providers.Event.Reasoning("hm"), last)
+                    assert board.hear_quietly(number, number, gambit.providers.Event.Text("half an"), last)
+                    // It sleeps by now, and only the stop wakes it.
+                    board.stop("a")
+                    number
+                }
+                // Nobody is shown the answer: it is kept all the same.
+                let done = try board.ask_model_quietly(an_access(), a_request(), .None, { => board.is_stopped(1) })
+                assert board.state.with({ mut state => state.abandoned.clone() }) == [std.tasks.Task.join_ok(move sender)]
+                done
+            }
+            assert done is .Ok(turn) && turn.message.content == .Some("half an") && turn.reasoning == "hm" && turn.finish_reason.is_none()
+            assert std.perf.now_ns() - started < 5_000_000_000 && board.news.try_recv().is_err()
+        })
+    }
+}
+
+test "a quiet request that is stuck is sent again, and the first sign of either is heard" {
+    provide { std.tasks.PoolTasks, Archive.Nothing } {
+        for first_begins in [false, true] {
+            let ran = with_board({ board =>
+                board.state.with { mut state =>
+                    for _ in 0..ENOUGH_WAITS {
+                        note_wait(mut state, "x", 1_000)
+                    }
+                }
+                let (done, first, second) = scope {
+                    let sender = fork {
+                        let first = board.queue.recv() ?? 0
+                        let second = board.queue.recv() ?? 0
+                        let last = std.sync.Atomic.new(0u64)
+                        if first_begins {
+                            // The one that seemed stuck answers after all: whoever asked is told at once.
+                            assert board.hear_quietly(first, first, gambit.providers.Event.Text("a"), last)
+                            while board.state.with({ mut state => wire_at(state, second).is_some() }) {
+                                let _ = std.perf.now_ns()
+                            }
+                            answer_wire(board, first, .Ok(a_turn()))
+                        } else {
+                            answer_wire(board, second, .Ok(a_turn()))
+                        }
+                        (first, second)
+                    }
+                    let done = try board.ask_model_quietly(an_access(), gambit.providers.ChatRequest { crowd: "x", ..a_request() }, .None, { => false })
+                    let (first, second) = std.tasks.Task.join_ok(move sender)
+                    (done, first, second)
+                }
+                assert done is .Ok(answer) && answer.message.content == .Some("ab")
+                let left = if first_begins { second } else { first }
+                assert board.state.with { mut state => state.wires.is_empty() && state.abandoned == [left] }
+            })
+            assert ran
+        }
+    }
+}
+
+test "a task that has sent a request takes the next one, and the dispatcher is called only without one" {
+    provide { std.tasks.PoolTasks } {
+        assert with_board({ board =>
+            let got = std.sync.Atomic.new(0u64)
+            scope {
+                let sender = fork { got.store(board.next_request(7) ?? 0, .SeqCst) }
+                while board.state.with({ mut state => state.resting.is_empty() }) {
+                    let _ = std.perf.now_ns()
+                }
+                let number = board.post_request(an_access(), a_request(), .None) ?? 0
+                std.tasks.Task.join_ok(move sender)
+                assert number > 0 && got.load(.SeqCst) == number && called(board) == 0
+            }
+            // Nobody waits for a request now, so the dispatcher starts a task for the next.
+            let second = board.post_request(an_access(), a_request(), .None) ?? 0
+            assert second > 0 && called(board) == second
+            assert board.state.with { mut state => state.resting.is_empty() && state.given.is_empty() }
+            // One that waits when Gambit is closed ends, and no request is taken any more.
+            scope {
+                let sender = fork { got.store(if board.next_request(9).is_none() { 1 } else { 2 }, .SeqCst) }
+                while board.state.with({ mut state => state.resting.is_empty() }) {
+                    let _ = std.perf.now_ns()
+                }
+                std.sync.Channel.close(board.queue)
+                board.changed.ring_all()
+                std.tasks.Task.join_ok(move sender)
+            }
+            assert got.load(.SeqCst) == 1 && board.post_request(an_access(), a_request(), .None).is_none()
+            assert board.state.with { mut state => state.resting.is_empty() && state.wires.len() == 2 }
+        })
+    }
+}
+
+test "many requests that come at once each find a task, whether one waits or not" {
+    provide { std.tasks.PoolTasks } {
+        assert with_board({ board =>
+            let (many, resting): (u64, u64) = (48, 16)
+            let taken = std.sync.Atomic.new(0u64)
+            scope {
+                let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+                for n in 0..resting {
+                    tasks.push_linear(fork {
+                        if board.next_request(1_000 + n).is_some() {
+                            let _ = taken.fetch_add(1, .SeqCst)
+                        }
+                    })
+                }
+                while board.state.with({ mut state => state.resting.len() < resting }) {
+                    let _ = std.perf.now_ns()
+                }
+                for _ in 0..many {
+                    tasks.push_linear(fork { let _ = board.post_request(an_access(), a_request(), .None) })
+                }
+                std.Vec.drain_with(move tasks, { move one => std.tasks.Task.join_ok(move one) })
+            }
+            // Each task that waited got one, and each request went to exactly one place.
+            let for_dispatcher: u64 = 0
+            while called(board) > 0 {
+                for_dispatcher += 1
+            }
+            assert taken.load(.SeqCst) == resting && for_dispatcher == many - resting
+            assert board.state.with { mut state => state.resting.is_empty() && state.given.is_empty() && state.wires.len() == many }
+        })
+    }
+}
+
+test "a request that leaves the board leaves the others where they are found" {
+    assert with_board({ board =>
+        let numbers: Vec<u64> = []
+        for _ in 0..6u64 {
+            numbers.push(board.post_request(an_access(), a_request(), .None) ?? 0)
+        }
+        let is_right = board.state.with { mut state =>
+            // From the middle, the end and the start: the last one takes the place each time.
+            for gone in [numbers[2], numbers[5], numbers[0]] {
+                drop_wire(mut state, gone)
+                drop_wire(mut state, gone)
+                if wire_at(state, gone).is_some() {
+                    return false
+                }
+            }
+            for kept in [numbers[1], numbers[3], numbers[4]] {
+                let .Some(at) = wire_at(state, kept) else { return false }
+                if state.wires[at].number != kept {
+                    return false
+                }
+            }
+            state.wires.len() == 3 && state.wire_places.len() == 3
+        }
+        assert is_right
+    })
+}

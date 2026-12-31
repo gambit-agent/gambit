@@ -211,3 +211,38 @@ test "a custom provider needs an address, not a key, and its list prices its mod
         assert mine.cost("custom:vendor/model", gambit.providers.Usage { cost: 0.5, ..usage }) == 0.5
     }
 }
+
+test "what the settings say about a key is read again when they are another file" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("gambit-keys")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let folder = std.sys.Fs.resolve(dir.path())?
+        let mine = Keys { data_dir: folder.clone(), home: "/home/u" }
+        let file = gambit.paths.join(folder, "config.json")
+        assert mine.saved(.OpenAI) == Credential {}
+        std.sys.write_text(file, "{\"providers\":{\"openai\":{\"apiKey\":\"one\",\"baseURL\":null}}}")?
+        assert mine.saved(.OpenAI).apiKey == .Some("one")
+        // Whoever asks next is told without reading.
+        assert mine.cached_saved("openai", mark_of(file)) == .Some(mine.saved(.OpenAI))
+        // As long as the one before and written right after it, and still another file.
+        std.sys.write_text(file, "{\"providers\":{\"openai\":{\"apiKey\":\"two\",\"baseURL\":null}}}")?
+        assert mine.saved(.OpenAI).apiKey == .Some("two") && mine.saved(.OpenRouter) == Credential {}
+        std.sys.Fs.remove(file)?
+        assert mine.saved(.OpenAI) == Credential {}
+    }
+}
+
+test "a key is not remembered from settings that are a link to another file" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("gambit-keys-link")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let folder = std.sys.Fs.resolve(dir.path())?
+        let (real, link) = ("${folder}/real.json", "${folder}/config.json")
+        std.sys.write_text(real, "{}")?
+        // Windows allows links only to some users.
+        if (try std.sys.Fs.symlink(real, link)).is_err() {
+            return
+        }
+        assert mark_of(real).is_sure() && !mark_of(link).is_sure()
+    }
+}

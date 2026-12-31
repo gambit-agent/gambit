@@ -6,6 +6,11 @@ const MAX_COMPLAINT: u64 = 1_500
 /// Longest message.
 const MAX_MESSAGE: u64 = 32 * 1024 * 1024
 const MAX_HEAD: u64 = 8 * 1024
+/// The first and the longest wait for an answer of a program, before its task looks around again.
+const FIRST_WAIT_NS: u64 = 1_000_000
+const LAST_WAIT_NS: u64 = 25_000_000
+/// How often a program that nobody waits for is listened to.
+const REST_NS: u64 = 250_000_000
 
 /// How one message is told from the next.
 @derive(std.Eq, std.Show, Copy)
@@ -196,6 +201,33 @@ pub fn Pipe.hear(mut pipe: Pipe, wait_ns: u64) -> Vec<str> {
     }
     if !take_messages(pipe.framing, mut pipe.partial, mut out) {
         pipe.is_open = false
+    }
+    out
+}
+
+/// How the task of a program waits. It can listen to the program or to a bell, but not to both at once.
+/// So it listens to the program while an answer is awaited, and otherwise to the bell, which has to ring
+/// for whatever is to be sent or to be ended.
+@derive(Copy)
+pub struct Ear {
+    wait_ns: u64 = FIRST_WAIT_NS,
+}
+
+/// Something was just sent, so an answer may come soon.
+pub fn Ear.prick(mut ear: Ear) { ear.wait_ns = FIRST_WAIT_NS }
+
+/// What has come from the program, whole messages only. Waits for it a while when `is_awaited`, and
+/// otherwise until the bell has rung since `seen`, its count from before the caller looked whether there
+/// is something to do.
+pub fn Ear.listen(mut ear: Ear, mut pipe: Pipe, bell: gambit.bell.Bell, seen: u64, is_awaited: bool) -> Vec<str> {
+    let out = pipe.hear(if is_awaited { ear.wait_ns } else { 0 })
+    if !out.is_empty() {
+        ear.prick()
+    } else if is_awaited {
+        // Something else may have to be sent meanwhile. That is most likely right at the beginning.
+        ear.wait_ns = std.num.min(ear.wait_ns * 2, LAST_WAIT_NS)
+    } else if pipe.is_open {
+        bell.wait_since(seen, REST_NS)
     }
     out
 }

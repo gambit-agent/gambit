@@ -348,3 +348,59 @@ test "LM Studio says which of its models see images" {
     let known = with_local(models, "{\"data\":[{\"id\":\"a\",\"type\":\"vlm\",\"loaded_context_length\":9},{\"id\":\"b\",\"type\":\"llm\"},{\"id\":\"c\",\"type\":\"embeddings\"}]}")
     assert known.map({ model => model.images }) == [.Some(true), .Some(false), .None, .None] && known[0].context_length == 9
 }
+
+test "the messages of a request are written into one text, and it says what each would say alone" {
+    let long = "a line with \"quotes\", a \\ and a tab\there\n".repeat(40)
+    let call = ToolCall { id: "call_1", kind: "function", function: FunctionCall { name: "read", arguments: "{\"path\":\"a ü.txt\"}" } }
+    let messages: Vec<Message> = [
+        user_message("short"), user_message(long.clone()), assistant_message(.None, [call]), tool_message("call_1", long.clone()), tool_message("call_2", ""),
+        assistant_message(.Some("done — ok"), []),
+    ]
+    for (id, system) in [("m", ""), ("m", "sys"), ("m", long.clone()), ("anthropic/claude-sonnet-4.5", long.clone()), ("deepseek/deepseek-chat", "sys")] {
+        let model = model_name(id)
+        let request = ChatRequest { model: id.clone(), system: system.clone(), messages: messages.clone() }
+        let is_marked = model.provider == Provider.OpenRouter && wants_marks(model.name)
+        let points: Vec<u64> = if is_marked { cache_points(request.messages) } else { [] }
+        let notes: Vec<u64> = if is_marked { note_points(request.messages, points, !request.system.is_empty()) } else { [] }
+        // As it was made before: every message a text of its own, the system prompt from a copy.
+        let deferred = Deferred {}
+        let alone: Vec<str> = []
+        if !system.is_empty() {
+            alone.push(std.json.encode(chat_message(mut deferred, system_message(system.clone()), 0, model, is_marked)))
+            assert std.json.encode(system_chat_message(system, is_marked)) == alone[0]
+        }
+        for i in 0..messages.len() {
+            let is_point = if messages[i].role == "tool" { points.contains(i) } else { notes.contains(i) || points.contains(i) }
+            alone.push(std.json.encode(chat_message(mut deferred, messages[i], i, model, is_point)))
+        }
+        let body = chat_body(request, model)
+        assert body.contains("\"messages\":[${std.text.join(alone, ",")}],\"stream\":true")
+        // The room that is made for the body is enough, so the text is made once.
+        assert room_for(request) >= body.len()
+    }
+}
+
+test "a chat body has its parts in one order for every provider, and leaves out what is not set" {
+    let tool = "{\"type\":\"function\",\"function\":{\"name\":\"read\",\"description\":\"Read a file\",\"parameters\":{\"type\":\"object\"}}}"
+    let thought = "\"reasoning\":{\"enabled\":true,\"effort\":\"high\"}"
+    // The model, whether it is asked to count the tokens, and what it gets after the tools.
+    let cases: Vec<(str, bool, str)> = [
+        ("deepseek/deepseek-chat", false, ",${thought},\"provider\":{\"order\":[\"groq\"],\"allow_fallbacks\":false},\"session_id\":\"s1\""),
+        ("zai:glm-4.6", true, ",\"thinking\":{\"type\":\"enabled\"}"),
+        ("zai:glm-5.3", true, ",\"reasoning_effort\":\"high\""),
+        ("custom:a", true, ",${thought},\"reasoning_effort\":\"high\""),
+        ("lmstudio:a", true, ",\"reasoning_effort\":\"high\""),
+    ]
+    for (id, is_counting, after) in cases {
+        let model = model_name(id)
+        let before = if is_counting { ",\"stream_options\":{\"include_usage\":true}" } else { "" }
+        let request = ChatRequest { host: .Some("groq"), conversation: "s1", max_tokens: .Some(100), ..ask(id) }
+        let body = chat_body(request, model)
+        assert body.starts_with("{\"model\":\"${model.name}\",\"messages\":[{\"role\":\"system\",")
+        assert body.ends_with("\"tool_call_id\":\"call_1\"}],\"stream\":true${before},\"tools\":[${tool}],\"max_tokens\":100${after}}")
+        // It is written into one text, which is long enough from the start.
+        assert room_for(request) >= body.len()
+        let bare = chat_body(ChatRequest { model: id.clone(), messages: [user_message("hi")] }, model)
+        assert bare == "{\"model\":\"${model.name}\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"stream\":true${before}}"
+    }
+}
