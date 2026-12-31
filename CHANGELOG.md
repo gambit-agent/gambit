@@ -23,6 +23,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The state of a task is saved without waiting for the disk, which was most of what saving cost with many agents. After a power cut the last step of a task can be missing; its file is always whole. Settings, keys, plans and memories are saved as before.
 
 ### Fixed
+- **`Ctrl+V` attaches an image in Windows Terminal and Warp**, and in other terminals that send an empty paste for one. Before, nothing happened. `Alt+V` does the same where the terminal keeps `Ctrl+V` for itself. See [docs/guide.md](docs/guide.md#images).
+- An image file that is copied in Explorer and pasted in Warp is attached. Before, its path was pasted when it had a space.
 - **`viewImage` opens images outside of the project**, such as the screenshots and plots that commands leave in `/tmp`. Before, it refused them. Only Auto opens them without asking, and `deny` rules hold there, too. See [docs/permissions.md](docs/permissions.md#images-outside-of-the-folder).
 - Requests that a model declined were shown as free. Their cost now counts, also for the spending limit. So does that of a request that was sent twice because the first got stuck.
 - The model was told that you had sent a message when a background job had reported.

@@ -108,7 +108,7 @@ A **prompt template** is a Markdown file in `~/.gambit/prompts/` or `.gambit/pro
 | `Up` / `Down` | Earlier prompts, also of earlier sessions |
 | `Ctrl+R` | Search earlier prompts |
 | `Ctrl+S` | Set the draft aside, and bring it back |
-| `Ctrl+V` | Attach an image from the clipboard |
+| `Ctrl+V` / `Alt+V` | Attach an image from the clipboard |
 | `Ctrl+Y` | Look at attached images and long pastes |
 | `Ctrl+O` | Show or fold what tools did |
 | `Ctrl+B` | Activity: agents, commands, loops |
@@ -266,6 +266,8 @@ At the limit, everything waits before its next request, background agents includ
 ## Images
 
 **Give Gambit an image** with `Ctrl+V`, or drop the file on the terminal. With `-p` it is `--image PATH`. `Ctrl+Y` shows attached images larger.
+
+Some terminals keep `Ctrl+V` for their own paste, which only knows text. Use `Alt+V` there. Over SSH, Gambit cannot reach the images on your clipboard: copy the file to that computer and paste its path.
 
 **Gambit can open images itself** with the tool `viewImage`: "look at `docs/logo.png` and describe it". For an image where `read` may not look, such as in `/tmp`, it [asks first](permissions.md#images-outside-of-the-folder), except in Auto where commands are free. It also sees the images that tools of [MCP servers](mcp.md#results) answer with, such as screenshots. Both need a model that can see images.
 
