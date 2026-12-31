@@ -56,15 +56,22 @@ fn field(path: str, key: str) -> str needs { std.sys.Fs } {
     ""
 }
 
-/// Translate /proc/self/cgroup through a mount's root. In a cgroup namespace the path can
-/// already be relative to that root. Never follow ".." above the mount.
-fn group_folder(root: str, mount: str, group: str) -> str {
-    if group.split("/").contains("..") || group == "/" || group == root {
-        return mount.clone()
+/// The folder in `mount` of the group this process is in, or `.None` when the mount shows another part
+/// of the tree, whose limits are not ours. `root` is what the mount shows. A `..` in it means that the
+/// mount was made outside of the namespace, further up, so its own limits hold.
+fn group_folder(root: str, mount: str, group: str) -> Option<str> {
+    if group == root || root.split("/").contains("..") {
+        return .Some(mount.clone())
     }
-    let relative = group.strip_prefix("${root}/") ?? group.strip_prefix("/") ?? return mount.clone()
-    std.path.join(mount, relative)
+    if group.split("/").contains("..") {
+        return .None
+    }
+    let relative = group.strip_prefix(if root == "/" { "/" } else { "${root}/" }) ?? return .None
+    .Some(std.path.join(mount, relative))
 }
+
+/// A path as `mountinfo` writes it, which has spaces, tabs, line ends and backslashes as numbers.
+fn unescaped(path: str) -> str { path.replace("\\040", " ").replace("\\011", "\t").replace("\\012", "\n").replace("\\134", "\\") }
 
 fn Capacity.hierarchy(mut capacity: Capacity, mount: str, folder: str, controller: str) needs { std.sys.Fs } {
     let dir = folder.clone()
@@ -116,14 +123,14 @@ fn linux_capacity() -> Capacity needs { std.sys.Fs } {
         if fields.len() < 5 || fs.len() < 3 {
             continue
         }
-        let mount = fields[4].replace("\\040", " ")
-        let root = fields[3].replace("\\040", " ")
+        let mount = unescaped(fields[4])
+        let root = unescaped(fields[3])
         let options = fs[2].split(",")
         for row in groups {
             let at = row.find(":") ?? continue
             let end = row.find_from(":", at + 1) ?? continue
             let controllers = row[at + 1..end].clone().split(",")
-            let folder = group_folder(root, mount, row[end + 1..])
+            let folder = group_folder(root, mount, row[end + 1..]) ?? continue
             if fs[0] == "cgroup2" && end == at + 1 {
                 capacity.hierarchy(mount, folder, "")
             } else if fs[0] == "cgroup" {
@@ -142,7 +149,7 @@ fn linux_capacity() -> Capacity needs { std.sys.Fs } {
 fn Capacity.line(capacity: Capacity) -> str {
     let parts: Vec<str> = []
     if capacity.cpus > 0.0 {
-        let count = std.text.fmt_f64_fixed(capacity.cpus, 2)
+        let count = std.text.fmt_f64_fixed(std.num.max(capacity.cpus, 0.01), 2)
         while count.ends_with("0") {
             count = count[0..count.len() - 1].clone()
         }
@@ -152,7 +159,7 @@ fn Capacity.line(capacity: Capacity) -> str {
         parts.push(if count == "1" { "1 CPU" } else { "${count} CPUs" })
     }
     if capacity.memory > 0 {
-        parts.push("${capacity.memory / 1_048_576} MiB of memory")
+        parts.push("${std.num.max(capacity.memory / 1_048_576, 1)} MiB of memory")
     }
     if parts.is_empty() {
         return ""
