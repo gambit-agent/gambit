@@ -369,6 +369,21 @@ pub fn Board.ask_model_until(
     board.ask_model_with(access, request, heard, stopped, give_up, .None)?
 }
 
+/// What was counted for a request that ended in an error, or nothing.
+fn billed_in(news: Heard) -> gambit.providers.Usage { if news.result is .Some(.Err(.Billed { usage, .. })) { usage } else { gambit.providers.Usage {} } }
+
+/// How a request ended, with what other copies of it have cost.
+fn with_beside(done: Result<gambit.providers.Turn, gambit.providers.ChatError>, beside: gambit.providers.Usage) -> gambit.providers.Turn fails { gambit.providers.ChatError } {
+    if beside == (gambit.providers.Usage {}) {
+        return done.clone()?
+    }
+    match done {
+        .Ok(turn) => gambit.providers.Turn { beside, ..turn.clone() },
+        .Err(.Billed { detail, usage, host, refused }) => fail gambit.providers.ChatError.Billed { detail: detail.clone(), usage: gambit.providers.usage_add(usage, beside), host: host.clone(), refused },
+        .Err(error) => fail gambit.providers.ChatError.Billed { detail: error.text(), usage: beside, host: .None, refused: false },
+    }
+}
+
 /// `quietly` is set for `ask_model_quietly`, with who is shown the answer while it comes.
 fn Board.ask_model_with(
     board: Board,
@@ -389,6 +404,8 @@ fn Board.ask_model_with(
     let (text, reasoning): (str, str) = ("", "")
     let stopped_at: Option<u64> = .None
     let may_repeat = !request.crowd.is_empty()
+    // What the provider counted for copies that broke off.
+    let beside = gambit.providers.Usage {}
     loop {
         if request.snapshot_source {
             board.offer_snapshot(request.conversation, request.messages)
@@ -413,6 +430,11 @@ fn Board.ask_model_with(
                             abandon(mut state, one.0)
                         }
                     }
+                }
+            }
+            for k in 0..news.len() {
+                if k != at {
+                    beside = gambit.providers.usage_add(beside, billed_in(news[k]))
                 }
             }
             asked = [(number, since)]
@@ -440,6 +462,7 @@ fn Board.ask_model_with(
                 // While there is another one without a result, that may still answer. A model that declined
                 // would do so again.
                 if done is .Err(problem) && has_other && !(problem is .Billed { refused: true, .. }) {
+                    beside = gambit.providers.usage_add(beside, billed_in(news[i]))
                     board.state.with { mut state => drop_wire(mut state, number) }
                     asked.retain { one => one.0 != number }
                     break
@@ -449,7 +472,12 @@ fn Board.ask_model_with(
                         abandon(mut state, one.0)
                     }
                 }
-                return done.clone()?
+                for k in 0..news.len() {
+                    if k != i {
+                        beside = gambit.providers.usage_add(beside, billed_in(news[k]))
+                    }
+                }
+                return with_beside(done, beside)?
             }
         }
         // Read once: a second look at the clock may be later, and the difference below zero.

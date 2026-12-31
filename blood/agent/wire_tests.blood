@@ -128,6 +128,56 @@ test "a request that is stuck is sent again, and the first to answer counts" {
     }
 }
 
+test "what every copy of a request has cost is counted" {
+    provide { std.tasks.PoolTasks } {
+        let counted = gambit.providers.Usage { prompt_tokens: 100, completion_tokens: 10, total_tokens: 110 }
+        let broken: gambit.providers.ChatError = .Billed { detail: "gone", usage: counted, host: .None, refused: false }
+        // The other copy answers, breaks off without a count, or breaks off with one.
+        let others: Vec<(Result<gambit.providers.Turn, gambit.providers.ChatError>, u64)> = [(.Ok(a_turn()), 100), (.Err(.Http { detail: "lost" }), 100), (.Err(broken.clone()), 200)]
+        for (last, both) in others {
+            for together in [false, true] {
+                let ran = with_board({ board =>
+                    board.state.with { mut state =>
+                        for _ in 0..ENOUGH_WAITS {
+                            note_wait(mut state, "x", 1_000)
+                        }
+                    }
+                    let done = scope {
+                        let sender = fork {
+                            let first = board.queue.recv() ?? 0
+                            let second = board.queue.recv() ?? 0
+                            if together {
+                                board.state.with { mut state =>
+                                    let ends: Vec<(u64, Result<gambit.providers.Turn, gambit.providers.ChatError>)> = [(first, .Err(broken.clone())), (second, last.clone())]
+                                    for (number, result) in ends {
+                                        let at = wire_at(state, number) ?? continue
+                                        state.wires[at].result = .Some(result.clone())
+                                        state.wires[at].has_ended = true
+                                    }
+                                }
+                                board.changed.ring_one(first)
+                            } else {
+                                answer_wire(board, first, .Err(broken.clone()))
+                                answer_wire(board, second, last.clone())
+                            }
+                        }
+                        let done = try board.ask_model(an_access(), gambit.providers.ChatRequest { crowd: "x", ..a_request() }, { _ => () }, { => false })
+                        std.tasks.Task.join_ok(move sender)
+                        done
+                    }
+                    match done {
+                        // Beside, because it says nothing about how full the window is.
+                        .Ok(turn) => { assert last.is_ok() && turn.usage.prompt_tokens == 0 && turn.beside == counted },
+                        .Err(.Billed { usage, .. }) => { assert last.is_err() && usage.prompt_tokens == both },
+                        .Err(_) => { assert false },
+                    }
+                })
+                assert ran
+            }
+        }
+    }
+}
+
 test "a request that is given up returns at once and is abandoned" {
     let ran = with_board({ board =>
         let done = try board.ask_model_until(gambit.providers.Access { base_url: "http://127.0.0.1:1", key: "" }, a_request(), { _ => () }, { => false }, { => true })
