@@ -21,20 +21,18 @@ fn write_down(board: Board, id: str, home: str, event: Event) needs { Archive } 
     }
 }
 
-/// Stands between an agent and the user.
-layer Frontend.Agent(board: view Board, number: u64, task: view Task, judge: view Option<gambit.permissions.Judge>, home: view Home, move origin: Origin): Frontend needs { std.sys.Fs, Archive } {
+/// Stands between an agent and the user. `checked` is for `Board.is_stopped_since`, and begins as
+/// `std.u64.MAX`.
+layer Frontend.Agent(board: view Board, number: u64, task: view Task, judge: view Option<gambit.permissions.Judge>, home: view Home, move origin: Origin, checked: view std.sync.Atomic<u64>): Frontend needs { std.sys.Fs, Archive } {
     fn show(event: Event) {
         match event {
             .ToolStart { call, preamble } => board.note_progress(number, (preamble ?? "Using ${call.function.name}").clone()),
             .Text(_) => board.note_progress(number, "Writing its answer"),
             .Reasoning(_) => board.note_progress(number, "Thinking"),
             .Compacting => board.note_progress(number, "Compacting its context"),
-            .Spent { usage, .. } => {
-                board.note_usage(number, usage)
-                if board.is_cost_old(number, std.perf.now_ns()) {
-                    board.save(number)
-                }
-            }
+            .Spent { usage, .. } => if board.note_usage(number, usage, std.perf.now_ns()) {
+                board.save(number)
+            },
             _ => (),
         }
         tell_news(board, task.id, event, origin.root)
@@ -49,7 +47,7 @@ layer Frontend.Agent(board: view Board, number: u64, task: view Task, judge: vie
         if board.ask(number, ask) is .Some(response) && response is .Consulted(result) { result.clone() } else { gambit.tools.ToolResult { text: CANCELLED_RESULT.clone(), ok: false } }
     }
     fn read_guard(tool: str) -> gambit.permissions.ReadGuard { if judge is .Some(known) { known.read_guard(tool) } else { gambit.permissions.ReadGuard.open() } }
-    fn stopped() -> bool { board.is_stopped(number) }
+    fn stopped() -> bool { board.is_stopped_since(number, checked) }
 }
 
 /// Whose the calls of a task are.
@@ -61,14 +59,14 @@ fn tell_news(board: Board, id: str, event: Event, root: str = "") {
         .ToolEnd { call, preamble, output, status, .. } => Event.ToolEnd { call: call.clone(), preamble: preamble.clone(), output: output.clone(), status, pictures: [] },
         _ => event.clone(),
     }
-    let _ = board.news.try_send(News { id: id.clone(), event: shown, root: root.clone() })
+    if board.news.try_send(News { id: id.clone(), event: shown, root: root.clone() }).is_ok() {
+        board.changed.ring_watcher()
+    }
 }
 
-/// The system prompt of an agent.
-fn agent_prompt(work: AgentWork) -> str needs { std.sys.Fs } {
+/// The system prompt of an agent. `guide` is what all agents are told first, or all reviewers.
+fn agent_prompt(work: AgentWork, move guide: str) -> str needs { std.sys.Fs } {
     let cfg = work.config
-    // The project's documents would let a change weaken its own review.
-    let guide = if work.role.name == "reviewer" { cfg.review_prompt.clone() } else { cfg.agent_prompt.clone() }
     // Without tools it cannot work on the project. All it needs is in its prompt.
     let has_tools = !(cfg.tools is .Some(tools) && tools.is_empty())
     let parts: Vec<str> = [if has_tools { guide } else { "" }]
@@ -76,7 +74,8 @@ fn agent_prompt(work: AgentWork) -> str needs { std.sys.Fs } {
         parts.push(tree.describe())
     }
     parts.push(work.role.instructions.clone())
-    let skills = gambit.skills.installed(cfg.workspace.shelves)
+    // Most kinds of agents begin with no skill, and then nobody has to look what is installed.
+    let skills = if work.role.skills.is_empty() { [] } else { gambit.skills.installed(cfg.workspace.shelves) }
     for name in work.role.skills {
         if (try gambit.skills.find(skills, name)) is .Ok(skill) {
             parts.push(skill.instructions())
@@ -89,8 +88,8 @@ fn agent_prompt(work: AgentWork) -> str needs { std.sys.Fs } {
     std.text.join(parts.filter { part => !part.trim().is_empty() }, "\n\n")
 }
 
-/// Runs an agent. `home` is where it is kept, or empty.
-fn run_agent(board: Board, number: u64, task: Task, assigned: AgentWork, home: Home) needs {
+/// Runs an agent. `home` is where it is kept, or empty, and `commons` what the board keeps once for all.
+fn run_agent(board: Board, number: u64, task: Task, move work: AgentWork, home: Home, commons: Commons) needs {
     crypto.Crypto,
     Archive,
     http.Tls,
@@ -102,8 +101,10 @@ fn run_agent(board: Board, number: u64, task: Task, assigned: AgentWork, home: H
     std.sys.Fs,
     std.sys.Process,
 } {
-    let work = assigned.clone()
     let prompt = work.prompt.clone()
+    // What the board keeps once for all agents. This one has it for as long as it works.
+    work.config.git.variables = commons.variables.clone()
+    work.config.hooks.put_env(commons.env.clone())
     if work.asleep {
         work.history = Archive.recall(home.folder)
         // It was closed before it had begun.
@@ -133,7 +134,11 @@ fn run_agent(board: Board, number: u64, task: Task, assigned: AgentWork, home: H
     }
     // Whoever looks at the agent sees what it was told.
     tell_news(board, task.id, Event.Heard { letter: Letter.Starter { text: prompt.clone() } }, if work.tree is .Some(tree) { tree.root.clone() } else { work.config.workspace.root.clone() })
-    let cfg = AgentConfig { system_prompt: agent_prompt(work), ..work.config.clone() }
+    let system = agent_prompt(work, commons.guide.clone())
+    // It runs with the settings it was given. What stays behind for the board is a copy without the
+    // environment.
+    let kept = work.config.lean()
+    let cfg = AgentConfig { system_prompt: system, ..std.mem.replace(mut work.config, kept) }
     if work.tree is .Some(tree) {
         cfg.workspace.root = tree.root.clone()
         // It works apart from the user's files, so the other folders are there to read.
@@ -151,7 +156,9 @@ fn run_agent(board: Board, number: u64, task: Task, assigned: AgentWork, home: H
         cfg.begin_changes()
     }
     let reach = reach_of(cfg, board)
-    let outcome = provide { Model.Live(cfg.keys, board), Outside.Live(reach), Frontend.Agent(board, number, task, cfg.judge, home, origin_of(task, cfg)) } {
+    let checked = std.sync.Atomic.new(std.u64.MAX)
+    let listener = Listener { number, id: task.id.clone(), root: cfg.workspace.root.clone(), home: home.folder.clone() }
+    let outcome = provide { Model.OfAgent(cfg.keys, board, listener), Outside.Live(reach), Frontend.Agent(board, number, task, cfg.judge, home, origin_of(task, cfg), checked) } {
         let refused: Option<str> = .None
         if work.history.is_empty() {
             let started = run_hooks(cfg, gambit.hooks.Occasion {
@@ -166,14 +173,14 @@ fn run_agent(board: Board, number: u64, task: Task, assigned: AgentWork, home: H
         if !home.folder.is_empty() && Archive.told(home.folder, prompt) is .Some(problem) {
             tell_news(board, task.id, Event.Warning { text: problem.clone() })
         }
-        if refused is .Some(why) { not_run("A hook of the user kept this agent from starting: ${why}") } else { run_prompt(cfg, .Some(board), work.history.clone(), prompt) }
+        if refused is .Some(why) { not_run("A hook of the user kept this agent from starting: ${why}") } else { run_prompt(cfg, .Some(board), std.mem.take(mut work.history), prompt) }
     }
     let output = outcome.text.trim().clone()
     if work.tree is .Some(tree) {
         // However it ended: one that failed may still have useful changes.
         let finished = board.trees.with { mut count =>
             count += 1
-            try gambit.roles.finish_worktree(tree, work.config.git)
+            try gambit.roles.finish_worktree(tree, cfg.git)
         }
         match finished {
             .Ok(note) => if note is .Some(text) {
@@ -187,14 +194,12 @@ fn run_agent(board: Board, number: u64, task: Task, assigned: AgentWork, home: H
         output = "${output}\n\n[Agent stopped at its limit of ${cfg.max_steps} turns. Its work may be unfinished.]"
         error = ""
     }
-    board.note_hurry(number, outcome.hurried)
     board.outer.lsp.forget(task.id)
-    board.remember(number, AgentWork { history: outcome.messages, ..work })
-    board.finish(number, if error.is_empty() { .Completed } else { .Failed }, output, error, std.sys.Clock.now())
+    board.finish_agent(number, AgentWork { history: outcome.messages, ..work }, outcome.hurried, if error.is_empty() { .Completed } else { .Failed }, output, error, std.sys.Clock.now())
 }
 
 /// Runs an agent unless another Gambit does. Its lock goes away with the program, however it ends.
-fn run_locked(board: Board, number: u64, task: Task, work: AgentWork) needs {
+fn run_locked(board: Board, number: u64, task: Task, move work: AgentWork, commons: Commons) needs {
     crypto.Crypto,
     Archive,
     http.Tls,
@@ -208,18 +213,18 @@ fn run_locked(board: Board, number: u64, task: Task, work: AgentWork) needs {
 } {
     let home = Home { folder: home_of(work, task) }
     if home.folder.is_empty() {
-        return run_agent(board, number, task, work, home)
+        return run_agent(board, number, task, move work, home, commons)
     }
     match try std.sys.Fs.try_lock_path(lock_path(home.folder)) {
         .Ok(got) => match move got {
             .Some(lock) => {
-                run_agent(board, number, task, work, home)
+                run_agent(board, number, task, move work, home, commons)
                 std.sys.Fs.Lock.release(move lock)
             }
             .None => board.finish(number, .Failed, "", "it is already working in another Gambit window", std.sys.Clock.now()),
         },
         // Not every disk has locks.
-        .Err(_) => run_agent(board, number, task, work, home),
+        .Err(_) => run_agent(board, number, task, move work, home, commons),
     }
 }
 
@@ -240,7 +245,39 @@ fn run_job(board: Board, number: u64, id: u64) needs {
     std.os.Libc,
     std.sys.ProcSys,
 } {
-    run_work(board, number)
+    let next = number
+    loop {
+        board.state.with { mut state => state.helpers.push(next) }
+        run_work(board, next)
+        // The end of an agent calls the next one of its batch. This thread is awake and has nothing
+        // to do, so it runs that one itself: handing it to the dispatcher would wake two threads.
+        let called: Vec<u64> = board.state.with { mut state =>
+            state.helpers.retain { one => one != next }
+            let called: Vec<u64> = []
+            for one in state.handed {
+                if one.0 == next {
+                    called.push(one.1)
+                }
+            }
+            state.handed.retain { one => one.0 != next }
+            called
+        }
+        if called.is_empty() {
+            break
+        }
+        // Work ends once. If it ever called more, the dispatcher has the rest.
+        for i in 1..called.len() {
+            let _ = board.queue.try_send(called[i])
+        }
+        match board.take_place(called[0]) {
+            .Begin(begun) => next = begun,
+            .Write => {
+                write_waiting(board)
+                break
+            }
+            .Wait => break,
+        }
+    }
     board.state.with { mut state => state.ended.push(id) }
 }
 
@@ -260,15 +297,18 @@ fn run_work(board: Board, number: u64) needs {
     std.os.Libc,
     std.sys.ProcSys,
 } {
-    if board.send_request(number) {
-        return
-    }
-    if board.errand(number) is .Some(errand) {
-        return run_errand(board, errand)
-    }
-    board.note_created(number, std.sys.Clock.wall().ns)
-    if board.work_is_loop(number) {
-        return step_loop(board, number)
+    match board.what_is(number, std.sys.Clock.wall().ns) {
+        .Wire => {
+            let _ = board.send_request(number, number)
+            // It stays for the requests that come next, so that nobody has to start a task for each.
+            while board.next_request(number) is .Some(wire) {
+                let _ = board.send_request(wire, number)
+            }
+            return
+        }
+        .Errand(errand) => return run_errand(board, errand),
+        .Loop => return step_loop(board, number),
+        .Work => (),
     }
     // Saved before and after, so that work that is cut off is found as such.
     board.save(number)
@@ -278,26 +318,39 @@ fn run_work(board: Board, number: u64) needs {
         board.finish(number, .Cancelled, "", "", std.sys.Clock.now())
     }
     board.save(number)
-    board.let_go()
     // Its end can be the beginning for others.
-    board.recruit()
+    if board.let_go(number) {
+        board.recruit()
+    }
 }
 
 /// How many of a team's many agents stay on the board when they are done, for whoever looks at it.
 const KEPT_PASSING: u64 = 100
 
+/// Whether an agent is one of the many of a kind and is kept in files, so that it can leave the board.
+fn is_passing(entry: Entry) -> bool {
+    entry.work is .Agent(work) && work.passing && !work.config.data_dir.is_empty() && !entry.task.session.is_empty()
+}
+
 /// Lets go of the agents of a kind that are done, except for the last ones. A swarm can have tens of
 /// thousands, and everyone who looks for something on the board would have to pass all of them.
-fn Board.let_go(board: Board) {
-    board.state.with { mut state =>
+/// `number` is the work that has just ended: only the end of one of the many makes them more.
+/// Answers whether there are teams, whose agents may have something to do now.
+fn Board.let_go(board: Board, number: u64) -> bool {
+    let has_teams = false
+    let is_less = board.state.with { mut state =>
+        has_teams = !state.teams.is_empty()
+        if !(find_number(state, number) is .Some(i) && is_passing(state.entries[i])) {
+            return false
+        }
         let done: Vec<u64> = []
         for entry in state.entries {
-            if entry.task.status.is_over() && entry.work is .Agent(work) && work.passing && !home_of(work, entry.task).is_empty() {
+            if entry.task.status.is_over() && is_passing(entry) {
                 done.push(entry.number)
             }
         }
         if done.len() <= KEPT_PASSING * 2 {
-            return
+            return false
         }
         let last = done[done.len() - KEPT_PASSING]
         for entry in state.entries {
@@ -310,7 +363,14 @@ fn Board.let_go(board: Board) {
             }
         }
         state.entries.retain { entry => entry.number >= last || !done.contains(entry.number) }
+        index_again(mut state)
+        true
     }
+    if is_less {
+        // Whoever asks whether it was stopped is told so when it is not on the board.
+        board.changed.note_stop()
+    }
+    has_teams
 }
 
 /// What agents of a conversation have cost that are no longer on the board.
@@ -354,19 +414,20 @@ fn carry_out(board: Board, number: u64) needs {
     std.os.Libc,
     std.sys.ProcSys,
 } {
-    if board.is_side(number) {
+    let .Some(found) = board.assignment(number) else { return }
+    let task = found.task.clone()
+    let .Some(work) = std.mem.take(mut found.work) else {
         match board.take_side(number) {
-            .Some(found) => {
-                let (task, side) = found
-                run_side(board, number, task, move side)
+            .Some(taken) => {
+                let (side_task, side) = taken
+                run_side(board, number, side_task, move side)
             }
             .None => board.finish(number, .Cancelled, "", "", std.sys.Clock.now()),
         }
         return
     }
-    let .Some((task, work)) = board.work_of(number) else { return }
-    match work {
-        .Agent(assigned) => run_locked(board, number, task, assigned),
+    match move work {
+        .Agent(assigned) => run_locked(board, number, task, move assigned, found.commons),
         .Command { workspace, command, .. } => {
             // A server in the background would keep its place for ever.
             let is_counted = !task.background && !task.started_by.is_empty()
@@ -486,11 +547,14 @@ pub fn dispatch(
                 .Wait => (),
             }
         }
+        // Tasks that wait for a request wait by their own number: they are told that there will be none.
+        changed.ring_all()
         let left: Vec<Job> = Vec.new_linear()
         loop {
             let job = running.pop_linear() catch { std.NotFound { .. } => break }
             let number = job.number
-            if state.with({ mut now => now.abandoned.contains(number) }) {
+            // A task whose request nobody waits for may be stuck at a provider that has gone silent.
+            if state.with({ mut now => now.abandoned.contains(number) || now.sending.any({ one => one.0 == number && now.abandoned.contains(one.1) }) }) {
                 left.push_linear(move job)
             } else {
                 let Job { task, .. } = move job

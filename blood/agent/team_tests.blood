@@ -182,11 +182,13 @@ test "agents of a kind leave the board when they are done, but not what they cos
         for i in 1..=400u64 {
             board.finish(i, .Completed, "", "", 2)
         }
-        board.let_go()
+        // The end of one that stays, or of other work, lets nobody go.
+        assert !board.let_go(4) && !board.let_go(9_999) && board.tasks("s").len() == 500
+        assert !board.let_go(400)
         let left = board.tasks("s")
         assert left.len() == 201 && left[0].id == "p3" && left[200].id == "p499" && board.gone_cost("s") == 149.5 && board.gone_cost("x") == 0.0
-        board.let_go()
-        assert board.tasks("s").len() == 201
+        assert !board.let_go(400)
+        assert board.tasks("s").len() == 201 && board.task("p0").is_none() && board.task("p499").is_some()
     })
     assert ran
 }
@@ -482,6 +484,84 @@ test "an older copy that is written slowly does not outlive the end of Gambit" {
             }
             board.save_teams()
             assert (saved_team("/data", "s") ?? { assert false; return }).name == "newest"
+        })
+        assert ran
+    }
+}
+
+test "what a member does wakes its team when somebody waits there, and otherwise only whoever shows it" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Capture, Frontend.Print } {
+        let ran = with_board({ board =>
+            board.state.with { mut state => state.room = 2 }
+            let _ = use_tool(lead(), board, "startTeam", a_team("", "${ONE_TASK},${ONE_TASK},${ONE_TASK},${ONE_TASK}"))
+            let .Some((first, _)) = board.work_of(1) else { assert false; return }
+            let probe = AgentConfig { me: first.id.clone(), team: "t", role: "explorer", ..lead() }
+            let (all, few, shown) = (board.changed.count(), board.changed.count_few(), board.shown())
+            assert use_tool(probe, board, "teamTasks", complete(1)).contains("Task #3")
+            // In a team of a kind nobody waits: the conversation and whoever keeps the time sleep on.
+            assert board.changed.count() == all && board.changed.count_few() == few && board.shown() > shown
+            // The end of a member is news for whoever waits for agents, but nothing to keep the time for.
+            board.finish(1, .Completed, "done", "", 2)
+            assert board.changed.count() > all && board.changed.count_few() == few
+            // One that fails may make the team rest.
+            board.finish(2, .Failed, "", "provider answered 500: down", 2)
+            assert board.changed.count_few() > few
+        })
+        assert ran
+        let also = with_board({ board =>
+            board.state.with { mut state => state.room = 4 }
+            let _ = use_tool(lead(), board, "startTeam", a_team("w", "${ONE_TASK},${ONE_TASK}"))
+            assert next_step(board, member_config(board, "w"), "nothing for me") == "wait"
+            let .Some((second, _)) = board.work_of(2) else { assert false; return }
+            let probe = AgentConfig { me: second.id.clone(), team: "t", role: "explorer", ..lead() }
+            let few = board.changed.count_few()
+            assert use_tool(probe, board, "teamTasks", complete(1)).contains("completed")
+            // The one that waits looks for work now, and everyone is told as for any other news.
+            assert board.changed.count_few() > few
+        })
+        assert also
+    }
+}
+
+test "a member that ends well ends the rest of its team at once" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Capture, Frontend.Print } {
+        let ran = with_board({ board =>
+            board.state.with { mut state => state.room = 2 }
+            let _ = use_tool(lead(), board, "startTeam", a_team("", "${ONE_TASK},${ONE_TASK}"))
+            // The first stays at work while the others fail one after the other.
+            let number: u64 = 2
+            while !(board.team("s") ?? { assert false; return }).resting {
+                board.finish(number, .Failed, "", "provider answered 500: down", 2)
+                board.recruit()
+                number += 1
+            }
+            board.look_at_teams()
+            assert board.state.with { mut state => state.teams[0].rest_until > 0 }
+            // Nobody has to wake whoever keeps the time for that.
+            let few = board.changed.count_few()
+            board.finish(1, .Completed, "done", "", 2)
+            assert board.changed.count_few() == few && board.state.with { mut state => state.teams[0].rest_until == 0 && !state.teams[0].team.resting }
+        })
+        assert ran
+    }
+}
+
+test "a team is written down when it is due, also when nobody is to be started" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Capture, Frontend.Print } {
+        let cfg = AgentConfig { data_dir: "/data", ..lead() }
+        let ran = with_board({ board =>
+            board.state.with { mut state => state.room = 2 }
+            let _ = use_tool(cfg, board, "startTeam", a_team("", "${ONE_TASK},${ONE_TASK}"))
+            assert (saved_team("/data", "s") ?? { assert false; return }).count_completed() == 0
+            let .Some((first, _)) = board.work_of(1) else { assert false; return }
+            let probe = AgentConfig { me: first.id.clone(), team: "t", role: "explorer", ..cfg.clone() }
+            // Written a moment ago: what happens now is written down later.
+            let _ = use_tool(probe, board, "teamTasks", complete(1))
+            assert board.vacancies().1 == false && (saved_team("/data", "s") ?? { assert false; return }).count_completed() == 0
+            board.state.with { mut state => state.teams[0].saved_at = 1 }
+            assert board.vacancies().1
+            board.recruit()
+            assert (saved_team("/data", "s") ?? { assert false; return }).count_completed() == 1 && !board.vacancies().1
         })
         assert ran
     }
