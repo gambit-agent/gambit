@@ -405,7 +405,7 @@ fn is_passing(error: ChatError) -> bool {
     match error {
         .Http(_) | .BadStream(_) => true,
         .Status { status, wait_ms, .. } => (status == 408 || status == 409 || status == 424 || status == 429 || status >= 500) && (wait_ms ?? 0) <= LONGEST_WAIT_MS,
-        .InvalidHeader(_) | .Refused(_) => false,
+        .InvalidHeader(_) | .Refused(_) | .Billed { .. } => false,
     }
 }
 
@@ -443,6 +443,10 @@ pub fn stream_chat(access: Access, request: ChatRequest, on_event: |Event| -> bo
         let error = match (if bare is .Some(less) { try attempt(access, less, model, mut draft, on_event, stopped) } else { try attempt(access, request, model, mut draft, on_event, stopped) }) {
             .Ok(turn) => return turn,
             .Err(error) => named_error(error, model.provider),
+        }
+        // A retry would make another paid request before the caller could check its limit.
+        if draft.usage != (Usage {}) {
+            fail ChatError.Billed { detail: error.text(), usage: draft.usage, host: draft.host, refused: error is .Refused(_) }
         }
         // What was said cannot be taken back.
         if draft.is_begun() || stopped() {

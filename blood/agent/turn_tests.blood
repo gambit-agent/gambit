@@ -7,6 +7,9 @@ layer Model.Script: Model {
         shown: bool,
     ) -> gambit.providers.Turn fails { gambit.providers.ChatError } {
         let last = request.messages[request.messages.len() - 1]
+        if request.model == "declined" {
+            fail gambit.providers.ChatError.Billed { detail: "declined", usage: gambit.providers.Usage { cost: 0.5, prompt_tokens: 10, completion_tokens: 3 }, host: .None, refused: true }
+        }
         if request.model == "broken" {
             fail gambit.providers.ChatError.Status { status: 500, detail: "down", wait_ms: .None }
         }
@@ -182,6 +185,16 @@ test "a turn that fails or never ends says why" {
         assert costly.steps == 2 && costly.error == .Some("spending limit of $0.75 reached")
         // Every call has its result, so the conversation can go on.
         assert endless.messages[endless.messages.len() - 1].role == "tool"
+    }
+}
+
+test "a charged refusal counts once against the conversation and run limit" {
+    provide { Outside.Nothing, std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Capture, Model.Script, Frontend.Print } {
+        let cfg = AgentConfig { data_dir: "/data", session: "s", max_cost: .Some(0.5), ..config("declined") }
+        let outcome = run_prompt(cfg, .None, [], "look")
+        assert outcome.error == .Some("declined") && outcome.usage.cost == 0.5 && outcome.usage.prompt_tokens == 10
+        assert book_of(cfg).entries().len() == 1 && cost_so_far(cfg, .None, 0.0) == 0.5
+        assert out_of_money(cfg, .None, 0.0).is_some()
     }
 }
 

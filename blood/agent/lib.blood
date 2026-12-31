@@ -109,7 +109,7 @@ pub layer Model.Live(keys: view gambit.accounts.Keys, board: view Board): Model 
                     .Again => (),
                 }
             }
-        }, { => Frontend.stopped() })?
+        }, { => Frontend.stopped() }) catch { error => fail keys.priced_error(request.model, error) }
         turn.usage.cost = keys.cost(request.model, turn.usage)
         if is_kept {
             board.keep_cache(access, request, sent, turn.usage, keys.prices(request.model))
@@ -136,7 +136,7 @@ layer Model.OfAgent(keys: view gambit.accounts.Keys, board: view Board, listener
     fn step(request: gambit.providers.ChatRequest, shown: bool) -> gambit.providers.Turn fails { gambit.providers.ChatError } {
         let access = keys.access(gambit.providers.model_name(request.model).provider)?
         let shown_to: Option<Listener> = if shown { .Some(listener.to_owned()) } else { .None }
-        let turn = board.ask_model_quietly(access, request, shown_to, { => Frontend.stopped() })?
+        let turn = board.ask_model_quietly(access, request, shown_to, { => Frontend.stopped() }) catch { error => fail keys.priced_error(request.model, error) }
         turn.usage.cost = keys.cost(request.model, turn.usage)
         turn
     }
@@ -861,8 +861,14 @@ pub fn run_prompt(
         let estimated = room.overhead + gambit.compaction.count_tokens(messages)
         let size = std.num.max(estimated, room.counted(steps, context_tokens))
         let step_window = room.settle_window(cfg, plan.model, size)
+        let before_fit = usage.cost
         messages = room.fit(cfg, board, plan.model, step_window, std.mem.take(mut messages), estimated, steps, context_tokens, mut usage)
         if Frontend.stopped() {
+            break
+        }
+        // A summary, including one the provider declined, can have used up the budget.
+        if usage.cost > before_fit && out_of_money(cfg, board, usage.cost) is .Some(why) {
+            error = .Some(why.clone())
             break
         }
         if !model_checked || plan.model != checked_model {
@@ -953,7 +959,9 @@ pub fn run_prompt(
                 request.messages = std.mem.take(mut messages)
                 let again = try Model.step(request, is_open)
                 messages = std.mem.take(mut request.messages)
-                if again.is_ok() {
+                if again is .Err(.Billed { .. }) {
+                    answer = again
+                } else if again.is_ok() {
                     answer = again
                     blind = true
                     has_refused = true
@@ -964,11 +972,16 @@ pub fn run_prompt(
         system = std.mem.take(mut request.system)
         restore_tool_pictures(mut messages, move held)
         tell_answer(cfg, "step", plan.model, answer, std.perf.now_ns() - asked)
+        let purpose: gambit.usage.Purpose = if cfg.me.is_empty() { .Conversation } else { .Agent }
         let turn = match answer {
             .Ok(turn) => turn,
             // The answer is there already, so whoever is not reached has nothing to add to it.
-            .Err(_) if was_told => gambit.providers.Turn { message: gambit.providers.assistant_message(.Some("Done."), []), usage: gambit.providers.Usage {}, finish_reason: .None, model: .None, reasoning: "" },
+            .Err(problem) if was_told => gambit.providers.Turn { message: gambit.providers.assistant_message(.Some("Done."), []), usage: if problem is .Billed { usage: paid, .. } { gambit.providers.Usage { total_tokens: 0, ..paid } } else { gambit.providers.Usage {} }, finish_reason: .None, model: .None, reasoning: "" },
             .Err(problem) => {
+                if problem is .Billed { usage: paid, host, .. } {
+                    usage = gambit.providers.usage_add(usage, paid)
+                    spend(cfg, board, purpose, plan.model, paid, 0, host)
+                }
                 error = .Some(problem.text())
                 failure = .Provider(problem.clone())
                 break
@@ -982,7 +995,7 @@ pub fn run_prompt(
         if turn.usage.total_tokens > 0 {
             context_tokens = turn.usage.total_tokens
         }
-        spend(cfg, board, if cfg.side { .Side } else if cfg.me.is_empty() { .Conversation } else { .Agent }, plan.model, turn.usage, context_tokens, turn.host)
+        spend(cfg, board, purpose, plan.model, turn.usage, context_tokens, turn.host)
         let said = (turn.message.content ?? "").clone()
         // A stopped stream may hold half a tool call, so only its text is kept.
         let calls: Vec<gambit.providers.ToolCall> = if Frontend.stopped() { [] } else { turn.message.tool_calls.clone() }
