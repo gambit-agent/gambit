@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 - **`Ctrl+V` attaches an image in Windows Terminal and Warp**, and in other terminals that send an empty paste for one. Before, nothing happened. `Alt+V` does the same where the terminal keeps `Ctrl+V` for itself. See [docs/guide.md](docs/guide.md#images).
+- An image file that is copied in Explorer and pasted in Warp is attached. Before, its path was pasted when it had a space.
 
 ## [0.33.0] — 2026-12-31
 
