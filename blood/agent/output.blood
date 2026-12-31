@@ -178,13 +178,10 @@ fn fit_result(cfg: AgentConfig, move text: str, budget: u64) -> str needs { std.
     "${excerpt(text, limit - note.len() - 1)}\n${note}"
 }
 
-/// After the normal hooks, tool restrictions and read rules. Grant only a named output file
-/// in this conversation, never a directory or a link to something else.
-fn saved_read(cfg: AgentConfig, call: gambit.providers.ToolCall) -> Option<gambit.tools.ToolResult> needs { std.sys.Fs } {
-    if gambit.tools.canonical_id(call.function.name) != "read" {
-        return .None
-    }
-    let args = gambit.tools.parse_args<gambit.tools.ReadArgs>(call.function.arguments) ?? return .None
+/// Where the saved output really is that a call of `read` names, or `.None`. Only a file of this
+/// conversation counts, by the name Gambit gave it: never the folder, nor a link to something else.
+/// Ask after the hooks and rules for the call.
+fn saved_file(cfg: AgentConfig, args: gambit.tools.ReadArgs) -> Option<str> needs { std.sys.Fs } {
     if !gambit.paths.is_absolute(args.path) || !args.path.ends_with(".txt") {
         return .None
     }
@@ -199,8 +196,24 @@ fn saved_read(cfg: AgentConfig, call: gambit.providers.ToolCall) -> Option<gambi
     }
     let actual = std.sys.Fs.resolve(args.path) ?? return .None
     let expected = gambit.paths.join(output_folder(std.sys.Fs.resolve(cfg.data_dir) ?? return .None, cfg.session), name)
-    if !gambit.paths.same(actual, expected) {
+    if gambit.paths.same(actual, expected) { .Some(actual) } else { .None }
+}
+
+/// A page of saved output, when that is what the call reads.
+fn saved_read(cfg: AgentConfig, call: gambit.providers.ToolCall) -> Option<gambit.tools.ToolResult> needs { std.sys.Fs } {
+    if gambit.tools.canonical_id(call.function.name) != "read" {
         return .None
     }
+    let args = gambit.tools.parse_args<gambit.tools.ReadArgs>(call.function.arguments) ?? return .None
+    let actual = saved_file(cfg, args) ?? return .None
     .Some(text_result(try gambit.tools.read_log(actual, args)))
+}
+
+/// The workspace for a call of a script, which reads saved output as the text it is.
+fn workspace_for(cfg: AgentConfig, name: str, arguments: str) -> gambit.tools.Workspace needs { std.sys.Fs } {
+    let out = cfg.workspace.clone()
+    if name == "read" && (try gambit.tools.parse_args<gambit.tools.ReadArgs>(arguments)) is .Ok(args) && saved_file(cfg, args).is_some() {
+        out.readable.push(args.path.clone())
+    }
+    out
 }
