@@ -715,6 +715,9 @@ fn nothing_to_add(problem: Option<gambit.providers.ChatError>) -> gambit.provide
 
 /// Takes back the last message that says `text`. Hooks may have added something after it.
 fn take_out(mut messages: Vec<gambit.providers.Message>, text: str) {
+    if text.is_empty() {
+        return
+    }
     for back in 1..messages.len() + 1 {
         let at = messages.len() - back
         if messages[at].role == "user" && (messages[at].content ?? "") == text {
@@ -859,6 +862,8 @@ pub fn run_prompt(
     // The last thing the model was told is of work it would lose, and how.
     let is_told = false
     let told_text = ""
+    // What a hook said to that question. It goes with it.
+    let told_note = ""
     let (tools, waiting) = offered_tools(cfg, Outside.tools(), board.is_some())
     if !cfg.team.is_empty() {
         tools.append_move(member_defs())
@@ -926,8 +931,13 @@ pub fn run_prompt(
             break
         }
         if !plan.note.is_empty() && plan.refused.is_none() {
-            // It stays in the conversation: taken out again, it would cost what the provider has cached.
-            messages.push(hear_hook(plan.note))
+            if is_told {
+                told_note = letter_text(Letter.Hook { text: plan.note.clone() })
+                messages.push(gambit.providers.user_message(told_note.clone()))
+            } else {
+                // It stays in the conversation: taken out again, it would cost what the provider has cached.
+                messages.push(hear_hook(plan.note))
+            }
         }
         // A request that a hook held back is not made, so nothing has to be fitted or paid for it.
         let is_made = plan.refused.is_none()
@@ -1040,18 +1050,21 @@ pub fn run_prompt(
         let answer: Result<gambit.providers.Turn, gambit.providers.ChatError> = if plan.refused.is_some() { .Ok(nothing_to_add(.None)) } else { try Model.step(request, is_open) }
         messages = std.mem.take(mut request.messages)
         let has_refused = false
+        let purpose: gambit.usage.Purpose = if cfg.side { .Side } else if cfg.me.is_empty() { .Conversation } else { .Agent }
         if !blind && is_about_pictures(answer) && !Frontend.stopped() {
+            // The try may have cost something. That is paid here, before another one, and only once.
+            if answer is .Err(problem) && problem is .Billed { usage: paid, host, .. } {
+                usage = gambit.providers.usage_add(usage, paid)
+                spend(cfg, board, purpose, plan.model, paid, 0, host)
+                answer = .Err(problem.billed(gambit.providers.Usage {}, gambit.providers.Usage {}, .None))
+            }
             let rest = hold_tool_pictures(mut messages, true)
-            if !rest.is_empty() {
-                held.append_move(rest)
+            let is_worth_it = !rest.is_empty()
+            held.append_move(rest)
+            if is_worth_it && has_money(cfg, board, usage.cost) {
                 request.messages = std.mem.take(mut messages)
                 let again = try Model.step(request, is_open)
                 messages = std.mem.take(mut request.messages)
-                // The first try may have cost something, and its answer is not used.
-                if answer is .Err(.Billed { usage: paid, host, .. }) && (again.is_ok() || again is .Err(.Billed { .. })) {
-                    usage = gambit.providers.usage_add(usage, paid)
-                    spend(cfg, board, if cfg.side { .Side } else if cfg.me.is_empty() { .Conversation } else { .Agent }, plan.model, paid, 0, host)
-                }
                 if again is .Err(.Billed { .. }) {
                     answer = again
                 } else if again.is_ok() {
@@ -1072,11 +1085,10 @@ pub fn run_prompt(
         if stand_in is .Some(one) {
             answer = .Ok(one.clone())
         }
-        let purpose: gambit.usage.Purpose = if cfg.side { .Side } else if cfg.me.is_empty() { .Conversation } else { .Agent }
         let turn = match answer {
             .Ok(turn) => turn,
             .Err(problem) => {
-                if problem is .Billed { usage: paid, host, .. } {
+                if problem is .Billed { usage: paid, host, .. } && paid != (gambit.providers.Usage {}) {
                     usage = gambit.providers.usage_add(usage, paid)
                     spend(cfg, board, purpose, plan.model, paid, 0, host)
                 }
@@ -1108,9 +1120,14 @@ pub fn run_prompt(
             is_told = false
             if is_over {
                 take_out(mut messages, told_text)
+                take_out(mut messages, told_note)
                 said = if answers.is_empty() { "" } else { answers[answers.len() - 1].clone() }
             } else {
-                Frontend.show(Event.Heard { letter: Letter.Hook { text: told_text.clone() } })
+                for text in [told_text.clone(), told_note.clone()] {
+                    if !text.is_empty() {
+                        Frontend.show(Event.Heard { letter: Letter.Hook { text: text.clone() } })
+                    }
+                }
                 // Also without words: what the model says after the wait comes as it is written.
                 Frontend.show(Event.Text { text: "\n\n${said}" })
             }
@@ -1291,6 +1308,7 @@ pub fn run_prompt(
             if lost_work(cfg, board, usage.cost, cfg.max_steps - std.num.min(steps - first_step, cfg.max_steps)) is .Some(text) {
                 is_told = true
                 told_text = text.clone()
+                told_note = ""
                 // Shown and saved only when the model has more to do for it.
                 messages.push(gambit.providers.user_message(text))
                 continue
@@ -1314,6 +1332,7 @@ pub fn run_prompt(
     if is_told {
         // It was never answered, and nobody has seen it.
         take_out(mut messages, told_text)
+        take_out(mut messages, told_note)
     }
     if error is .Some(why) {
         tell_failure(cfg, if Frontend.stopped() { .Interrupted } else { failure }, why, answers)
