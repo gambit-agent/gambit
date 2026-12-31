@@ -511,12 +511,7 @@ test "whoever shows the board is told of what is shown, and whoever keeps the ti
 priv fn handed_to(board: Board, number: u64, end: || -> ()) -> Vec<u64> {
     board.state.with { mut state => state.helpers.push(number) }
     end()
-    board.state.with { mut state =>
-        state.helpers.retain { one => one != number }
-        let called: Vec<u64> = state.handed.filter({ one => one.0 == number }).map { one => one.1 }
-        state.handed.retain { one => one.0 != number }
-        called
-    }
+    board.take_handed(number)
 }
 
 test "the job of an agent that ends is handed the next of its batch, and nobody else is called for it" {
@@ -541,6 +536,20 @@ test "the job of an agent that ends is handed the next of its batch, and nobody 
         // The end of an agent keeps what it knew and why it hurried, with its end.
         let .Some((ended, .Agent(kept))) = board.work_of(3) else { assert false; return }
         assert ended.status == TaskStatus.Completed && ended.hurried == .Some(Hurry.Steps) && kept.history.len() == 1 && board.output("c") == "out"
+        assert board.state.with { mut state => state.helpers.is_empty() && state.handed.is_empty() }
+    })
+}
+
+test "the end of an agent begins no other one once Gambit is being closed" {
+    assert with_board({ board =>
+        for id in ["a", "b", "c"] {
+            board.add(task(id, "", false), work("x", 1))
+        }
+        while called(board) > 0 {}
+        assert begins(board, 1) == 1 && board.begin(1, 1)
+        std.sync.Channel.close(board.queue)
+        assert handed_to(board, 1, { => board.finish(1, .Completed, "", "", 2) }).is_empty()
+        assert seen(board, "b").status is .Waiting && seen(board, "c").status is .Waiting
         assert board.state.with { mut state => state.helpers.is_empty() && state.handed.is_empty() }
     })
 }

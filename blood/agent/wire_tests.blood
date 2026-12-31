@@ -246,6 +246,47 @@ test "an agent sleeps until its answer is complete, and whoever sends its reques
     }
 }
 
+test "the wait for an answer that is nothing but calls of tools is noted, too" {
+    provide { std.tasks.PoolTasks, Archive.Nothing } {
+        assert with_board({ board =>
+            for round in 1..4u64 {
+                let done = scope {
+                    let sender = fork { answer_wire(board, board.queue.recv() ?? 0, .Ok(a_turn())) }
+                    let asked = gambit.providers.ChatRequest { crowd: "x", ..a_request() }
+                    // Both ways count alike.
+                    let done = if round == 3 { try board.ask_model(an_access(), asked, { _ => () }, { => false }) } else { try board.ask_model_quietly(an_access(), asked, .None, { => false }) }
+                    std.tasks.Task.join_ok(move sender)
+                    done
+                }
+                assert done.is_ok() && board.state.with { mut state => state.crowds[0].answered == round && state.crowds[0].waits.len() == round }
+            }
+        })
+    }
+}
+
+test "of two copies of a request only the one that begins first is shown" {
+    provide { std.tasks.PoolTasks, Archive.Nothing } {
+        assert with_board({ board =>
+            board.add(task("a", "", false), work("", 0))
+            let who = Listener { number: 1, id: "a", root: "/w", home: "" }
+            let quiet = Quiet { listener: .Some(who), posted: 0, crowd: "x", has_rival: true }
+            board.state.with { mut state =>
+                add_wire(mut state, Wire { number: 8, asker: 8, access: an_access(), request: .None, quiet: .Some(quiet.clone()) })
+                add_wire(mut state, Wire { number: 9, asker: 8, access: an_access(), request: .None, quiet: .Some(quiet) })
+            }
+            let (first, second) = (std.sync.Atomic.new(0u64), std.sync.Atomic.new(0u64))
+            assert board.hear_quietly(9, 8, .Text("b"), second) && board.hear_quietly(8, 8, .Text("a"), first) && board.hear_quietly(9, 8, .Text("c"), second)
+            let shown: Vec<Event> = []
+            while board.news.try_recv() is .Ok(one) {
+                shown.push(one.event.clone())
+            }
+            assert shown == [Event.Text { text: "b" }, Event.Text { text: "c" }]
+            // Whoever asked wakes up and takes the same one.
+            assert board.state.with { mut state => !take_heard(mut state, 8, false).is_sign() && take_heard(mut state, 9, false).is_sign() && state.crowds[0].answered == 1 }
+        })
+    }
+}
+
 test "an agent that is stopped while its provider is silent keeps what has come" {
     provide { std.tasks.PoolTasks, Archive.Nothing } {
         assert with_board({ board =>
