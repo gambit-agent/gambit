@@ -348,3 +348,34 @@ test "LM Studio says which of its models see images" {
     let known = with_local(models, "{\"data\":[{\"id\":\"a\",\"type\":\"vlm\",\"loaded_context_length\":9},{\"id\":\"b\",\"type\":\"llm\"},{\"id\":\"c\",\"type\":\"embeddings\"}]}")
     assert known.map({ model => model.images }) == [.Some(true), .Some(false), .None, .None] && known[0].context_length == 9
 }
+
+test "the messages of a request are written into one text, and it says what each would say alone" {
+    let long = "a line with \"quotes\", a \\ and a tab\there\n".repeat(40)
+    let call = ToolCall { id: "call_1", kind: "function", function: FunctionCall { name: "read", arguments: "{\"path\":\"a ü.txt\"}" } }
+    let messages: Vec<Message> = [
+        user_message("short"), user_message(long.clone()), assistant_message(.None, [call]), tool_message("call_1", long.clone()), tool_message("call_2", ""),
+        assistant_message(.Some("done — ok"), []),
+    ]
+    for (id, system) in [("m", ""), ("m", "sys"), ("m", long.clone()), ("anthropic/claude-sonnet-4.5", long.clone()), ("deepseek/deepseek-chat", "sys")] {
+        let model = model_name(id)
+        let request = ChatRequest { model: id.clone(), system: system.clone(), messages: messages.clone() }
+        let is_marked = model.provider == Provider.OpenRouter && wants_marks(model.name)
+        let points: Vec<u64> = if is_marked { cache_points(request.messages) } else { [] }
+        let notes: Vec<u64> = if is_marked { note_points(request.messages, points, !request.system.is_empty()) } else { [] }
+        // As it was made before: every message a text of its own, the system prompt from a copy.
+        let deferred = Deferred {}
+        let alone: Vec<str> = []
+        if !system.is_empty() {
+            alone.push(std.json.encode(chat_message(mut deferred, system_message(system.clone()), 0, model, is_marked)))
+            assert std.json.encode(system_chat_message(system, is_marked)) == alone[0]
+        }
+        for i in 0..messages.len() {
+            let is_point = if messages[i].role == "tool" { points.contains(i) } else { notes.contains(i) || points.contains(i) }
+            alone.push(std.json.encode(chat_message(mut deferred, messages[i], i, model, is_point)))
+        }
+        let body = chat_body(request, model)
+        assert body.contains("\"messages\":[${std.text.join(alone, ",")}],\"stream\":true")
+        // The room that is made for them is enough, so the text is made once.
+        assert room_for(request) >= std.text.join(alone, ",").len() + 2
+    }
+}

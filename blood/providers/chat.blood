@@ -117,7 +117,36 @@ fn cache_points(messages: Vec<Message>) -> Vec<u64> {
     out
 }
 
-fn chat_message(mut deferred: Deferred, message: Message, at: u64, model: ModelName, is_cache_point: bool) -> str {
+/// About how long the messages of a request get as JSON, so that the text they are written into is
+/// large enough from the start: one that grows is copied each time, and it is as long as the
+/// conversation.
+fn room_for(request: ChatRequest) -> u64 {
+    let sum = request.system.len() + 64
+    for message in request.messages {
+        sum += (message.content ?? "").len() + 96
+        for call in message.tool_calls {
+            sum += call.function.name.len() + call.function.arguments.len() + 64
+        }
+        if message.original is .Some(original) {
+            sum += original.items.len()
+        }
+    }
+    // What has to be escaped makes it longer.
+    sum + sum / 8
+}
+
+/// The system prompt as a message. As `chat_message` makes it of `system_message`, without a copy
+/// of the text for that.
+fn system_chat_message(system: str, is_marked: bool) -> ChatMessage {
+    let content = if is_marked {
+        json_list([std.json.encode(TextPart { text: system.clone(), cache_control: .Some(Switch { type: "ephemeral" }) })])
+    } else {
+        std.json.encode(system)
+    }
+    ChatMessage { role: "system", content }
+}
+
+fn chat_message(mut deferred: Deferred, message: Message, at: u64, model: ModelName, is_cache_point: bool) -> ChatMessage {
     let content = match message.content {
         .Some(text) => if is_cache_point || (!message.pictures.is_empty() && message.role != "tool") {
             let mark: Option<Switch> = if is_cache_point { .Some(Switch { type: "ephemeral" }) } else { .None }
@@ -148,7 +177,7 @@ fn chat_message(mut deferred: Deferred, message: Message, at: u64, model: ModelN
             }
         }
     }
-    std.json.encode(out)
+    out
 }
 
 fn pictures_line(name: str, id: str) -> str {
@@ -238,11 +267,12 @@ fn chat_body(request: ChatRequest, model: ModelName) -> str {
     // Only Claude is known to take marks on pictures.
     let shown: Vec<u64> = if is_marked && model.name.contains("claude") { picture_points(request.messages, MAX_MARKS - used) } else { [] }
     let deferred = Deferred {}
-    let messages = "["
-    let count: u64 = 0
+    // Each message is written straight into the list, and not made as a text of its own first:
+    // every copy of a message is a copy of the conversation.
+    let list = std.json.Writer.with_capacity(room_for(request))
+    list.begin_array()
     if !request.system.is_empty() {
-        messages.push(chat_message(mut deferred, system_message(request.system.clone()), 0, model, is_marked))
-        count += 1
+        list.value(system_chat_message(request.system, is_marked))
     }
     let i: u64 = 0
     while i < request.messages.len() {
@@ -254,11 +284,7 @@ fn chat_body(request: ChatRequest, model: ModelName) -> str {
             let names_known = false
             while i < request.messages.len() && request.messages[i].role == "tool" {
                 let one = request.messages[i]
-                if count > 0 {
-                    messages.push(",")
-                }
-                messages.push(chat_message(mut deferred, one, i, model, points.contains(i)))
-                count += 1
+                list.value(chat_message(mut deferred, one, i, model, points.contains(i)))
                 if !one.pictures.is_empty() {
                     if !names_known {
                         if start > 0 && request.messages[start - 1].role == "assistant" {
@@ -283,23 +309,15 @@ fn chat_body(request: ChatRequest, model: ModelName) -> str {
             }
             // Chat completions allows only text in a tool message, so pictures follow all results.
             if !parts.is_empty() {
-                if count > 0 {
-                    messages.push(",")
-                }
-                messages.push(std.json.encode(ChatMessage { role: "user", content: json_list(parts) }))
-                count += 1
+                list.value(ChatMessage { role: "user", content: json_list(parts) })
             }
             continue
         }
-        if count > 0 {
-            messages.push(",")
-        }
-        messages.push(chat_message(mut deferred, message, i, model, notes.contains(i) || points.contains(i)))
-        count += 1
+        list.value(chat_message(mut deferred, message, i, model, notes.contains(i) || points.contains(i)))
         i += 1
     }
-    messages.push("]")
-    let body = ChatBody { model: model.name.clone(), messages, tools: request.tools.clone(), max_tokens: request.max_tokens }
+    list.end_array()
+    let body = ChatBody { model: model.name.clone(), messages: list.finish(), tools: request.tools.clone(), max_tokens: request.max_tokens }
     let effort = direct_effort(model, request.effort)
     match model.provider {
         .OpenRouter => {
