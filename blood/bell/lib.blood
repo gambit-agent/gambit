@@ -15,12 +15,15 @@
 /// for nothing.
 namespace gambit.bell
 
-/// Clappers for `ring_one`. Those who share one wake up for nothing now and then.
+/// Clappers for `ring_one`. Numbers that are `LANES` apart share one, and each is woken for its own
+/// number alone: with hundreds that wait, every clapper is shared.
 const LANES: u64 = 256
 /// How many can sleep beside one clapper. Whoever finds no seat looks again every `DOZE_NS`.
 const SEATS: u64 = 32
-/// For one number few wait at the same time: itself, and those whose numbers are `LANES` apart.
+/// Beside a clapper for numbers few wait at the same time.
 const SEATS_ONE: u64 = 4
+/// In a seat that somebody is sitting down in: nobody else takes it, and whoever strikes passes it by.
+const TAKEN: u64 = 1
 const DOZE_NS: u64 = 10_000_000
 /// How long one who leaves waits for whoever rings to let go of its line, before it leaves it behind.
 const LEAVE_NS: u64 = 2_000_000_000
@@ -31,6 +34,9 @@ struct Clapper {
     /// Those who sleep now. Each sleeps on a channel of its own and puts the way to wake it here:
     /// the handle of a shared box (`std.hot`) with the channel's sink. 0 is an empty seat.
     seats: Vec<std.sync.Atomic<u64>>,
+    /// Beside a clapper for numbers: the number each sleeper waits for, seat by seat. Written only
+    /// while the seat is `TAKEN`, so it belongs to the handle that is found there. Empty otherwise.
+    numbers: Vec<std.sync.Atomic<u64>>,
 }
 
 pub struct Bell {
@@ -44,18 +50,21 @@ pub struct Bell {
     stops: std.sync.Atomic<u64>,
 }
 
-fn Clapper.new(seats: u64) -> Clapper {
-    let empty: Vec<std.sync.Atomic<u64>> = []
+fn Clapper.new(seats: u64, for_numbers: bool = false) -> Clapper {
+    let (empty, numbers): (Vec<std.sync.Atomic<u64>>, Vec<std.sync.Atomic<u64>>) = ([], [])
     for _ in 0..seats {
         empty.push(std.sync.Atomic.new(0u64))
+        if for_numbers {
+            numbers.push(std.sync.Atomic.new(0u64))
+        }
     }
-    Clapper { rung: std.sync.Atomic.new(0u64), seats: empty }
+    Clapper { rung: std.sync.Atomic.new(0u64), seats: empty, numbers }
 }
 
 pub fn Bell.new() -> Bell {
     let own: Vec<Clapper> = []
     for _ in 0..LANES {
-        own.push(Clapper.new(SEATS_ONE))
+        own.push(Clapper.new(SEATS_ONE, true))
     }
     Bell { all: Clapper.new(SEATS), own, few: Clapper.new(SEATS_ONE), watcher: Clapper.new(SEATS_ONE), stops: std.sync.Atomic.new(0u64) }
 }
@@ -88,7 +97,7 @@ pub fn Bell.ring_all(bell: Bell) {
 
 /// Wakes whoever waits for `number`, and nobody else. With many who wait, that is what keeps the
 /// work from growing with their square.
-pub fn Bell.ring_one(bell: Bell, number: u64) { bell.own[number % LANES].strike() }
+pub fn Bell.ring_one(bell: Bell, number: u64) { bell.own[number % LANES].strike_for(number) }
 
 /// How often it has rung for everyone.
 pub fn Bell.count(bell: Bell) -> u64 { bell.all.count() }
@@ -106,21 +115,23 @@ pub fn Bell.count_watcher(bell: Bell) -> u64 { bell.watcher.count() }
 pub fn Bell.wait(bell: Bell, limit_ns: u64) { bell.wait_since(bell.count(), limit_ns) }
 
 /// Sleeps until the bell rings, unless it has since `count` was `seen`, or for `limit_ns`.
-pub fn Bell.wait_since(bell: Bell, seen: u64, limit_ns: u64) { bell.all.listen(seen, limit_ns) }
+pub fn Bell.wait_since(bell: Bell, seen: u64, limit_ns: u64) { bell.all.listen(seen, limit_ns, 0) }
 
 /// Sleeps until it rings for `number`, or for `limit_ns`.
 pub fn Bell.wait_one(bell: Bell, number: u64, limit_ns: u64) { bell.wait_one_since(number, bell.count_one(number), limit_ns) }
 
 /// Sleeps until it rings for `number`, unless it has since `count_one` was `seen`, or for `limit_ns`.
-pub fn Bell.wait_one_since(bell: Bell, number: u64, seen: u64, limit_ns: u64) { bell.own[number % LANES].listen(seen, limit_ns) }
+/// A ring for another number that shares its clapper does not wake it, but changes `count_one`: then
+/// the next wait returns at once, for one more look.
+pub fn Bell.wait_one_since(bell: Bell, number: u64, seen: u64, limit_ns: u64) { bell.own[number % LANES].listen(seen, limit_ns, number) }
 
 /// Sleeps until `ring` rings, unless it has since `count_few` was `seen`, or for `limit_ns`.
 /// `ring_softly` does not wake it.
-pub fn Bell.wait_few_since(bell: Bell, seen: u64, limit_ns: u64) { bell.few.listen(seen, limit_ns) }
+pub fn Bell.wait_few_since(bell: Bell, seen: u64, limit_ns: u64) { bell.few.listen(seen, limit_ns, 0) }
 
 /// Sleeps until anything rings but `ring_one`, unless it has since `count_watcher` was `seen`, or
 /// for `limit_ns`. For one who shows what others do.
-pub fn Bell.wait_watcher_since(bell: Bell, seen: u64, limit_ns: u64) { bell.watcher.listen(seen, limit_ns) }
+pub fn Bell.wait_watcher_since(bell: Bell, seen: u64, limit_ns: u64) { bell.watcher.listen(seen, limit_ns, 0) }
 
 /// Says that somebody was told to stop. Whoever has to ask very often whether that was itself
 /// remembers `stops` from when it last looked, and looks again only when the count has changed.
@@ -137,17 +148,37 @@ fn Clapper.count(one: Clapper) -> u64 { one.rung.load(.SeqCst) }
 fn Clapper.strike(one: Clapper) {
     let _ = one.rung.fetch_add(1, .SeqCst)
     for i in 0..one.seats.len() {
-        // Read before it is taken: most seats are empty, and taking writes to memory all share.
-        if one.seats[i].load(.SeqCst) == 0 {
-            continue
-        }
-        // Whoever takes a handle out of a seat is the only one that has it.
-        let handle = one.seats[i].swap(0, .SeqCst)
-        if handle != 0 {
-            // `.None` when the sleeper has left already and taken its box back: it is awake.
-            let _: Option<bool> = std.hot.try_with_box(handle, { line: std.sync.Sink<u8> => line.try_send(1).is_ok() })
+        one.wake(i, one.seats[i].load(.SeqCst))
+    }
+}
+
+/// `strike` for those alone that wait for `number`. The others beside the clapper sleep on.
+///
+/// Nobody who waits for `number` is passed by: a listener writes its number before its handle, and
+/// nobody writes a number while a handle is in the seat. So the number read after a handle is the
+/// one of whoever put that handle there, as long as the handle is still the same when it is taken
+/// out, and `wake` takes out no other.
+fn Clapper.strike_for(one: Clapper, number: u64) {
+    let _ = one.rung.fetch_add(1, .SeqCst)
+    for i in 0..one.seats.len() {
+        let handle = one.seats[i].load(.SeqCst)
+        if handle > TAKEN && one.numbers[i].load(.SeqCst) == number {
+            one.wake(i, handle)
         }
     }
+}
+
+/// Takes `handle` out of the seat it was read from, and wakes whoever put it there. Nothing when the
+/// seat is empty or being taken, or when it has changed since: whoever sits down after a strike was
+/// counted reads the new count and does not sleep.
+fn Clapper.wake(one: Clapper, at: u64, handle: u64) {
+    // Read before it is taken: most seats are empty, and taking writes to memory all share. Whoever
+    // takes a handle out of a seat is the only one that has it.
+    if handle <= TAKEN || !one.seats[at].compare_exchange(handle, 0, .SeqCst, .SeqCst).1 {
+        return
+    }
+    // `.None` when the sleeper has left already and taken its box back: it is awake.
+    let _: Option<bool> = std.hot.try_with_box(handle, { line: std.sync.Sink<u8> => line.try_send(1).is_ok() })
 }
 
 /// Sleeps until the clapper strikes, unless it has since its count was `seen`, or for `limit_ns`.
@@ -157,7 +188,10 @@ fn Clapper.strike(one: Clapper) {
 /// done in one order for all threads (`SeqCst`), so if the listener still reads the old count, its
 /// seat was written before the count was changed, and the strike finds it there and wakes it. If
 /// it reads a new count, it does not sleep at all.
-fn Clapper.listen(one: Clapper, seen: u64, limit_ns: u64) {
+///
+/// `number` is what it waits for beside a clapper for numbers, where `strike_for` wakes only those
+/// with that number. It is in the seat before the handle is, so the same holds there.
+fn Clapper.listen(one: Clapper, seen: u64, limit_ns: u64, number: u64) {
     if limit_ns == 0 || one.count() != seen {
         return
     }
@@ -171,7 +205,8 @@ fn Clapper.listen(one: Clapper, seen: u64, limit_ns: u64) {
             0
         }
     }
-    let seat: Option<u64> = if handle == 0 { .None } else { one.sit(handle) }
+    // A handle that looks like no handle at all gets no seat. There is none like that.
+    let seat: Option<u64> = if handle <= TAKEN { .None } else { one.sit(handle, number) }
     let is_dozing = match seat {
         .Some(_) => one.count() == seen && line.recv_timeout(limit_ns) is .Err(.Closed),
         .None => true,
@@ -189,9 +224,19 @@ fn Clapper.listen(one: Clapper, seen: u64, limit_ns: u64) {
 }
 
 /// Takes a free seat. `.None` when all are taken.
-fn Clapper.sit(one: Clapper, handle: u64) -> Option<u64> {
+fn Clapper.sit(one: Clapper, handle: u64, number: u64) -> Option<u64> {
     for i in 0..one.seats.len() {
-        if one.seats[i].load(.SeqCst) == 0 && one.seats[i].compare_exchange(0, handle, .SeqCst, .SeqCst).1 {
+        if one.seats[i].load(.SeqCst) != 0 {
+            continue
+        }
+        if one.numbers.is_empty() {
+            if one.seats[i].compare_exchange(0, handle, .SeqCst, .SeqCst).1 {
+                return .Some(i)
+            }
+        } else if one.seats[i].compare_exchange(0, TAKEN, .SeqCst, .SeqCst).1 {
+            // Taken first and filled then: the number is there before anybody can find the handle.
+            one.numbers[i].store(number, .SeqCst)
+            one.seats[i].store(handle, .SeqCst)
             return .Some(i)
         }
     }
@@ -237,7 +282,7 @@ fn Clapper.doze(one: Clapper, seen: u64, end: u64) {
 fn Clapper.waiting(one: Clapper) -> u64 {
     let sum: u64 = 0
     for i in 0..one.seats.len() {
-        if one.seats[i].load(.SeqCst) != 0 {
+        if one.seats[i].load(.SeqCst) > TAKEN {
             sum += 1
         }
     }
