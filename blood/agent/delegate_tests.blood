@@ -287,6 +287,34 @@ priv fn hasty(cfg: AgentConfig, moved: bool, waits: bool) -> (str, Vec<str>) nee
     (text, std.sync.Mutex.into_inner(move seen))
 }
 
+/// The first command ends while somebody waits: whoever waits asks whether to stop.
+priv layer Frontend.WhileWaiting(board: view Board): Frontend {
+    fn show(event: Event) {}
+    fn authorize(call: gambit.providers.ToolCall, limits: Vec<Vec<gambit.tools.Active>>, advice: gambit.permissions.Advice) -> Verdict { .Allow }
+    fn consult(call: gambit.providers.ToolCall) -> gambit.tools.ToolResult { gambit.tools.ToolResult { text: "", ok: true } }
+    fn read_guard(tool: str) -> gambit.permissions.ReadGuard { gambit.permissions.ReadGuard.open() }
+    fn stopped() -> bool {
+        board.finish(1, .Failed, "exit_code: 2 BROKEN", "it exited with code 2", 2)
+        false
+    }
+}
+
+test "waiting for a command answers with what it printed" {
+    provide { std.sys.Stdio.Capture } {
+        let ran = with_board({ board =>
+            for id in ["build", "early"] {
+                board.add(Task { kind: .Command, session: "s", ..task(id, "", true) }, work_command())
+            }
+            board.finish(2, .Completed, "exit_code: 0 EARLY", "", 1)
+            let _ = board.take("")
+            let answer = provide { Frontend.WhileWaiting(board) } { wait_for_tasks(lead(), board, WaitArgs { taskIds: ["build", "early"] }) ?? "" }
+            // The other one was reported when it ended.
+            assert answer.contains("exit_code: 2 BROKEN") && !answer.contains("EARLY") && !board.has_mail("")
+        })
+        assert ran
+    }
+}
+
 test "a run that ends is told once of a command it would not hear from" {
     provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Capture, Frontend.Print } {
         let run = AgentConfig { ends_with_turn: true, ..lead() }

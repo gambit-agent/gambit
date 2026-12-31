@@ -786,8 +786,9 @@ pub fn run_prompt(
     let cut_off = false
     let sent_back: u64 = 0
     let late_looks: u64 = 0
-    // How many answers there were, and at which step, when the model was told of work it would lose.
-    let told_at: Option<(u64, u64)> = .None
+    // After which step the model was told of work it would lose, and how.
+    let told_at: Option<u64> = .None
+    let told_text: Option<str> = .None
     let (tools, waiting) = offered_tools(cfg, Outside.tools(), board.is_some())
     if !cfg.team.is_empty() {
         tools.append_move(member_defs())
@@ -937,7 +938,10 @@ pub fn run_prompt(
             keep: if cfg.me.is_empty() && !cfg.side && !cfg.hooks.has("PreModel") { cfg.keep_cache } else { .Not },
         }
         let asked = std.perf.now_ns()
-        let answer = try Model.step(request, delivered.is_none())
+        // Told of work it would lose, the model may have nothing to add. That is not part of the answer.
+        let was_told = told_at == .Some(steps - 1)
+        let is_open = delivered.is_none() && !was_told
+        let answer = try Model.step(request, is_open)
         messages = std.mem.take(mut request.messages)
         let has_refused = false
         if !blind && is_about_pictures(answer) && !Frontend.stopped() {
@@ -945,7 +949,7 @@ pub fn run_prompt(
             if !rest.is_empty() {
                 held.append_move(rest)
                 request.messages = std.mem.take(mut messages)
-                let again = try Model.step(request, delivered.is_none())
+                let again = try Model.step(request, is_open)
                 messages = std.mem.take(mut request.messages)
                 if again.is_ok() {
                     answer = again
@@ -979,7 +983,18 @@ pub fn run_prompt(
         let handed = std.mem.take(mut delivered)
         // Not when something else came after the question.
         let was_asked = !messages.is_empty() && messages[messages.len() - 1].content == .Some(MORE)
-        let is_over = handed.is_some() && was_asked && calls.is_empty() && is_nothing(said)
+        let is_over = ((handed.is_some() && was_asked) || was_told) && calls.is_empty() && is_nothing(said)
+        if was_told {
+            if is_over {
+                // The notice goes as well, unless something came after it.
+                if messages[messages.len() - 1].content == told_text {
+                    messages.truncate(messages.len() - 1)
+                }
+                said = if answers.is_empty() { "" } else { answers[answers.len() - 1].clone() }
+            } else {
+                Frontend.show(Event.Text { text: "\n\n${said}" })
+            }
+        }
         if handed is .Some(list) {
             if is_over {
                 // The question goes, and what the user got is what was said last.
@@ -1145,13 +1160,11 @@ pub fn run_prompt(
                     },
                 }
             }
-            if told_at is .Some((count, step)) && steps == step + 1 && is_nothing(said) {
-                answers.truncate(count)
-                said = if answers.is_empty() { "" } else { answers[answers.len() - 1].clone() }
-            }
             if lost_work(cfg, board, usage.cost, cfg.max_steps - std.num.min(steps - first_step, cfg.max_steps)) is .Some(text) {
-                told_at = .Some((answers.len(), steps))
-                messages.push(hear_hook(text))
+                told_at = .Some(steps)
+                let notice = hear_hook(text)
+                told_text = notice.content.clone()
+                messages.push(notice)
                 continue
             }
             let (wanted, instead) = left_to_do(cfg, board, said, sent_back)
