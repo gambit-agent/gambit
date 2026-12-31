@@ -249,6 +249,9 @@ pub struct BoardState {
     /// What agents are told first, and what reviewers are; see `stow`.
     guide: str = "",
     review_guide: str = "",
+    /// The user's environment, as git gets it and as hooks without a shell do; see `stow`.
+    git_variables: Vec<(str, str)> = [],
+    hook_env: Vec<str> = [],
     /// Calls of scripts that run side by side.
     errands: Vec<Errand> = [],
     /// Gambit is about to end.
@@ -1145,17 +1148,59 @@ fn Board.add_output(board: Board, number: u64, bytes: [u8]) {
     }
 }
 
-/// Takes out of `work` what all agents are told first. It is long, and there may be a thousand of
-/// them: the board keeps it once, and `work_of` puts it back.
+/// Takes out of `work` what all agents have alike and what is long: what they are told first, and
+/// the user's environment, which their settings hold twice. There may be a thousand of them, so the
+/// board keeps it once. `Board.commons` gives it to an agent that begins, and `work_of` puts it back.
 fn stow(mut state: BoardState, move work: Work) -> Work {
-    let .Agent(agent) = work else { return work }
-    let config = agent.config.clone()
-    if !config.agent_prompt.is_empty() {
-        state.guide = std.mem.take(mut config.agent_prompt)
-        state.review_guide = std.mem.take(mut config.review_prompt)
+    match move work {
+        .Agent(agent) => {
+            if !agent.config.agent_prompt.is_empty() {
+                state.guide = std.mem.take(mut agent.config.agent_prompt)
+                state.review_guide = std.mem.take(mut agent.config.review_prompt)
+            }
+            agent.config.system_prompt = ""
+            if !agent.config.git.variables.is_empty() {
+                state.git_variables = std.mem.take(mut agent.config.git.variables)
+            }
+            let env = agent.config.hooks.take_env()
+            if !env.is_empty() {
+                state.hook_env = env
+            }
+            .Agent(agent)
+        }
+        other => other,
     }
-    config.system_prompt = ""
-    .Agent(AgentWork { config, ..agent.clone() })
+}
+
+/// What `stow` took out, for an agent that begins.
+struct Commons {
+    /// What it is told first.
+    guide: str,
+    variables: Vec<(str, str)>,
+    env: Vec<str>,
+}
+
+/// What `work` needs of it: reviewers are told something else than other agents, because the project's
+/// documents would let a change weaken its own review, and only hooks that run without a shell need
+/// the environment.
+fn Board.commons(board: Board, work: AgentWork) -> Commons {
+    let is_reviewer = work.role.name == "reviewer"
+    let with_env = work.config.hooks.wants_env()
+    board.state.with { mut state =>
+        Commons {
+            guide: if is_reviewer { state.review_guide.clone() } else { state.guide.clone() },
+            variables: state.git_variables.clone(),
+            env: if with_env { state.hook_env.clone() } else { [] },
+        }
+    }
+}
+
+/// The work of an agent as the board keeps it: without what `stow` took out.
+fn Board.assignment(board: Board, number: u64) -> Option<(Task, Work)> {
+    board.state.with { mut state =>
+        let i = find_number(state, number) ?? return .None
+        .Some((state.entries[i].task.clone(), state.entries[i].work.clone()))
+    }
 }
 
 fn Board.work_is_loop(board: Board, number: u64) -> bool {
@@ -1167,19 +1212,21 @@ fn Board.work_is_loop(board: Board, number: u64) -> bool {
     }
 }
 
+/// The work as it was put on the board, with everything `stow` took out of it.
 fn Board.work_of(board: Board, number: u64) -> Option<(Task, Work)> {
     board.state.with { mut state =>
-        match find_number(state, number) {
-            .Some(i) => {
-                let work = state.entries[i].work.clone()
-                if work is .Agent(agent) {
-                    let config = AgentConfig { agent_prompt: state.guide.clone(), review_prompt: state.review_guide.clone(), ..agent.config.clone() }
-                    work = .Agent(AgentWork { config, ..agent.clone() })
-                }
-                .Some((state.entries[i].task.clone(), work))
+        let i = find_number(state, number) ?? return .None
+        let work = match move state.entries[i].work.clone() {
+            .Agent(agent) => {
+                agent.config.agent_prompt = state.guide.clone()
+                agent.config.review_prompt = state.review_guide.clone()
+                agent.config.git.variables = state.git_variables.clone()
+                agent.config.hooks.put_env(state.hook_env.clone())
+                Work.Agent(agent)
             }
-            .None => .None,
+            other => other,
         }
+        .Some((state.entries[i].task.clone(), work))
     }
 }
 

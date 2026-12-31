@@ -64,11 +64,9 @@ fn tell_news(board: Board, id: str, event: Event, root: str = "") {
     let _ = board.news.try_send(News { id: id.clone(), event: shown, root: root.clone() })
 }
 
-/// The system prompt of an agent.
-fn agent_prompt(work: AgentWork) -> str needs { std.sys.Fs } {
+/// The system prompt of an agent. `guide` is what all agents are told first, or all reviewers.
+fn agent_prompt(work: AgentWork, move guide: str) -> str needs { std.sys.Fs } {
     let cfg = work.config
-    // The project's documents would let a change weaken its own review.
-    let guide = if work.role.name == "reviewer" { cfg.review_prompt.clone() } else { cfg.agent_prompt.clone() }
     // Without tools it cannot work on the project. All it needs is in its prompt.
     let has_tools = !(cfg.tools is .Some(tools) && tools.is_empty())
     let parts: Vec<str> = [if has_tools { guide } else { "" }]
@@ -76,7 +74,8 @@ fn agent_prompt(work: AgentWork) -> str needs { std.sys.Fs } {
         parts.push(tree.describe())
     }
     parts.push(work.role.instructions.clone())
-    let skills = gambit.skills.installed(cfg.workspace.shelves)
+    // Most kinds of agents begin with no skill, and then nobody has to look what is installed.
+    let skills = if work.role.skills.is_empty() { [] } else { gambit.skills.installed(cfg.workspace.shelves) }
     for name in work.role.skills {
         if (try gambit.skills.find(skills, name)) is .Ok(skill) {
             parts.push(skill.instructions())
@@ -90,7 +89,7 @@ fn agent_prompt(work: AgentWork) -> str needs { std.sys.Fs } {
 }
 
 /// Runs an agent. `home` is where it is kept, or empty.
-fn run_agent(board: Board, number: u64, task: Task, assigned: AgentWork, home: Home) needs {
+fn run_agent(board: Board, number: u64, task: Task, move work: AgentWork, home: Home) needs {
     crypto.Crypto,
     Archive,
     http.Tls,
@@ -102,8 +101,11 @@ fn run_agent(board: Board, number: u64, task: Task, assigned: AgentWork, home: H
     std.sys.Fs,
     std.sys.Process,
 } {
-    let work = assigned.clone()
     let prompt = work.prompt.clone()
+    // What the board keeps once for all agents. This one has it for as long as it works.
+    let commons = board.commons(work)
+    work.config.git.variables = commons.variables.clone()
+    work.config.hooks.put_env(commons.env.clone())
     if work.asleep {
         work.history = Archive.recall(home.folder)
         // It was closed before it had begun.
@@ -133,7 +135,11 @@ fn run_agent(board: Board, number: u64, task: Task, assigned: AgentWork, home: H
     }
     // Whoever looks at the agent sees what it was told.
     tell_news(board, task.id, Event.Heard { letter: Letter.Starter { text: prompt.clone() } }, if work.tree is .Some(tree) { tree.root.clone() } else { work.config.workspace.root.clone() })
-    let cfg = AgentConfig { system_prompt: agent_prompt(work), ..work.config.clone() }
+    let system = agent_prompt(work, commons.guide.clone())
+    // It runs with the settings it was given. What stays behind for the board is a copy without the
+    // environment.
+    let kept = work.config.lean()
+    let cfg = AgentConfig { system_prompt: system, ..std.mem.replace(mut work.config, kept) }
     if work.tree is .Some(tree) {
         cfg.workspace.root = tree.root.clone()
         // It works apart from the user's files, so the other folders are there to read.
@@ -166,14 +172,14 @@ fn run_agent(board: Board, number: u64, task: Task, assigned: AgentWork, home: H
         if !home.folder.is_empty() && Archive.told(home.folder, prompt) is .Some(problem) {
             tell_news(board, task.id, Event.Warning { text: problem.clone() })
         }
-        if refused is .Some(why) { not_run("A hook of the user kept this agent from starting: ${why}") } else { run_prompt(cfg, .Some(board), work.history.clone(), prompt) }
+        if refused is .Some(why) { not_run("A hook of the user kept this agent from starting: ${why}") } else { run_prompt(cfg, .Some(board), std.mem.take(mut work.history), prompt) }
     }
     let output = outcome.text.trim().clone()
     if work.tree is .Some(tree) {
         // However it ended: one that failed may still have useful changes.
         let finished = board.trees.with { mut count =>
             count += 1
-            try gambit.roles.finish_worktree(tree, work.config.git)
+            try gambit.roles.finish_worktree(tree, cfg.git)
         }
         match finished {
             .Ok(note) => if note is .Some(text) {
@@ -194,7 +200,7 @@ fn run_agent(board: Board, number: u64, task: Task, assigned: AgentWork, home: H
 }
 
 /// Runs an agent unless another Gambit does. Its lock goes away with the program, however it ends.
-fn run_locked(board: Board, number: u64, task: Task, work: AgentWork) needs {
+fn run_locked(board: Board, number: u64, task: Task, move work: AgentWork) needs {
     crypto.Crypto,
     Archive,
     http.Tls,
@@ -208,18 +214,18 @@ fn run_locked(board: Board, number: u64, task: Task, work: AgentWork) needs {
 } {
     let home = Home { folder: home_of(work, task) }
     if home.folder.is_empty() {
-        return run_agent(board, number, task, work, home)
+        return run_agent(board, number, task, move work, home)
     }
     match try std.sys.Fs.try_lock_path(lock_path(home.folder)) {
         .Ok(got) => match move got {
             .Some(lock) => {
-                run_agent(board, number, task, work, home)
+                run_agent(board, number, task, move work, home)
                 std.sys.Fs.Lock.release(move lock)
             }
             .None => board.finish(number, .Failed, "", "it is already working in another Gambit window", std.sys.Clock.now()),
         },
         // Not every disk has locks.
-        .Err(_) => run_agent(board, number, task, work, home),
+        .Err(_) => run_agent(board, number, task, move work, home),
     }
 }
 
@@ -364,9 +370,9 @@ fn carry_out(board: Board, number: u64) needs {
         }
         return
     }
-    let .Some((task, work)) = board.work_of(number) else { return }
-    match work {
-        .Agent(assigned) => run_locked(board, number, task, assigned),
+    let .Some((task, work)) = board.assignment(number) else { return }
+    match move work {
+        .Agent(assigned) => run_locked(board, number, task, move assigned),
         .Command { workspace, command, .. } => {
             // A server in the background would keep its place for ever.
             let is_counted = !task.background && !task.started_by.is_empty()

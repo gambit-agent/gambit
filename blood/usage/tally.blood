@@ -12,8 +12,21 @@ pub struct Tally {
     /// Of that, what side conversations took.
     beside: Totals = Totals {},
     limit: Option<Option<f64>> = .None,
+    /// The limit for conversations that have none of their own, and which file it was read from.
+    usual: Option<f64> = .None,
+    usual_of: Option<FileMark> = .None,
     /// What was recorded with this tally, unlike all of the above.
     used: gambit.providers.Usage = gambit.providers.Usage {},
+}
+
+/// Which file `config.json` was when it was read: its folder, size, times and number on the disk.
+@derive(std.Eq, std.Show)
+struct FileMark {
+    folder: str,
+    len: u64 = 0,
+    modified: i64 = 0,
+    changed: i64 = 0,
+    inode: u64 = 0,
 }
 
 /// Knows nothing yet, so that the first question reads the book.
@@ -34,6 +47,23 @@ fn Tally.catch_up(mut tally: Tally, book: Book) needs { std.sys.Fs } {
     tally.spent = sum(entries).cost
     tally.beside = sum(entries.filter { entry => entry.is_beside() })
     tally.limit = limit_in(text)
+}
+
+/// The usual limit. Every step of every agent asks, so `config.json` is only read again when it is
+/// another file than last time. Gambit replaces the file when it saves, so one after the other never
+/// has all of size, times and number alike. Where files have no times, it is read every time.
+fn Tally.usual_limit(mut tally: Tally, data_dir: str) -> Option<f64> needs { std.sys.Fs } {
+    let mark: Option<FileMark> = match try std.sys.Fs.stat(gambit.paths.join(data_dir, "config.json")) {
+        .Ok(stat) => if stat.modified.ns == 0 { .None } else { .Some(FileMark { folder: data_dir.clone(), len: stat.len, modified: stat.modified.ns, changed: stat.changed.ns, inode: stat.inode }) },
+        // There is none, which says as much as one that was read.
+        .Err(_) => .Some(FileMark { folder: data_dir.clone() }),
+    }
+    if mark.is_some() && mark == tally.usual_of {
+        return tally.usual
+    }
+    tally.usual = usual_limit(data_dir)
+    tally.usual_of = mark
+    tally.usual
 }
 
 /// Writes down a request, like `Book.record`. Only one at a time may do so with a tally.
@@ -82,7 +112,7 @@ pub fn Tally.limited(mut tally: Tally, book: Book) -> bool needs { std.sys.Fs } 
         return false
     }
     tally.catch_up(book)
-    (tally.limit ?? usual_limit(book.data_dir)).is_some()
+    (tally.limit ?? tally.usual_limit(book.data_dir)).is_some()
 }
 
 /// Whether the conversation has cost what it may, like `Book.reached`.
@@ -91,6 +121,6 @@ pub fn Tally.reached(mut tally: Tally, book: Book) -> Option<Reached> needs { st
         return .None
     }
     tally.catch_up(book)
-    let .Some(limit) = tally.limit ?? usual_limit(book.data_dir) else { return .None }
+    let .Some(limit) = tally.limit ?? tally.usual_limit(book.data_dir) else { return .None }
     if tally.spent >= limit { .Some(Reached { spent: tally.spent, limit }) } else { .None }
 }

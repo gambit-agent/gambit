@@ -353,3 +353,37 @@ test "places for reviews are taken together or not at all, and given up when it 
         assert board.take_reviews(REVIEWS_AT_ONCE, { => false }) && !board.take_reviews(1, { => true })
     })
 }
+
+test "what all agents share is kept once, and one that begins gets it back" {
+    let ran = with_board({ board =>
+        let hooks = gambit.hooks.Hooks {}
+        hooks.put_env(["A=1"])
+        let config = AgentConfig { workspace: gambit.tools.Workspace { root: "/w" }, model: "m", agent_prompt: "guide", review_prompt: "review", git: gambit.sandbox.Git { program: "git2", variables: [("A", "1")] }, hooks }
+        for id in ["a", "b"] {
+            let task = Task { id: id.clone(), kind: .Agent, title: id.clone(), status: .Waiting, background: true, session: "s" }
+            board.add(task, Work.Agent(AgentWork { role: gambit.roles.built_in()[0].clone(), prompt: "p", first: "p", isolated: false, config: config.clone() }))
+        }
+        // On the board an agent has neither the long texts nor the user's environment.
+        let .Some((_, .Agent(kept))) = board.assignment(1) else { assert false; return }
+        assert kept.config.agent_prompt.is_empty() && kept.config.review_prompt.is_empty() && kept.config.git.variables.is_empty()
+        assert kept.config.hooks == gambit.hooks.Hooks {} && kept.config.git.program == "git2"
+        let .Some((_, .Agent(whole))) = board.work_of(2) else { assert false; return }
+        assert whole.config == config
+        // An agent that begins gets what it needs of it: no environment for hooks that run in a shell.
+        let commons = board.commons(kept)
+        assert commons.guide == "guide" && commons.variables == [("A", "1")] && commons.env.is_empty()
+        let direct = gambit.hooks.Hooks { list: [gambit.hooks.Hook { event: "Stop", command: "c", args: .Some([]), limit_ns: 1, source: "f" }] }
+        let reviewer = AgentWork { role: gambit.roles.Role { name: "reviewer", ..kept.role.clone() }, config: AgentConfig { hooks: direct, ..kept.config.clone() }, ..kept.clone() }
+        assert board.commons(reviewer).guide == "review" && board.commons(reviewer).env == ["A=1"]
+        // One without them, such as the agent of an agent, changes nothing of what is kept.
+        let task = Task { id: "c", kind: .Agent, title: "c", status: .Waiting, background: true, session: "s" }
+        board.add(task, Work.Agent(AgentWork { role: gambit.roles.built_in()[0].clone(), prompt: "p", first: "p", isolated: false, config: kept.config.clone() }))
+        assert board.commons(kept).variables == [("A", "1")] && board.commons(kept).guide == "guide"
+        // The copy that stays behind for the board leaves the settings as they are.
+        let mine = config.clone()
+        let lean = mine.lean()
+        assert mine == config && lean.git.variables.is_empty() && lean.hooks == gambit.hooks.Hooks {} && lean.agent_prompt == "guide"
+        assert !gambit.hooks.Hooks {}.wants_env()
+    })
+    assert ran
+}

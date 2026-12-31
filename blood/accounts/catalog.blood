@@ -279,8 +279,63 @@ struct SeenEfforts {
 struct SeenCache {
     entries: Vec<Seen> = [],
     efforts: Vec<SeenEfforts> = [],
+    /// What `config.json` says about providers; see `Keys.saved`.
+    saved: Vec<SeenSaved> = [],
     /// Models that turned down images while the program ran, whatever a list says.
     refused: Vec<str> = [],
+}
+
+/// Which file `config.json` was when it was read: its size, its times and its number on the disk.
+/// Gambit replaces the file when it saves, so that one after the other never has all four alike.
+@derive(Copy, std.Eq, std.Show)
+struct FileMark {
+    len: u64 = 0,
+    modified: i64 = 0,
+    changed: i64 = 0,
+    inode: u64 = 0,
+}
+
+/// What the file said about one provider.
+struct SeenSaved {
+    id: str,
+    mark: FileMark,
+    value: Credential,
+}
+
+fn mark_of(path: str) -> FileMark needs { std.sys.Fs } {
+    match try std.sys.Fs.stat(path) {
+        .Ok(stat) => FileMark { len: stat.len, modified: stat.modified.ns, changed: stat.changed.ns, inode: stat.inode },
+        .Err(_) => FileMark {},
+    }
+}
+
+/// Whether a file with this mark can be told from the one after it: not where files have no times.
+fn FileMark.is_sure(mark: FileMark) -> bool { mark == FileMark {} || mark.modified != 0 }
+
+fn Keys.cached_saved(keys: Keys, id: str, mark: FileMark) -> Option<Credential> {
+    if keys.cache == 0 || !mark.is_sure() {
+        return .None
+    }
+    let got: Option<Option<Credential>> = std.hot.try_with_box_mut(keys.cache, { mut cache: SeenCache =>
+        for one in cache.saved {
+            if one.id == id && one.mark == mark {
+                return .Some(one.value.clone())
+            }
+        }
+        .None
+    })
+    got ?? .None
+}
+
+fn Keys.remember_saved(keys: Keys, id: str, mark: FileMark, value: Credential) {
+    if keys.cache == 0 || !mark.is_sure() {
+        return
+    }
+    let _ = std.hot.try_with_box_mut(keys.cache, { mut cache: SeenCache =>
+        // Of an older file nothing is kept.
+        cache.saved.retain { one => one.mark == mark && one.id != id }
+        cache.saved.push(SeenSaved { id: id.clone(), mark, value: value.clone() })
+    })
 }
 
 /// One in-memory cache for one set of keys; copies of the keys share it.
