@@ -125,20 +125,35 @@ fn paper_of(entry: Entry) -> (str, SavedTask) {
 
 /// Writes down how a task is now. What Gambit's own end cuts off stays marked as running.
 fn Board.save(board: Board, number: u64) needs { std.sys.Fs } {
-    let found: Option<(str, SavedTask)> = board.state.with { mut state =>
+    let found: Option<(str, SavedTask, u64)> = board.state.with { mut state =>
         let .Some(i) = find_number(state, number) else { return .None }
         if state.closing && state.entries[i].task.status.is_over() {
             return .None
         }
         // Only what is written is copied. What an agent knows can be large, and is in its transcript.
-        .Some(paper_of(state.entries[i]))
+        let (folder, saved) = paper_of(state.entries[i])
+        .Some((folder, saved, state.entries[i].written))
     }
-    let .Some((folder, saved)) = found else { return }
+    let .Some((folder, saved, written)) = found else { return }
     if folder.is_empty() {
         return
     }
-    if (try gambit.files.save(gambit.paths.join(folder, "task.json"), "${std.json.encode(saved)}\n")) is .Err(error) {
+    let text = "${std.json.encode(saved)}\n"
+    let mark = std.hash.fnv1a(std.bytes.of_str(text))
+    // An agent is saved before it waits for a place and again before it begins, mostly as the same.
+    if mark == written {
+        return
+    }
+    // Not `save`: with a thousand agents, waiting for the disk each time takes longer than their work.
+    // What a power cut can take is the last change, like the last lines of the transcript beside it.
+    if (try gambit.files.save_fast(gambit.paths.join(folder, "task.json"), text)) is .Err(error) {
         tell_news(board, saved.task.id, Event.Warning { text: "This task could not be saved: ${std.text.show(error.kind)}" })
+        return
+    }
+    board.state.with { mut state =>
+        if find_number(state, number) is .Some(i) {
+            state.entries[i].written = mark
+        }
     }
 }
 
