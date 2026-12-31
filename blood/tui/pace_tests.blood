@@ -179,6 +179,96 @@ priv fn heard(inbox: std.sync.Channel<Msg>) -> bool { inbox.recv_timeout(SECOND)
 
 priv fn is_quiet_for(inbox: std.sync.Channel<Msg>, ns: u64) -> bool { inbox.recv_timeout(ns).is_err() }
 
+test "nobody wakes the screen for what the next frame takes along, and everyone when none is due" {
+    provide { std.sys.Host, std.os.Libc, terminal.TermWakeSys, terminal.TermWakeCtlSys, std.tasks.PoolTasks } {
+        let wake = terminal.WakeChannel.open()
+        defer terminal.WakeChannel.close(move wake)
+        let waker = wake.waker()
+        let inbox = std.sync.Channel.new<Msg>(0)
+        let sink = inbox.sink()
+        let pace = Pace.new()
+        let line = Line { inbox: sink, waker, pace: .Some(pace) }
+        for due in [NEVER, std.sys.Clock.now() + 3_600 * SECOND] {
+            pace.due.store(due, .SeqCst)
+            tell(line, Msg.CopyFailed)
+            assert (wake.wait(-1, -1, 0) & terminal.WAIT_WAKE) != 0 && inbox.try_recv().is_ok()
+        }
+        // Also when the frame is late.
+        for due in [std.sys.Clock.now() + LEAST_NS / 2, 1] {
+            pace.due.store(due, .SeqCst)
+            tell(line, Msg.CopyFailed)
+            assert (wake.wait(-1, -1, 0) & terminal.WAIT_WAKE) == 0 && inbox.try_recv().is_ok()
+        }
+        let nudges = std.sync.Channel.new<u64>(0)
+        let far = std.sys.Clock.now() + 3_600 * SECOND
+        pace.go_on(nudges, inbox, far, std.sys.Clock.now())
+        assert pace.due.load(.SeqCst) == far
+        // The screen has looked into the inbox and draws, because a frame is due. Something comes that counts
+        // on this frame, and too late for it.
+        pace.due.store(1, .SeqCst)
+        tell(line, Msg.CopyFailed)
+        assert (wake.wait(-1, -1, 0) & terminal.WAIT_WAKE) == 0
+        let now = std.sys.Clock.now()
+        pace.go_on(nudges, inbox, far, now)
+        assert pace.due.load(.SeqCst) == now + LEAST_NS
+        let _ = std.sync.Channel.into_vec<u64>(move nudges)
+        std.sync.Channel.close(inbox)
+        let _ = std.sync.Channel.into_vec<Msg>(move inbox)
+        std.sync.Sink.release<Msg>(move sink)
+    }
+}
+
+test "of all that is sent while the screen draws, nothing stays behind" {
+    provide { std.sys.Host, std.os.Libc, terminal.TermWakeSys, terminal.TermWakeCtlSys, std.tasks.PoolTasks } {
+        let wake = terminal.WakeChannel.open()
+        defer terminal.WakeChannel.close(move wake)
+        let waker = wake.waker()
+        let inbox = std.sync.Channel.new<Msg>(0)
+        let sink = inbox.sink()
+        let nudges = std.sync.Channel.new<u64>(0)
+        let pace = Pace.new()
+        let never = std.sync.Channel.new<u64>(1)
+        let sent: u64 = 6_000
+        let got: u64 = 0
+        let longest: u64 = 0
+        scope {
+            let pacemaker = fork { keep_pace(pace, nudges, sink, waker) }
+            let teller = fork {
+                for i in 0..sent {
+                    tell(Line { inbox: sink, waker, pace: .Some(pace) }, Msg.CopyFailed)
+                    // In a rush, and with pauses in which the screen goes to rest.
+                    if i % 40 == 0 {
+                        let _: Option<u64> = never.recv_timeout(1_000_000 * (i / 40 % 23)).ok()
+                    }
+                }
+            }
+            // Like the screen: takes what is there, draws, says when it draws next, and looks once more.
+            while got < sent {
+                let began = std.sys.Clock.now()
+                let _ = wake.wait(-1, -1, 2_000_000_000)
+                longest = std.num.max(longest, std.sys.Clock.now() - began)
+                while inbox.try_recv() is .Ok(msg) {
+                    got += if msg is .CopyFailed { 1 } else { 0 }
+                }
+                pace.go_on(nudges, inbox, std.sys.Clock.now() + 3_600 * SECOND, std.sys.Clock.now())
+                if longest > SECOND {
+                    break
+                }
+            }
+            std.tasks.Task.join_ok(move teller)
+            std.sync.Channel.close(nudges)
+            std.tasks.Task.join_ok(move pacemaker)
+        }
+        // A message that nobody wakes the screen for would have kept it waiting for two seconds.
+        assert got == sent && longest < SECOND
+        let _ = std.sync.Channel.into_vec<u64>(move never)
+        std.sync.Channel.close(inbox)
+        let _ = std.sync.Channel.into_vec<Msg>(move inbox)
+        let _ = std.sync.Channel.into_vec<u64>(move nudges)
+        std.sync.Sink.release<Msg>(move sink)
+    }
+}
+
 test "the pacemaker says when a frame is due, once, and can be woken for an earlier one" {
     provide { std.sys.Host, std.os.Libc, terminal.TermWakeSys, terminal.TermWakeCtlSys, std.tasks.PoolTasks } {
         let wake = terminal.WakeChannel.open()
