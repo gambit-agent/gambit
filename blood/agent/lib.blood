@@ -369,6 +369,8 @@ struct ClearedCall {
     about: gambit.hooks.Occasion,
     /// Notes of the hooks so far.
     notes: Vec<str>,
+    /// The picture outside of the folder that it may show; see `gambit.tools.picture_beyond`.
+    picture: str = "",
 }
 
 /// Whether this run could reach any file with a command. Only then may its file tools change those
@@ -412,9 +414,11 @@ fn clear_call(cfg: AgentConfig, board: Option<Board>, active: Vec<gambit.tools.A
     if !active.is_empty() {
         bounds.push(active.clone())
     }
+    // Looked up before the question: the answer is about this file.
+    let picture = gambit.tools.picture_beyond(cfg.workspace, call.function.name, call.function.arguments) ?? ""
     let leaves = if gambit.tools.changes_beyond(cfg.workspace, call.function.name, call.function.arguments) {
         gambit.permissions.LEAVING.clone()
-    } else if gambit.tools.looks_beyond(cfg.workspace, call.function.name, call.function.arguments) {
+    } else if !picture.is_empty() {
         gambit.permissions.LOOKING.clone()
     } else {
         ""
@@ -431,7 +435,7 @@ fn clear_call(cfg: AgentConfig, board: Option<Board>, active: Vec<gambit.tools.A
     if Frontend.stopped() {
         return .Err((plain_result(CANCELLED_RESULT, false), .Cancelled))
     }
-    .Ok(ClearedCall { call, about, notes: before.context.clone() })
+    .Ok(ClearedCall { call, about, notes: before.context.clone(), picture })
 }
 
 /// Runs the hooks after a call, and adds what they and those before had to say. Also tells whether
@@ -484,7 +488,7 @@ fn run_call(cfg: AgentConfig, board: Option<Board>, offered: Vec<str>, asked: ga
     } else if ready.call.function.name.starts_with(gambit.plugins.TOOL_PREFIX) {
         run_plugin(cfg, board, active, offered, ready.call)
     } else {
-        do_call(cfg, board, active, ready.call, model, messages, upto)
+        do_call(cfg, board, active, ready.call, ready.picture, model, messages, upto)
     }
     if result.active is .Some(skill) {
         limits.add(skill)
@@ -582,7 +586,7 @@ fn is_about_pictures(answer: Result<gambit.providers.Turn, gambit.providers.Chat
     (status == 400 || status == 404 || status == 415 || status == 422) && !is_too_long
 }
 
-fn do_call(cfg: AgentConfig, board: Option<Board>, active: Vec<gambit.tools.Active>, call: gambit.providers.ToolCall, model: str, messages: Vec<gambit.providers.Message>, upto: u64) -> gambit.tools.ToolResult needs {
+fn do_call(cfg: AgentConfig, board: Option<Board>, active: Vec<gambit.tools.Active>, call: gambit.providers.ToolCall, picture: str, model: str, messages: Vec<gambit.providers.Message>, upto: u64) -> gambit.tools.ToolResult needs {
     Frontend,
     Outside,
     std.sys.Fs,
@@ -603,9 +607,10 @@ fn do_call(cfg: AgentConfig, board: Option<Board>, active: Vec<gambit.tools.Acti
         return done.clone()
     }
     let guard = guard_for(call.function.name)
+    let shown: Option<gambit.tools.Workspace> = if picture.is_empty() { .None } else { .Some(gambit.tools.Workspace { picture: picture.clone(), ..cfg.workspace.clone() }) }
     provide { gambit.tools.Drafts.OnBoard(board) } {
         gambit.tools.execute(
-            cfg.workspace,
+            if shown is .Some(ws) { ws } else { cfg.workspace },
             call.function.name,
             call.function.arguments,
             { name, real => guard.allows(name, real) },

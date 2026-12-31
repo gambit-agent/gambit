@@ -13,7 +13,7 @@ Gambit starts in **Auto** in a folder you trust, and in **Normal** in any other.
 | Plan | No. Gambit looks around and hands you a plan first | Only those that just read, such as `git log` | `Plan` |
 | Auto | Without asking | Without asking | `Auto-accept` |
 
-Reading and searching files never asks. Loading web pages, searching the web and tools of MCP servers ask in every mode but Auto.
+Reading and searching files never asks, except for [images outside of the folder](#images-outside-of-the-folder). Loading web pages, searching the web and tools of MCP servers ask in every mode but Auto.
 
 ![In Normal mode Gambit shows a change and asks before it edits the file](images/permission.png)
 

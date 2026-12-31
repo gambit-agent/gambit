@@ -78,22 +78,41 @@ test "viewImage opens pictures under the rules of read" {
         assert refused("viewImage", "{\"path\":\"sub\"}") == "Path is a directory, not an image: sub"
         assert refused("viewImage", "{\"path\":\"note.txt\"}").starts_with("Unsupported image format.")
         assert refused("viewImage", "{\"path\":\"empty.png\"}").starts_with("The image is empty.")
-        // Elsewhere, too: whether it may is decided before, see `looks_beyond`.
-        std.sys.Fs.write("/shot.png", png_bytes())?
-        assert ok("viewImage", "{\"path\":\"../shot.png\"}") == "Viewed image /shot.png (image/png, 1 KB)."
-        let far = call("viewImage", "{\"path\":\"/shot.png\"}")
-        assert far.ok && far.pictures.len() == 1 && far.pictures[0].name == "shot.png"
-        assert refused("viewImage", "{\"path\":\"/secret.png\"}").starts_with("Unsupported image format.")
-        assert refused("viewImage", "{\"path\":\"/gone.png\"}").starts_with("File not found: /gone.png")
+        assert refused("viewImage", "{\"path\":\"/secret.png\"}").starts_with("Access denied")
         assert missing_hint_in(.Windows, " /tmp/a.png").contains("cygpath") && missing_hint_in(.Windows, "a.png") == "" && missing_hint_in(.Posix, "/tmp/a.png") == ""
-        let closed = alone(W, "viewImage", "{\"path\":\"/shot.png\"}", { name, _ => name != "/shot.png" }, { => false })
-        assert !closed.ok && closed.pictures.is_empty() && closed.text.contains("permission rule")
         let hidden = alone(W, "viewImage", "{\"path\":\"pic.png\"}", { _, _ => false }, { => false })
         assert !hidden.ok && hidden.text.starts_with("Access denied")
         assert refused("viewImage", "{\"path\":\" \"}") == "Parameter \"path\" must be a non-empty string."
         std.sys.Fs.write("/w/huge.png", Vec.filled<u8>(gambit.image_ready.MAX_BYTES + 1, 0))?
         assert refused("viewImage", "{\"path\":\"huge.png\"}").contains("20 MB or smaller")
         assert call_facts("viewImage", "{\"path\":\"pic.png\"}") == CallFacts { tool: "viewImage", paths: ["pic.png"] }
+    }
+}
+
+/// Opens a picture outside of the workspace that was permitted when it was at `picture`.
+priv fn opened(picture: str, path: str, visible: |str, str| -> bool) -> ToolResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock } { alone(Workspace { picture: picture.clone(), ..W.clone() }, "viewImage", "{\"path\":\"${path}\"}", visible, { => false }) }
+
+test "viewImage opens the picture outside that was permitted, and no other" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed } {
+        std.sys.Fs.make_dir_all("/w")?
+        std.sys.Fs.write("/shot.png", png_bytes())?
+        std.sys.Fs.write("/private.png", png_bytes())?
+        for path in ["/shot.png", "../shot.png"] {
+            let far = opened("/shot.png", path, { _, _ => true })
+            assert far.ok && far.text == "Viewed image /shot.png (image/png, 1 KB)." && far.pictures.len() == 1 && far.pictures[0].name == "shot.png"
+        }
+        assert opened("/shot.png", "/private.png", { _, _ => true }).text.starts_with("Access denied")
+        assert opened("/gone.png", "/gone.png", { _, _ => true }).text.starts_with("File not found: /gone.png")
+        let closed = opened("/shot.png", "/shot.png", { name, _ => name != "/shot.png" })
+        assert !closed.ok && closed.pictures.is_empty() && closed.text.contains("permission rule")
+        // A link that is put in the place of a file after the question.
+        std.sys.Fs.symlink("/private.png", "/w/inside.png")?
+        std.sys.Fs.symlink("/private.png", "/link.png")?
+        for path in ["inside.png", "/link.png"] {
+            let swapped = opened("/shot.png", path, { _, _ => true })
+            assert !swapped.ok && swapped.pictures.is_empty() && swapped.text.starts_with("Access denied")
+        }
+        assert refused("viewImage", "{\"path\":\"inside.png\"}").starts_with("Access denied") && opened("/private.png", "inside.png", { _, _ => true }).ok
     }
 }
 
@@ -159,6 +178,7 @@ test "tools stay inside the workspace" {
         std.sys.write_text("/secret.txt", "s")?
         for path in ["../secret.txt", "/secret.txt", "/workshop/x.txt", "a/../../secret.txt"] {
             assert refused("read", "{\"path\":\"${path}\"}").starts_with("Access denied")
+            assert refused("viewImage", "{\"path\":\"${path}\"}").starts_with("Access denied")
             assert refused("write", "{\"path\":\"${path}\",\"content\":\"x\"}").starts_with("Access denied")
         }
         let patch = "{\"patch\":\"--- a/../secret.txt\\n+++ b/../secret.txt\\n@@ -1 +1 @@\\n-s\\n+t\\n\"}"
