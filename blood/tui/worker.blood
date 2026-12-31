@@ -62,10 +62,16 @@ fn is_stopping(controls: Controls) -> bool { controls.stop.load(.Acquire) }
 pub struct Line {
     pub inbox: view std.sync.Sink<Msg>,
     pub waker: terminal.Waker,
+    /// For those who send very much; see `Pace.is_soon`.
+    pub pace: Option<view Pace> = .None,
 }
 
 fn tell(line: Line, move msg: Msg) needs { terminal.TermWakeSys } {
     let _ = line.inbox.try_send(move msg)
+    // Only now, or the frame could be drawn without the message.
+    if line.pace is .Some(pace) && pace.is_soon() {
+        return
+    }
     let _ = line.waker.wake()
 }
 
@@ -114,8 +120,8 @@ layer Screen(
 }
 
 /// Shows what agents do until the channel is closed.
-pub fn watch_agents(news: std.sync.Channel<gambit.agent.News>, inbox: std.sync.Sink<Msg>, waker: terminal.Waker) needs { terminal.TermWakeSys } {
-    let line = Line { inbox, waker }
+pub fn watch_agents(news: std.sync.Channel<gambit.agent.News>, inbox: std.sync.Sink<Msg>, waker: terminal.Waker, pace: Option<view Pace> = .None) needs { terminal.TermWakeSys } {
+    let line = Line { inbox, waker, pace }
     loop {
         let item = news.recv() catch { std.sync.ChannelClosed { .. } => return }
         let gambit.agent.News { id, event, .. } = item
@@ -492,6 +498,7 @@ pub fn work(
     review: gambit.guardian.Watch,
     title: str,
     side_base: std.sync.Mutex<gambit.agent.AgentConfig>,
+    pace: Option<view Pace> = .None,
 ) needs {
     crypto.Crypto,
     terminal.TermWakeSys,
@@ -504,7 +511,7 @@ pub fn work(
     std.sys.Fs,
     std.sys.Process,
 } {
-    let line = Line { inbox, waker }
+    let line = Line { inbox, waker, pace }
     let desk = Desk { line, controls, answers, asking, board, review, side_base }
     let ready = settings.clone()
     ready.agent.can_ask = true
