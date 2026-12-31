@@ -584,8 +584,8 @@ fn restore_tool_pictures(mut messages: Vec<gambit.providers.Message>, move held:
 /// Whether a model may have failed because of the pictures it was sent.
 fn is_about_pictures(answer: Result<gambit.providers.Turn, gambit.providers.ChatError>) -> bool {
     let .Err(error) = answer else { return false }
-    let .Status { status, detail, .. } = error else { return false }
-    let text = detail.lower()
+    let (status, _) = error.status() ?? return false
+    let text = error.text().lower()
     // A request without pictures is shorter too, which says nothing about the model.
     let is_too_long = text.contains("too long") || text.contains("context length") || text.contains("context window") || text.contains("too many tokens")
     (status == 400 || status == 404 || status == 415 || status == 422) && !is_too_long
@@ -1047,6 +1047,11 @@ pub fn run_prompt(
                 request.messages = std.mem.take(mut messages)
                 let again = try Model.step(request, is_open)
                 messages = std.mem.take(mut request.messages)
+                // The first try may have cost something, and its answer is not used.
+                if answer is .Err(.Billed { usage: paid, host, .. }) && (again.is_ok() || again is .Err(.Billed { .. })) {
+                    usage = gambit.providers.usage_add(usage, paid)
+                    spend(cfg, board, if cfg.side { .Side } else if cfg.me.is_empty() { .Conversation } else { .Agent }, plan.model, paid, 0, host)
+                }
                 if again is .Err(.Billed { .. }) {
                     answer = again
                 } else if again.is_ok() {

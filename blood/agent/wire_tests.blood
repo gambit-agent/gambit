@@ -131,7 +131,7 @@ test "a request that is stuck is sent again, and the first to answer counts" {
 test "what every copy of a request has cost is counted" {
     provide { std.tasks.PoolTasks } {
         let counted = gambit.providers.Usage { prompt_tokens: 100, completion_tokens: 10, total_tokens: 110 }
-        let broken: gambit.providers.ChatError = .Billed { detail: "gone", usage: counted, host: .None, refused: false, beside: gambit.providers.Usage {} }
+        let broken: gambit.providers.ChatError = .Billed { detail: "gone", usage: counted, host: .None, refused: false, beside: gambit.providers.Usage {}, status: .None, wait_ms: .None }
         let answered: Result<gambit.providers.Turn, gambit.providers.ChatError> = .Ok(gambit.providers.Turn { usage: counted, ..a_turn() })
         let busy: gambit.providers.ChatError = .Status { status: 429, detail: "busy", wait_ms: .Some(5) }
         // How the two copies end: the other one answers, breaks off without a count, with one, or is
@@ -140,7 +140,7 @@ test "what every copy of a request has cost is counted" {
             (.Err(broken.clone()), .Ok(a_turn()), 100),
             (.Err(broken.clone()), .Err(.Http { detail: "lost" }), 100),
             (.Err(broken.clone()), .Err(broken.clone()), 200),
-            (.Err(broken.clone()), .Err(busy.clone()), 0),
+            (.Err(broken.clone()), .Err(busy.clone()), 100),
             (answered.clone(), answered.clone(), 200),
         ]
         for (begins, last, both) in ends {
@@ -186,10 +186,15 @@ test "what every copy of a request has cost is counted" {
                         // Beside, because it says nothing about how full the window is.
                         .Ok(turn) => { assert last.is_ok() && turn.beside == counted && turn.counted().prompt_tokens == both },
                         // Apart, because the price of a request can depend on how long it is.
-                        .Err(.Billed { usage, beside, .. }) => { assert last.is_err() && usage == counted && usage.prompt_tokens + beside.prompt_tokens == both },
-                        // Who gets it has to see that the provider is busy.
-                        .Err(.Status { status, wait_ms, .. }) => { assert last == .Err(busy.clone()) && status == 429 && wait_ms == .Some(5) },
-                        .Err(_) => { assert false },
+                        .Err(problem) => {
+                            let .Billed { usage, beside, status, wait_ms, .. } = problem else { assert false; return }
+                            assert last.is_err() && usage == counted && usage.prompt_tokens + beside.prompt_tokens == both
+                            // Who gets it still sees that the provider is busy, and for how long.
+                            let is_busy = last == .Err(busy.clone())
+                            assert (status == .Some(429)) == is_busy && (wait_ms == .Some(5)) == is_busy
+                            let failure = Failure.Provider { error: problem.clone() }
+                            assert failure.used_up().is_some() == is_busy && (failure.word() == "rate_limit") == is_busy
+                        },
                     }
                 })
                 assert ran
@@ -213,7 +218,7 @@ test "what is known of the costs stays when a request is stopped or given up" {
                     let sender = fork {
                         let first = board.queue.recv() ?? 0
                         let _ = board.queue.recv() ?? 0
-                        answer_wire(board, first, .Err(.Billed { detail: "gone", usage: counted, host: .None, refused: false, beside: gambit.providers.Usage {} }))
+                        answer_wire(board, first, .Err(.Billed { detail: "gone", usage: counted, host: .None, refused: false, beside: gambit.providers.Usage {}, status: .None, wait_ms: .None }))
                         while board.state.with({ mut state => wire_at(state, first).is_some() }) {
                             board.pause()
                         }
