@@ -1,0 +1,121 @@
+/// Effective Linux limits, shared by the model's commands. Read once with the environment.
+/// CPU affinity already reflects cpusets. A group may inherit a tighter quota from any parent.
+namespace gambit.prompt
+
+@derive(Copy)
+struct Capacity {
+    cpus: f64 = 0.0,
+    memory: u64 = 0,
+}
+
+fn Capacity.quota(mut capacity: Capacity, text: str) {
+    let (quota, period) = std.sys.parse_cgroup_cpu_max(text)
+    if quota > 0 && period > 0 {
+        let cores = quota.to_f64() / period.to_f64()
+        if capacity.cpus == 0.0 || cores < capacity.cpus { capacity.cpus = cores }
+    }
+}
+
+fn Capacity.ram(mut capacity: Capacity, bytes: u64) {
+    // v1 uses a page-aligned LONG_MAX for unlimited.
+    if bytes > 0 && bytes < 9_223_372_036_854_771_712 && (capacity.memory == 0 || bytes < capacity.memory) {
+        capacity.memory = bytes
+    }
+}
+
+/// Cpus_allowed_list uses comma-separated numbers or inclusive ranges.
+fn allowed_cpus(list: str) -> u64 {
+    let count: u64 = 0
+    for item in list.trim().split(",") {
+        let pair = item.split("-")
+        if pair.is_empty() || pair.len() > 2 { return 0 }
+        let first = std.num.parse_u64(pair[0]) ?? return 0
+        let last = std.num.parse_u64(pair[pair.len() - 1]) ?? return 0
+        if first > last || last > 1_048_576 || count > 1_048_576 { return 0 }
+        count += last - first + 1
+    }
+    count
+}
+
+fn field(path: str, key: str) -> str needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(path) ?? return ""
+    for line in text.lines() {
+        if line.starts_with(key) { return line[key.len()..].trim().clone() }
+    }
+    ""
+}
+
+/// Translate /proc/self/cgroup through a mount's root. In a cgroup namespace the path can
+/// already be relative to that root. Never follow ".." above the mount.
+fn group_folder(root: str, mount: str, group: str) -> str {
+    if group.split("/").contains("..") || group == "/" || group == root { return mount.clone() }
+    let relative = group.strip_prefix("${root}/") ?? group.strip_prefix("/") ?? return mount.clone()
+    std.path.join(mount, relative)
+}
+
+fn Capacity.hierarchy(mut capacity: Capacity, mount: str, folder: str, controller: str) needs { std.sys.Fs } {
+    let dir = folder.clone()
+    loop {
+        if controller.is_empty() {
+            capacity.quota(std.sys.Fs.read_text("${dir}/cpu.max") ?? "")
+            capacity.ram(std.sys.parse_cgroup_u64(std.sys.Fs.read_text("${dir}/memory.max") ?? ""))
+        } else if controller == "cpu" {
+            let quota = std.sys.Fs.read_text("${dir}/cpu.cfs_quota_us") ?? ""
+            let period = std.sys.Fs.read_text("${dir}/cpu.cfs_period_us") ?? ""
+            if !period.is_empty() { capacity.quota("${quota.trim()} ${period.trim()}") }
+        } else {
+            capacity.ram(std.sys.parse_cgroup_u64(std.sys.Fs.read_text("${dir}/memory.limit_in_bytes") ?? ""))
+        }
+        if dir == mount { break }
+        let parent = std.path.parent(dir) ?? break
+        if parent == dir || !gambit.paths.contains(mount, parent) { break }
+        dir = parent
+    }
+}
+
+fn linux_capacity() -> Capacity needs { std.sys.Fs } {
+    let capacity = Capacity { cpus: allowed_cpus(field("/proc/self/status", "Cpus_allowed_list:")).to_f64() }
+    let memory = field("/proc/meminfo", "MemTotal:").split_whitespace()
+    if memory.len() == 2 && memory[1] == "kB" {
+        let kb = std.sys.parse_cgroup_u64(memory[0])
+        if kb <= std.u64.MAX / 1024 { capacity.ram(kb * 1024) }
+    }
+    let groups = (std.sys.Fs.read_text("/proc/self/cgroup") ?? "").lines()
+    let mounts = std.sys.Fs.read_text("/proc/self/mountinfo") ?? ""
+    for line in mounts.lines() {
+        if !line.contains(" - cgroup") { continue }
+        let parts = line.split(" - ")
+        if parts.len() != 2 { continue }
+        let fields = parts[0].split_whitespace()
+        let fs = parts[1].split_whitespace()
+        if fields.len() < 5 || fs.len() < 3 { continue }
+        let mount = fields[4].replace("\\040", " ")
+        let root = fields[3].replace("\\040", " ")
+        let options = fs[2].split(",")
+        for row in groups {
+            let at = row.find(":") ?? continue
+            let end = row.find_from(":", at + 1) ?? continue
+            let controllers = row[at + 1..end].clone().split(",")
+            let folder = group_folder(root, mount, row[end + 1..])
+            if fs[0] == "cgroup2" && end == at + 1 {
+                capacity.hierarchy(mount, folder, "")
+            } else if fs[0] == "cgroup" {
+                for name in ["cpu", "memory"] {
+                    if controllers.contains(name) && options.contains(name) { capacity.hierarchy(mount, folder, name) }
+                }
+            }
+        }
+    }
+    capacity
+}
+
+fn Capacity.line(capacity: Capacity) -> str {
+    let parts: Vec<str> = []
+    if capacity.cpus > 0.0 {
+        let whole = capacity.cpus.to_u64()
+        let value = if whole.to_f64() == capacity.cpus { "${whole}" } else { std.text.fmt_f64_fixed(capacity.cpus, 3) }
+        parts.push("${value} CPUs")
+    }
+    if capacity.memory > 0 { parts.push("${capacity.memory / 1_048_576} MiB RAM") }
+    if parts.is_empty() { "" } else { "\n- Shared capacity: ${std.text.join(parts, ", ")}" }
+}

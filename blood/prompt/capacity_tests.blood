@@ -1,0 +1,52 @@
+namespace gambit.prompt
+
+priv fn machine(groups: str, mounts: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    gambit.files.save("/proc/self/status", "Name:\tgambit\nCpus_allowed_list:\t0-3,7,9-11\n")?
+    gambit.files.save("/proc/meminfo", "MemTotal: 8388608 kB\n")?
+    gambit.files.save("/proc/self/cgroup", groups)?
+    gambit.files.save("/proc/self/mountinfo", mounts)?
+}
+
+test "v2 limits from the parent and fractional quotas inside a mounted subtree" {
+    provide { std.sys.MemFs } {
+        machine("0::/slice/parent/job\n", "21 1 0:21 /slice /sys/fs/cgroup ro - cgroup2 cgroup rw\n")?
+        gambit.files.save("/sys/fs/cgroup/parent/job/cpu.max", "150000 100000\n")?
+        gambit.files.save("/sys/fs/cgroup/parent/job/memory.max", "max\n")?
+        gambit.files.save("/sys/fs/cgroup/parent/cpu.max", "200000 100000\n")?
+        gambit.files.save("/sys/fs/cgroup/parent/memory.max", "1073741824\n")?
+        let capacity = linux_capacity()
+        assert capacity.cpus == 1.5 && capacity.memory == 1073741824
+        assert capacity.line().contains("1.500 CPUs, 1024 MiB")
+    }
+}
+
+test "v1 separate and combined controllers respect affinity and the host memory ceiling" {
+    provide { std.sys.MemFs } {
+        machine("2:cpu,cpuacct:/job\n3:memory:/\n", "2 1 0:22 / /cpu ro - cgroup none rw,cpu,cpuacct\n3 1 0:23 / /ram rw - cgroup none rw,memory\n")?
+        gambit.files.save("/cpu/job/cpu.cfs_quota_us", "-1\n")?
+        gambit.files.save("/cpu/job/cpu.cfs_period_us", "100000\n")?
+        gambit.files.save("/ram/memory.limit_in_bytes", "9223372036854771712\n")?
+        let host = linux_capacity()
+        assert host.cpus == 8.0 && host.memory == 8_589_934_592
+        gambit.files.save("/cpu/job/cpu.cfs_quota_us", "200000\n")?
+        gambit.files.save("/ram/memory.limit_in_bytes", "536870912\n")?
+        let limited = linux_capacity()
+        assert limited.cpus == 2.0 && limited.memory == 536870912
+    }
+}
+
+test "missing capacity information and malformed CPU lists give no estimate" {
+    provide { std.sys.MemFs } {
+        assert linux_capacity().line().is_empty()
+        assert allowed_cpus("3-1") == 0 && allowed_cpus("0-3,6") == 5
+        assert group_folder("/", "/sys/fs/cgroup", "/../../elsewhere") == "/sys/fs/cgroup"
+    }
+}
+
+@target(os: "linux")
+test "Linux procfs supplies affinity and RAM even for files with a reported size of zero" {
+    provide { std.sys.Host } {
+        let found = linux_capacity()
+        assert found.cpus > 0.0 && found.memory > 0
+    }
+}
