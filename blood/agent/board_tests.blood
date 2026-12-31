@@ -387,3 +387,117 @@ test "what all agents share is kept once, and one that begins gets it back" {
     })
     assert ran
 }
+
+test "work is found by its id, also after other work has left the board" {
+    let ran = with_board({ board =>
+        for id in ["a", "b", "c", "b"] {
+            board.add(task(id, "", false), work("", 0))
+        }
+        // The first of two with one id, as before there was a list of them.
+        board.finish(2, .Completed, "first", "", 5)
+        assert board.output("b") == "first" && seen(board, "c").status == TaskStatus.Waiting && board.task("nope").is_none()
+        board.forget("a")
+        assert board.task("a").is_none() && board.output("b") == "first" && board.has_mail("c") == false
+        board.forget("b")
+        assert board.task("b").is_none() && seen(board, "c").id == "c"
+        // Those that are over, in the order of the board, whatever the order they are asked for in.
+        board.add(task("d", "", false), work("", 0))
+        board.add(task("e", "", false), work("", 0))
+        let wanted: std.Set<str> = std.Set.new()
+        for id in ["e", "gone", "d", "c"] {
+            let _ = wanted.insert(id.clone())
+        }
+        assert board.first_over(wanted).is_none() && board.look_for_ends(wanted) == ([], 3)
+        board.finish(6, .Completed, "", "", 5)
+        board.finish(5, .Failed, "", "x", 5)
+        assert board.first_over(wanted) == .Some("d") && board.look_for_ends(wanted).1 == 1 && board.look_for_ends(wanted).0.len() == 2
+    })
+    assert ran
+}
+
+test "whoever asks often whether it was stopped is told at once, without looking each time" {
+    let ran = with_board({ board =>
+        board.add(task("a", "", false), work("", 0))
+        board.add(task("b", "a", false), work("", 0))
+        board.add(task("c", "", false), work("", 0))
+        let (mine, other) = (std.sync.Atomic.new(std.u64.MAX), std.sync.Atomic.new(std.u64.MAX))
+        assert !board.is_stopped_since(1, mine) && !board.is_stopped_since(3, other)
+        // Nothing was stopped since, and nobody looked at the board.
+        assert mine.load(.SeqCst) == board.changed.stops() && !board.is_stopped_since(1, mine)
+        board.stop("c")
+        assert board.is_stopped_since(3, other) && !board.is_stopped_since(1, mine) && !board.is_stopped_since(2, mine)
+        // What it started stops with it, and what is not on the board any more counts as stopped.
+        board.stop("a")
+        assert board.is_stopped_since(1, mine) && board.is_stopped_since(2, mine) && board.is_stopped_since(3, other)
+        board.add(task("d", "", false), work("", 0))
+        let last = std.sync.Atomic.new(std.u64.MAX)
+        assert !board.is_stopped_since(4, last)
+        board.forget("d")
+        assert board.is_stopped_since(4, last)
+    })
+    assert ran
+}
+
+test "every one of many that are stopped while they ask notices it" {
+    provide { std.tasks.PoolTasks } {
+        let ran = with_board({ board =>
+            let many: u64 = 24
+            for n in 0..many {
+                board.add(task("t${n}", "", false), work("", 0))
+            }
+            let noticed = std.sync.Atomic.new(0u64)
+            scope {
+                let askers: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+                for n in 0..many {
+                    askers.push_linear(fork {
+                        let checked = std.sync.Atomic.new(std.u64.MAX)
+                        let end = std.perf.now_ns() + 20_000_000_000
+                        while !board.is_stopped_since(n + 1, checked) && std.perf.now_ns() < end {
+                            let _ = std.perf.now_ns()
+                        }
+                        if board.is_stopped_since(n + 1, checked) {
+                            let _ = noticed.fetch_add(1, .SeqCst)
+                        }
+                    })
+                }
+                for n in 0..many {
+                    board.stop("t${n}")
+                }
+                std.Vec.drain_with(move askers, { move one => std.tasks.Task.join_ok(move one) })
+            }
+            assert noticed.load(.SeqCst) == many
+        })
+        assert ran
+    }
+}
+
+test "whoever shows the board is told of what is shown, and whoever keeps the time is left alone by agents" {
+    let ran = with_board({ board =>
+        let (shown, few, all) = (board.shown(), board.changed.count_few(), board.changed.count())
+        board.add(task("a", "", false), work("", 0))
+        assert board.shown() == shown + 1 && board.changed.count() == all + 1
+        assert board.begin(1, 5)
+        assert board.shown() == shown + 2 && board.changed.count() == all + 1
+        board.note_progress(1, "Thinking")
+        board.note_progress(1, "Thinking")
+        assert board.shown() == shown + 3
+        let _ = board.note_usage(1, gambit.providers.Usage { cost: 1.0 }, 0)
+        board.add_output(1, "x")
+        board.set_output(1, "y")
+        tell_news(board, "a", Event.Notice { text: "n" })
+        assert board.shown() == shown + 7
+        board.finish(1, .Completed, "", "", 9)
+        assert board.shown() == shown + 8 && board.changed.count() == all + 2
+        // None of that is for whoever keeps the time. A letter, a stop and other kinds of work are.
+        assert board.changed.count_few() == few
+        let _ = board.post("", Letter.User { text: "hi" })
+        board.stop("a")
+        board.add(Task { kind: .Command, ..task("c", "", true) }, Work.Command { workspace: gambit.tools.Workspace { root: "/w" }, command: gambit.tools.Command { text: "true", folder: "/w", timeout_ms: .None }, data_dir: "" })
+        assert board.changed.count_few() == few + 3 && board.shown() == shown + 11
+        // Whoever watches does not sleep when something came between looking and waiting.
+        let started = std.perf.now_ns()
+        board.wait_shown(shown, 20_000_000_000)
+        assert std.perf.now_ns() - started < 10_000_000_000
+    })
+    assert ran
+}

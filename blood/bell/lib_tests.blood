@@ -104,3 +104,100 @@ priv fn take_turns(bell: Bell, turn: std.sync.Atomic<u64>, mine: u64) {
         }
     }
 }
+
+test "a soft ring is for those who wait and for whoever watches, not for those who wait for ring alone" {
+    provide { std.tasks.PoolTasks } {
+        let bell = Bell.new()
+        let (all, few, shown) = (bell.count(), bell.count_few(), bell.count_watcher())
+        bell.ring_softly()
+        assert bell.count() == all + 1 && bell.count_few() == few && bell.count_watcher() == shown + 1
+        bell.ring_watcher()
+        assert bell.count() == all + 1 && bell.count_few() == few && bell.count_watcher() == shown + 2
+        // Neither is missed by one that looked before, and the one who waits for `ring` sleeps on.
+        let started = std.perf.now_ns()
+        bell.wait_since(all, 20_000_000_000)
+        bell.wait_watcher_since(shown, 20_000_000_000)
+        bell.wait_few_since(few, 30_000_000)
+        assert std.perf.now_ns() - started >= 25_000_000 && std.perf.now_ns() - started < 10_000_000_000
+        bell.ring()
+        assert bell.count() == all + 2 && bell.count_few() == few + 1 && bell.count_watcher() == shown + 3
+        let woken = std.sync.Atomic.new(0u64)
+        scope {
+            let keeper = fork {
+                bell.wait_few_since(few + 1, 20_000_000_000)
+                let _ = woken.fetch_add(1, .SeqCst)
+            }
+            while bell.few.waiting() == 0 {
+                let _ = std.perf.now_ns()
+            }
+            bell.ring_softly()
+            bell.ring_one(3)
+            assert woken.load(.SeqCst) == 0
+            bell.ring_all()
+            std.tasks.Task.join_ok(move keeper)
+        }
+        assert woken.load(.SeqCst) == 1
+    }
+}
+
+test "more sleepers than there are seats are all woken by one ring" {
+    provide { std.tasks.PoolTasks } {
+        let bell = Bell.new()
+        let many = SEATS + 8
+        let (ready, woken) = (std.sync.Atomic.new(0u64), std.sync.Atomic.new(0u64))
+        let started = std.perf.now_ns()
+        scope {
+            let sleepers: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+            for _ in 0..many {
+                sleepers.push_linear(fork {
+                    let seen = bell.count()
+                    let _ = ready.fetch_add(1, .SeqCst)
+                    bell.wait_since(seen, 20_000_000_000)
+                    let _ = woken.fetch_add(1, .SeqCst)
+                })
+            }
+            // Rung once every seat is taken. Those who came after look for themselves.
+            while ready.load(.SeqCst) < many || bell.all.waiting() < SEATS {
+                let _ = std.perf.now_ns()
+            }
+            assert woken.load(.SeqCst) == 0
+            bell.ring()
+            std.Vec.drain_with(move sleepers, { move one => std.tasks.Task.join_ok(move one) })
+        }
+        assert woken.load(.SeqCst) == many && std.perf.now_ns() - started < 10_000_000_000 && bell.all.waiting() == 0
+    }
+}
+
+test "one whose time is up while the bell rings leaves nothing behind, and is not woken later" {
+    provide { std.tasks.PoolTasks } {
+        let bell = Bell.new()
+        let rounds: u64 = 2_000
+        let done = std.sync.Atomic.new(0u64)
+        scope {
+            // Each wait is so short that its end and a ring often meet.
+            let sleepers: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+            for n in 0..4u64 {
+                sleepers.push_linear(fork {
+                    for _ in 0..rounds {
+                        bell.wait_one(n, 20_000)
+                        bell.wait(20_000)
+                    }
+                    let _ = done.fetch_add(1, .SeqCst)
+                })
+            }
+            while done.load(.SeqCst) < 4 {
+                bell.ring_all()
+            }
+            std.Vec.drain_with(move sleepers, { move one => std.tasks.Task.join_ok(move one) })
+        }
+        assert bell.all.waiting() == 0
+        for n in 0..4u64 {
+            assert bell.own[n].waiting() == 0
+        }
+        // A ring that nobody waits for wakes nobody afterwards.
+        let started = std.perf.now_ns()
+        bell.wait(30_000_000)
+        bell.wait_one(2, 30_000_000)
+        assert std.perf.now_ns() - started >= 50_000_000
+    }
+}

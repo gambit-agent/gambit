@@ -120,6 +120,30 @@ pub layer Model.Live(keys: view gambit.accounts.Keys, board: view Board): Model 
     fn window(id: str) -> u64 { keys.window(id) }
 }
 
+/// The same for an agent on the board. It sleeps until its answer is complete, and whoever sends its
+/// request shows what comes meanwhile; see `Board.ask_model_quietly`. The front end must be
+/// `Frontend.Agent`, whose stop is the board's.
+layer Model.OfAgent(keys: view gambit.accounts.Keys, board: view Board, listener: view Listener): Model needs {
+    crypto.Crypto,
+    Frontend,
+    std.sys.Fs,
+    http.Tls,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    http.HostLookup,
+} {
+    fn step(request: gambit.providers.ChatRequest, shown: bool) -> gambit.providers.Turn fails { gambit.providers.ChatError } {
+        let access = keys.access(gambit.providers.model_name(request.model).provider)?
+        let shown_to: Option<Listener> = if shown { .Some(listener.to_owned()) } else { .None }
+        let turn = board.ask_model_quietly(access, request, shown_to, { => Frontend.stopped() })?
+        turn.usage.cost = keys.cost(request.model, turn.usage)
+        turn
+    }
+
+    fn window(id: str) -> u64 { keys.window(id) }
+}
+
 /// What belongs to one prompt and not to the work it leads to.
 @derive(std.Eq, std.Show)
 pub struct Given {
@@ -226,6 +250,19 @@ fn AgentConfig.lean(mut cfg: AgentConfig) -> AgentConfig {
 fn AgentConfig.is_late(cfg: AgentConfig) -> bool {
     let now = std.perf.now_ns()
     (cfg.ends_at > 0 && now >= cfg.ends_at) || (cfg.answer.is_some() && cfg.answer_by > 0 && now >= cfg.answer_by)
+}
+
+/// How long it is until `is_late` says so, or `std.u64.MAX` when the time is not limited.
+fn AgentConfig.time_left(cfg: AgentConfig) -> u64 {
+    let now = std.perf.now_ns()
+    let left = std.u64.MAX
+    if cfg.ends_at > 0 {
+        left = cfg.ends_at - std.num.min(cfg.ends_at, now)
+    }
+    if cfg.answer.is_some() && cfg.answer_by > 0 {
+        left = std.num.min(left, cfg.answer_by - std.num.min(cfg.answer_by, now))
+    }
+    left
 }
 
 /// What the model is told of work that was ended. `what` is such as "command stopped".

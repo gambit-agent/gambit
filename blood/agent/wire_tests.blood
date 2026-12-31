@@ -200,3 +200,114 @@ test "a request while the model is asked gives a side conversation its messages 
         assert ran
     }
 }
+
+priv fn a_turn() -> gambit.providers.Turn {
+    gambit.providers.Turn { model: .Some("m"), message: gambit.providers.assistant_message(.Some("ab"), []), usage: gambit.providers.Usage {}, reasoning: "", finish_reason: .Some("stop") }
+}
+
+priv fn an_access() -> gambit.providers.Access { gambit.providers.Access { base_url: "http://127.0.0.1:1", key: "" } }
+
+test "an agent sleeps until its answer is complete, and whoever sends its request shows what comes" {
+    provide { std.tasks.PoolTasks, Archive.Nothing } {
+        assert with_board({ board =>
+            board.add(task("a", "", false), work("", 0))
+            let who = Listener { number: 1, id: "a", root: "/w", home: "" }
+            let rung = std.sync.Atomic.new(0u64)
+            let done = scope {
+                // Stands for the task that sends the request.
+                let sender = fork {
+                    let number = board.queue.recv() ?? 0
+                    let number = if number == 1 { board.queue.recv() ?? 0 } else { number }
+                    let before = board.changed.count_one(number)
+                    let last = std.sync.Atomic.new(0u64)
+                    for event in [gambit.providers.Event.Reasoning("hm"), gambit.providers.Event.Text("a"), gambit.providers.Event.Text("b")] {
+                        assert board.hear_quietly(number, number, event, last)
+                    }
+                    // Nobody was woken for any of it.
+                    rung.store(board.changed.count_one(number) - before, .SeqCst)
+                    answer_wire(board, number, .Ok(a_turn()))
+                }
+                let done = try board.ask_model_quietly(an_access(), gambit.providers.ChatRequest { crowd: "x", ..a_request() }, .Some(who), { => board.is_stopped(1) })
+                std.tasks.Task.join_ok(move sender)
+                done
+            }
+            assert done is .Ok(answer) && answer.message.content == .Some("ab") && rung.load(.SeqCst) == 0
+            // The agent was shown as it would have shown itself: what it does, and the news in their order.
+            assert seen(board, "a").progress == "Writing its answer"
+            let news: Vec<News> = []
+            while board.news.try_recv() is .Ok(one) {
+                news.push(one)
+            }
+            assert news.map({ one => one.event.clone() }) == [Event.Reasoning { text: "hm" }, Event.Text { text: "a" }, Event.Text { text: "b" }]
+            assert news.all({ one => one.id == "a" && one.root == "/w" })
+            // How long it waited for the first sign is noted once, as for every request of its like.
+            assert board.state.with { mut state => state.wires.is_empty() && state.crowds.len() == 1 && state.crowds[0].answered == 1 }
+        })
+    }
+}
+
+test "an agent that is stopped while its provider is silent keeps what has come" {
+    provide { std.tasks.PoolTasks, Archive.Nothing } {
+        assert with_board({ board =>
+            board.add(task("a", "", false), work("", 0))
+            let started = std.perf.now_ns()
+            let done = scope {
+                let sender = fork {
+                    let number = board.queue.recv() ?? 0
+                    let number = if number == 1 { board.queue.recv() ?? 0 } else { number }
+                    let last = std.sync.Atomic.new(0u64)
+                    assert board.hear_quietly(number, number, gambit.providers.Event.Reasoning("hm"), last)
+                    assert board.hear_quietly(number, number, gambit.providers.Event.Text("half an"), last)
+                    // It sleeps by now, and only the stop wakes it.
+                    board.stop("a")
+                    number
+                }
+                // Nobody is shown the answer: it is kept all the same.
+                let done = try board.ask_model_quietly(an_access(), a_request(), .None, { => board.is_stopped(1) })
+                assert board.state.with({ mut state => state.abandoned.clone() }) == [std.tasks.Task.join_ok(move sender)]
+                done
+            }
+            assert done is .Ok(turn) && turn.message.content == .Some("half an") && turn.reasoning == "hm" && turn.finish_reason.is_none()
+            assert std.perf.now_ns() - started < 5_000_000_000 && board.news.try_recv().is_err()
+        })
+    }
+}
+
+test "a quiet request that is stuck is sent again, and the first sign of either is heard" {
+    provide { std.tasks.PoolTasks, Archive.Nothing } {
+        for first_begins in [false, true] {
+            let ran = with_board({ board =>
+                board.state.with { mut state =>
+                    for _ in 0..ENOUGH_WAITS {
+                        note_wait(mut state, "x", 1_000)
+                    }
+                }
+                let (done, first, second) = scope {
+                    let sender = fork {
+                        let first = board.queue.recv() ?? 0
+                        let second = board.queue.recv() ?? 0
+                        let last = std.sync.Atomic.new(0u64)
+                        if first_begins {
+                            // The one that seemed stuck answers after all: whoever asked is told at once.
+                            assert board.hear_quietly(first, first, gambit.providers.Event.Text("a"), last)
+                            while board.state.with({ mut state => wire_at(state, second).is_some() }) {
+                                let _ = std.perf.now_ns()
+                            }
+                            answer_wire(board, first, .Ok(a_turn()))
+                        } else {
+                            answer_wire(board, second, .Ok(a_turn()))
+                        }
+                        (first, second)
+                    }
+                    let done = try board.ask_model_quietly(an_access(), gambit.providers.ChatRequest { crowd: "x", ..a_request() }, .None, { => false })
+                    let (first, second) = std.tasks.Task.join_ok(move sender)
+                    (done, first, second)
+                }
+                assert done is .Ok(answer) && answer.message.content == .Some("ab")
+                let left = if first_begins { second } else { first }
+                assert board.state.with { mut state => state.wires.is_empty() && state.abandoned == [left] }
+            })
+            assert ran
+        }
+    }
+}

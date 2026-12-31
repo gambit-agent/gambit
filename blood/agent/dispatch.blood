@@ -21,20 +21,18 @@ fn write_down(board: Board, id: str, home: str, event: Event) needs { Archive } 
     }
 }
 
-/// Stands between an agent and the user.
-layer Frontend.Agent(board: view Board, number: u64, task: view Task, judge: view Option<gambit.permissions.Judge>, home: view Home, move origin: Origin): Frontend needs { std.sys.Fs, Archive } {
+/// Stands between an agent and the user. `checked` is for `Board.is_stopped_since`, and begins as
+/// `std.u64.MAX`.
+layer Frontend.Agent(board: view Board, number: u64, task: view Task, judge: view Option<gambit.permissions.Judge>, home: view Home, move origin: Origin, checked: view std.sync.Atomic<u64>): Frontend needs { std.sys.Fs, Archive } {
     fn show(event: Event) {
         match event {
             .ToolStart { call, preamble } => board.note_progress(number, (preamble ?? "Using ${call.function.name}").clone()),
             .Text(_) => board.note_progress(number, "Writing its answer"),
             .Reasoning(_) => board.note_progress(number, "Thinking"),
             .Compacting => board.note_progress(number, "Compacting its context"),
-            .Spent { usage, .. } => {
-                board.note_usage(number, usage)
-                if board.is_cost_old(number, std.perf.now_ns()) {
-                    board.save(number)
-                }
-            }
+            .Spent { usage, .. } => if board.note_usage(number, usage, std.perf.now_ns()) {
+                board.save(number)
+            },
             _ => (),
         }
         tell_news(board, task.id, event, origin.root)
@@ -49,7 +47,7 @@ layer Frontend.Agent(board: view Board, number: u64, task: view Task, judge: vie
         if board.ask(number, ask) is .Some(response) && response is .Consulted(result) { result.clone() } else { gambit.tools.ToolResult { text: CANCELLED_RESULT.clone(), ok: false } }
     }
     fn read_guard(tool: str) -> gambit.permissions.ReadGuard { if judge is .Some(known) { known.read_guard(tool) } else { gambit.permissions.ReadGuard.open() } }
-    fn stopped() -> bool { board.is_stopped(number) }
+    fn stopped() -> bool { board.is_stopped_since(number, checked) }
 }
 
 /// Whose the calls of a task are.
@@ -61,7 +59,9 @@ fn tell_news(board: Board, id: str, event: Event, root: str = "") {
         .ToolEnd { call, preamble, output, status, .. } => Event.ToolEnd { call: call.clone(), preamble: preamble.clone(), output: output.clone(), status, pictures: [] },
         _ => event.clone(),
     }
-    let _ = board.news.try_send(News { id: id.clone(), event: shown, root: root.clone() })
+    if board.news.try_send(News { id: id.clone(), event: shown, root: root.clone() }).is_ok() {
+        board.changed.ring_watcher()
+    }
 }
 
 /// The system prompt of an agent. `guide` is what all agents are told first, or all reviewers.
@@ -157,7 +157,9 @@ fn run_agent(board: Board, number: u64, task: Task, move work: AgentWork, home: 
         cfg.begin_changes()
     }
     let reach = reach_of(cfg, board)
-    let outcome = provide { Model.Live(cfg.keys, board), Outside.Live(reach), Frontend.Agent(board, number, task, cfg.judge, home, origin_of(task, cfg)) } {
+    let checked = std.sync.Atomic.new(std.u64.MAX)
+    let listener = Listener { number, id: task.id.clone(), root: cfg.workspace.root.clone(), home: home.folder.clone() }
+    let outcome = provide { Model.OfAgent(cfg.keys, board, listener), Outside.Live(reach), Frontend.Agent(board, number, task, cfg.judge, home, origin_of(task, cfg), checked) } {
         let refused: Option<str> = .None
         if work.history.is_empty() {
             let started = run_hooks(cfg, gambit.hooks.Occasion {
@@ -295,7 +297,7 @@ const KEPT_PASSING: u64 = 100
 /// Lets go of the agents of a kind that are done, except for the last ones. A swarm can have tens of
 /// thousands, and everyone who looks for something on the board would have to pass all of them.
 fn Board.let_go(board: Board) {
-    board.state.with { mut state =>
+    let is_less = board.state.with { mut state =>
         let done: Vec<u64> = []
         for entry in state.entries {
             if entry.task.status.is_over() && entry.work is .Agent(work) && work.passing && !home_of(work, entry.task).is_empty() {
@@ -303,7 +305,7 @@ fn Board.let_go(board: Board) {
             }
         }
         if done.len() <= KEPT_PASSING * 2 {
-            return
+            return false
         }
         let last = done[done.len() - KEPT_PASSING]
         for entry in state.entries {
@@ -316,6 +318,12 @@ fn Board.let_go(board: Board) {
             }
         }
         state.entries.retain { entry => entry.number >= last || !done.contains(entry.number) }
+        index_again(mut state)
+        true
+    }
+    if is_less {
+        // Whoever asks whether it was stopped is told so when it is not on the board.
+        board.changed.note_stop()
     }
 }
 

@@ -13,8 +13,12 @@ pub const DECIDED_AT_ONCE: u64 = 4
 const MAX_LIVE_OUTPUT: u64 = 200_000
 /// Longest result told without being asked for.
 const MAX_REPORT: u64 = 4_000
-/// How long to wait before looking again whether something happened.
+/// How long to wait before looking again whether something happened, for whoever waits for something
+/// that does not ring the board's bell, such as the user's wish to stop.
 const LOOK_AGAIN_NS: u64 = 50_000_000
+/// How long whoever is woken by the bell for everything it waits for sleeps at most. It is not there
+/// to find news, only so that a mistake somewhere does not make anybody wait for ever.
+const LONG_WAIT_NS: u64 = 60_000_000_000
 /// So often it is written down what an agent has used, however many steps it takes meanwhile.
 const COST_NS: u64 = 5_000_000_000
 
@@ -198,6 +202,8 @@ struct Entry {
 
 pub struct BoardState {
     entries: Vec<Entry> = [],
+    /// The number of the first entry with an id, so that nobody has to go through all to find one.
+    ids: Map<str, u64> = Map.new(),
     next: u64 = 1,
     /// For the conversation itself.
     mail: Vec<Letter> = [],
@@ -366,13 +372,26 @@ pub enum Response {
     Consulted { result: gambit.tools.ToolResult },
 }
 
-fn find_entry(state: BoardState, id: str) -> Option<u64> {
-    for i in 0..state.entries.len() {
-        if state.entries[i].task.id == id {
-            return .Some(i)
+/// Where the first entry with this id is. Every step of an agent asks for its mail by its id, and
+/// whoever waits asks for those it waits for, so it must not go through all of a thousand.
+fn find_entry(state: BoardState, id: str) -> Option<u64> { find_number(state, state.ids.lookup(id) ?? return .None) }
+
+/// Puts work at the end of the board.
+fn put_entry(mut state: BoardState, move entry: Entry) {
+    if !state.ids.contains(entry.task.id) {
+        state.ids.insert(entry.task.id.clone(), entry.number)
+    }
+    state.entries.push(entry)
+}
+
+/// Finds the ids again after entries were taken off the board.
+fn index_again(mut state: BoardState) {
+    state.ids = Map.new()
+    for entry in state.entries {
+        if !state.ids.contains(entry.task.id) {
+            state.ids.insert(entry.task.id.clone(), entry.number)
         }
     }
-    .None
 }
 
 /// Entries are only added at the end, with a higher number each. Every step of an agent looks for its
@@ -397,15 +416,30 @@ pub fn Board.add(board: Board, task: Task, work: Work) {
         state.next += 1
         let (is_tty, outside) = if work is .Command { command, .. } { (command.tty, command.unsandboxed) } else { (false, false) }
         let kept = stow(mut state, work.clone())
-        state.entries.push(Entry { number, task: task.clone(), work: kept, reads: task.kind is .Agent | .Side })
+        put_entry(mut state, Entry { number, task: task.clone(), work: kept, reads: task.kind is .Agent | .Side })
         if is_tty {
             open_stdin(mut state, number, task.id.clone(), outside)
         }
         number
     }
     let _ = board.queue.try_send(number)
-    board.changed.ring()
+    // Agents come by the thousand, and whoever keeps the time has nothing to do with a new one.
+    if task.kind is .Agent {
+        board.changed.ring_softly()
+    } else {
+        board.changed.ring()
+    }
 }
+
+/// How often something on the board has changed that a front end shows: work that was added, has
+/// begun, has ended or was stopped, what it is doing, what it has used, the output of a command,
+/// teams and workflows, letters, and what agents say and do. A front end that shows the board notes
+/// this count, draws, and sleeps in `wait_shown` until there is something new.
+pub fn Board.shown(board: Board) -> u64 { board.changed.count_watcher() }
+
+/// Sleeps until something that is shown changes, or for `limit_ns`. Returns at once when it has
+/// changed since `shown` was `seen`, so nothing between drawing and sleeping is missed.
+pub fn Board.wait_shown(board: Board, seen: u64, limit_ns: u64) { board.changed.wait_watcher_since(seen, limit_ns) }
 
 /// Says which conversation is open now.
 pub fn Board.open(board: Board, session: str) {
@@ -467,6 +501,20 @@ pub fn Board.tasks(board: Board, session: str) -> Vec<Task> {
     }
 }
 
+/// How much work of a conversation that has agents is not over: agents, reviews and workflows. Counted
+/// on the board, without a copy of every task for whoever only waits for them.
+pub fn Board.count_at_work(board: Board, session: str) -> u64 {
+    board.state.with { mut state =>
+        let count: u64 = 0
+        for entry in state.entries {
+            if entry.task.kind.has_agents() && !entry.task.status.is_over() && entry.task.session == session {
+                count += 1
+            }
+        }
+        count
+    }
+}
+
 /// Those the main conversation knows of: all but side conversations.
 pub fn Board.main_tasks(board: Board, session: str) -> Vec<Task> { board.tasks(session).filter { task => !(task.kind is .Side) } }
 
@@ -517,7 +565,9 @@ pub fn Board.stop(board: Board, id: str) {
     for number in waiting {
         let _ = board.queue.try_send(number)
     }
-    board.changed.ring()
+    board.changed.note_stop()
+    // Also those who wait for one number: an agent that waits for its answer, or for a model.
+    board.changed.ring_all()
 }
 
 /// Stops all work of a conversation.
@@ -618,28 +668,30 @@ fn Board.look_for_ends(board: Board, ids: std.Set<str>) -> (Vec<str>, u64) {
     board.state.with { mut state =>
         let over: Vec<str> = []
         let open: u64 = 0
-        for entry in state.entries {
-            if ids.contains(entry.task.id) {
-                if entry.task.status.is_over() {
-                    over.push(entry.task.id.clone())
-                } else {
-                    open += 1
-                }
+        // Each is looked up, instead of every entry of the board held against the list.
+        for id in ids.items_view() {
+            let .Some(i) = find_entry(state, id) else { continue }
+            if state.entries[i].task.status.is_over() {
+                over.push(id.clone())
+            } else {
+                open += 1
             }
         }
         (over, open)
     }
 }
 
-/// One of these that is over, or `.None`.
+/// The one of these that is over and came to the board first, or `.None`.
 fn Board.first_over(board: Board, ids: std.Set<str>) -> Option<str> {
     board.state.with { mut state =>
-        for entry in state.entries {
-            if entry.task.status.is_over() && ids.contains(entry.task.id) {
-                return .Some(entry.task.id.clone())
+        let first: Option<u64> = .None
+        for id in ids.items_view() {
+            let .Some(i) = find_entry(state, id) else { continue }
+            if state.entries[i].task.status.is_over() && i < (first ?? std.u64.MAX) {
+                first = .Some(i)
             }
         }
-        .None
+        if first is .Some(i) { .Some(state.entries[i].task.id.clone()) } else { .None }
     }
 }
 
@@ -669,8 +721,11 @@ fn Board.detach(board: Board, id: str) -> bool {
 fn Board.forget(board: Board, id: str) {
     board.state.with { mut state =>
         state.entries.retain { entry => entry.task.id != id }
+        index_again(mut state)
         state.stdin.retain { slot => slot.task_id != id }
     }
+    // Whoever asks whether it was stopped is told so when it is not on the board.
+    board.changed.note_stop()
 }
 
 /// Waits a moment, or until something on the board changes.
@@ -678,6 +733,15 @@ pub fn Board.pause(board: Board) { board.changed.wait(LOOK_AGAIN_NS) }
 
 /// `pause` that returns at once when something has changed since `board.changed.count()` was `seen`.
 pub fn Board.pause_since(board: Board, seen: u64) { board.changed.wait_since(seen, LOOK_AGAIN_NS) }
+
+/// Sleeps until the bell rings, for whoever waits only for what rings it: nothing wakes it in
+/// between. Returns at once when it has rung since `board.changed.count()` was `seen`, or after
+/// `limit_ns` at the latest, and never later than a minute.
+///
+/// The bell rings for work that is added or ends, for letters, stops, teams and answers of scripts,
+/// each time after the change is on the board. It does not ring for the user's wish to stop a turn,
+/// nor for the clock: whoever waits for those uses `pause_since`, or gives the time as `limit_ns`.
+pub fn Board.rest_since(board: Board, seen: u64, limit_ns: u64 = LONG_WAIT_NS) { board.changed.wait_since(seen, std.num.min(limit_ns, LONG_WAIT_NS)) }
 
 /// Puts a finished agent back to work with `prompt`. False when it is not finished.
 fn Board.reopen(board: Board, id: str, prompt: str, background: bool) -> bool {
@@ -792,9 +856,11 @@ fn report_of(task: Task, output: str, others: Vec<Task>) -> str {
 /// Ends work: notes the result, and reports it when nobody waits for it. Both at once, so that
 /// nobody finds it over without its report.
 fn Board.finish(board: Board, number: u64, status: TaskStatus, output: str, error: str, now: u64) {
+    let is_plain = false
     let next: Option<u64> = board.state.with { mut state =>
         let .Some(i) = find_number(state, number) else { return .None }
         let batch = if state.entries[i].work is .Agent(work) { work.batch.clone() } else { "" }
+        is_plain = if state.entries[i].work is .Agent(work) { work.config.team.is_empty() } else { false }
         end_entry(mut state, i, status, output, error, now)
         close_stdin_state(mut state, number)
         next_in_line(state, batch)
@@ -802,7 +868,13 @@ fn Board.finish(board: Board, number: u64, status: TaskStatus, output: str, erro
     if next is .Some(waiting) {
         let _ = board.queue.try_send(waiting)
     }
-    board.changed.ring()
+    // Whoever keeps the time has to look at a team when one of its members ends, and at loops and
+    // other work. The end of a plain agent, of which there are thousands, is nothing to it.
+    if is_plain {
+        board.changed.ring_softly()
+    } else {
+        board.changed.ring()
+    }
 }
 
 fn end_entry(mut state: BoardState, i: u64, status: TaskStatus, output: str, error: str, now: u64) {
@@ -886,15 +958,15 @@ fn Board.take_place(board: Board, number: u64) -> Turnout {
 }
 
 /// Whether to write down again what an agent has used so far. The end of its work is written anyway.
-fn Board.is_cost_old(board: Board, number: u64, now: u64) -> bool {
-    board.state.with { mut state =>
-        let .Some(i) = find_number(state, number) else { return false }
-        let is_old = now > state.entries[i].cost_saved + COST_NS
-        if is_old {
-            state.entries[i].cost_saved = now
-        }
-        is_old
+fn Board.is_cost_old(board: Board, number: u64, now: u64) -> bool { board.state.with { mut state => is_cost_old(mut state, number, now) } }
+
+fn is_cost_old(mut state: BoardState, number: u64, now: u64) -> bool {
+    let .Some(i) = find_number(state, number) else { return false }
+    let is_old = now > state.entries[i].cost_saved + COST_NS
+    if is_old {
+        state.entries[i].cost_saved = now
     }
+    is_old
 }
 
 /// Writes down which agents wait, so that they are found if Gambit is cut off, and calls each again:
@@ -949,7 +1021,8 @@ fn Board.begin(board: Board, number: u64, now: u64) -> bool {
         state.entries[i].cost_saved = std.perf.now_ns()
         true
     }
-    board.changed.ring()
+    // Nobody waits for work to begin. Whoever shows the board wants to know.
+    board.changed.ring_watcher()
     may_run
 }
 
@@ -1040,7 +1113,8 @@ pub fn Board.is_awaited(board: Board, ask: Ask) -> bool {
 /// Answers an agent that asked.
 pub fn Board.answer(board: Board, ticket: u64, response: Response) {
     board.state.with { mut state => state.answers.push((ticket, response.clone())) }
-    board.changed.ring()
+    // Only whoever asked waits for it, by the number of its ticket; see `ask`.
+    board.changed.ring_one(ticket)
 }
 
 /// Asks the front end about a call of an agent. `.None` when the agent was stopped meanwhile, or
@@ -1058,7 +1132,7 @@ fn Board.ask(board: Board, number: u64, move ask: Ask) -> Option<Response> {
         return .None
     }
     loop {
-        let seen = board.changed.count()
+        let seen = board.changed.count_one(ticket)
         if board.is_stopped(number) {
             break
         }
@@ -1075,7 +1149,11 @@ fn Board.ask(board: Board, number: u64, move ask: Ask) -> Option<Response> {
         if found is .Some(response) {
             return .Some(response.clone())
         }
-        board.pause_since(seen)
+        // It waits for two things, and both ring for its ticket after they can be seen: `answer`
+        // rings for the ticket alone, and whatever stops the agent or takes it off the board rings
+        // for every number (`stop`, `drop_side`, `add_side`). The count was read before both were
+        // looked at, so a ring in between ends the wait at once.
+        board.changed.wait_one_since(ticket, seen, LONG_WAIT_NS)
     }
     .None
 }
@@ -1084,6 +1162,26 @@ fn Board.stop_asking(board: Board, ticket: u64) { board.state.with { mut state =
 
 fn Board.is_stopped(board: Board, number: u64) -> bool {
     board.state.with { mut state => if find_number(state, number) is .Some(i) { state.entries[i].stop } else { true } }
+}
+
+/// The same for whoever asks many times in every step, without taking the board each time. `checked`
+/// is what `board.changed.stops()` was when the work was last found not to be stopped, or
+/// `std.u64.MAX` before the first look.
+///
+/// Everything that stops work or takes it off the board calls `note_stop` afterwards. So while the
+/// count is what it was, nothing has been stopped since that look. The count is read before the
+/// board: a stop between the two is either seen on the board, or it changes the count for the next
+/// time.
+fn Board.is_stopped_since(board: Board, number: u64, checked: std.sync.Atomic<u64>) -> bool {
+    let now = board.changed.stops()
+    if checked.load(.SeqCst) == now {
+        return false
+    }
+    if board.is_stopped(number) {
+        return true
+    }
+    checked.store(now, .SeqCst)
+    false
 }
 
 /// Notes when work first started.
@@ -1104,19 +1202,30 @@ fn Board.note_hurry(board: Board, number: u64, why: Option<Hurry>) {
 }
 
 fn Board.note_progress(board: Board, number: u64, text: str) {
-    board.state.with { mut state =>
-        if find_number(state, number) is .Some(i) {
-            state.entries[i].task.progress = text.clone()
+    let is_new = board.state.with { mut state =>
+        let .Some(i) = find_number(state, number) else { return false }
+        if state.entries[i].task.progress == text {
+            return false
         }
+        state.entries[i].task.progress = text.clone()
+        true
+    }
+    if is_new {
+        board.changed.ring_watcher()
     }
 }
 
-fn Board.note_usage(board: Board, number: u64, usage: gambit.providers.Usage) {
-    board.state.with { mut state =>
+/// Adds what a request took to what the work has used. True when that is to be written down again; see
+/// `is_cost_old`.
+fn Board.note_usage(board: Board, number: u64, usage: gambit.providers.Usage, now: u64) -> bool {
+    let is_old = board.state.with { mut state =>
         if find_number(state, number) is .Some(i) {
             state.entries[i].task.usage = gambit.providers.usage_add(state.entries[i].task.usage, usage)
         }
+        is_cost_old(mut state, number, now)
     }
+    board.changed.ring_watcher()
+    is_old
 }
 
 /// Replaces the live output of a command that prints plain text, such as one in a terminal.
@@ -1130,6 +1239,7 @@ fn Board.set_output(board: Board, number: u64, text: str) {
             }
         }
     }
+    board.changed.ring_watcher()
 }
 
 fn Board.add_output(board: Board, number: u64, bytes: [u8]) {
@@ -1146,6 +1256,7 @@ fn Board.add_output(board: Board, number: u64, bytes: [u8]) {
             }
         }
     }
+    board.changed.ring_watcher()
 }
 
 /// Takes out of `work` what all agents have alike and what is long: what they are told first, and
