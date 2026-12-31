@@ -226,8 +226,11 @@ pub struct BoardState {
     cut_off: Vec<u64> = [],
     /// `write_waiting` runs.
     has_scribe: bool = false,
-    /// Requests to models.
+    /// Requests to models, in no order: one that is taken out leaves its place to the last. With
+    /// hundreds at work each is large, and one comes and goes with every step of every agent.
     wires: Vec<Wire> = [],
+    /// Where each of them is, by its number.
+    wire_places: Map<u64, u64> = Map.new(),
     /// Requests nobody waits for any more, but which have not ended.
     abandoned: Vec<u64> = [],
     /// Tasks that have sent a request and wait for the next one, by the number of their first request;
@@ -1156,28 +1159,57 @@ pub fn Board.answer(board: Board, ticket: u64, response: Response) {
 
 /// Asks the front end about a call of an agent. `.None` when the agent was stopped meanwhile, or
 /// nobody can answer any more.
+///
+/// Every agent asks for every call, so it takes the board as rarely as it can: once for the ticket,
+/// and once for the answer when the bell has rung for it.
 fn Board.ask(board: Board, number: u64, move ask: Ask) -> Option<Response> {
-    let ticket = board.state.with { mut state =>
+    // Read before the board is looked at, as in `is_stopped_since`: a stop after that changes it.
+    let stops = board.changed.stops()
+    let early: Option<Response> = .None
+    let (ticket, was_stopped): (u64, bool) = board.state.with { mut state =>
         state.next += 1
-        state.asking.push(state.next)
-        state.next
+        let ticket = state.next
+        // An answer that is there already is not waited for.
+        if state.answers.find_index({ answer => answer.0 == ticket }) is .Some(at) {
+            early = .Some(state.answers[at].1.clone())
+            state.answers.retain { answer => answer.0 != ticket }
+        } else {
+            state.asking.push(ticket)
+        }
+        (ticket, if find_number(state, number) is .Some(i) { state.entries[i].stop } else { true })
     }
-    defer board.stop_asking(ticket)
     ask.ticket = ticket
     ask.number = number
-    if board.asks.try_send(move ask).is_err() {
+    // Read before the call is handed in: an answer to it can only come after that, and then the
+    // first wait ends at once.
+    let seen = board.changed.count_one(ticket)
+    if board.asks.try_send(move ask).is_err() || was_stopped {
+        board.stop_asking(ticket)
         return .None
     }
+    if early is .Some(response) {
+        return .Some(response.clone())
+    }
     loop {
-        let seen = board.changed.count_one(ticket)
-        if board.is_stopped(number) {
-            break
+        // It waits for two things, and both ring for its ticket after they can be seen: `answer`
+        // rings for the ticket alone, and whatever stops the agent or takes it off the board rings
+        // for every number (`stop`, `drop_side`, `add_side`) and calls `note_stop`. The count was
+        // read before both were looked at, so a ring in between ends the wait at once.
+        board.changed.wait_one_since(ticket, seen, LONG_WAIT_NS)
+        seen = board.changed.count_one(ticket)
+        let now = board.changed.stops()
+        if now != stops {
+            if board.is_stopped(number) {
+                break
+            }
+            stops = now
         }
         let found: Option<Response> = board.state.with { mut state =>
             for i in 0..state.answers.len() {
                 if state.answers[i].0 == ticket {
                     let response = state.answers[i].1.clone()
                     state.answers.retain { answer => answer.0 != ticket }
+                    state.asking.retain { one => one != ticket }
                     return .Some(response)
                 }
             }
@@ -1186,12 +1218,8 @@ fn Board.ask(board: Board, number: u64, move ask: Ask) -> Option<Response> {
         if found is .Some(response) {
             return .Some(response.clone())
         }
-        // It waits for two things, and both ring for its ticket after they can be seen: `answer`
-        // rings for the ticket alone, and whatever stops the agent or takes it off the board rings
-        // for every number (`stop`, `drop_side`, `add_side`). The count was read before both were
-        // looked at, so a ring in between ends the wait at once.
-        board.changed.wait_one_since(ticket, seen, LONG_WAIT_NS)
     }
+    board.stop_asking(ticket)
     .None
 }
 

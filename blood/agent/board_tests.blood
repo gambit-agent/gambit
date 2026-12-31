@@ -548,3 +548,42 @@ priv fn plain_work() -> AgentWork {
     let .Agent(found) = work("x", 1) else { return AgentWork { role: gambit.roles.built_in()[0].clone(), prompt: "", isolated: false, config: AgentConfig { workspace: gambit.tools.Workspace { root: "/w" }, model: "m" } } }
     found.clone()
 }
+
+test "many agents ask at the same time, and each gets its own answer without a wait" {
+    provide { std.tasks.PoolTasks } {
+        assert with_board({ board =>
+            let many: u64 = 24
+            for i in 0..many {
+                board.add(task("a${i}", "", true), work("", 0))
+                let _ = board.begin(i + 1, 1)
+            }
+            let wrong = std.sync.Atomic.new(0u64)
+            let started = std.perf.now_ns()
+            scope {
+                let agents = fork {
+                    scope {
+                        let asking: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+                        for i in 0..many {
+                            asking.push_linear(fork {
+                                // Every second one is refused, with its own number as the reason.
+                                let wanted = if i % 2 == 0 { Response.Judged { verdict: .Allow } } else { Response.Judged { verdict: .Deny("no ${i + 1}") } }
+                                for _ in 0..40u64 {
+                                    if board.ask(i + 1, an_ask("a${i}", false)) != .Some(wanted.clone()) {
+                                        let _ = wrong.fetch_add(1, .SeqCst)
+                                    }
+                                }
+                            })
+                        }
+                        std.Vec.drain_with(move asking, { move one => std.tasks.Task.join_ok(move one) })
+                    }
+                    std.sync.Channel.close(board.asks)
+                }
+                board.answer_asks(3, 1, { move ask, _ => Step.Done(.Judged { verdict: if ask.number % 2 == 1 { .Allow } else { .Deny("no ${ask.number}") } }) }, { _ => .Judged { verdict: .Allow } })
+                std.tasks.Task.join_ok(move agents)
+            }
+            // An answer that was missed would have cost a minute, and one for somebody else is wrong.
+            assert wrong.load(.SeqCst) == 0 && std.perf.now_ns() - started < 30_000_000_000
+            assert board.state.with { mut state => state.answers.is_empty() && state.asking.is_empty() }
+        })
+    }
+}
