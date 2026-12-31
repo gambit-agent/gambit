@@ -19,8 +19,8 @@ test:
 	blood test
 
 # Stands in for clang: most functions become small, and the hot ones stay fast. See docs/architecture.md.
-# Blood asks a compiler only once who it is, so there is one for each list.
-TUNE = $(CURDIR)/out/tune-$(shell cksum < blood/tune/functions.txt | cut -d ' ' -f 1)-clang
+# Blood asks a compiler only once who it is, so there is one for each list and each change of the helper.
+TUNE = $(CURDIR)/out/tune-$(shell cat blood/tune/*.blood blood/tune/functions.txt | cksum | cut -d ' ' -f 1)-clang
 
 build:
 	mkdir -p out
