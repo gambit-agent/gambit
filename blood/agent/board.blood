@@ -136,6 +136,9 @@ pub struct AgentWork {
     /// Agents of a batch that run at the same time, and the batch's name.
     pub batch: str = "",
     pub width: u64 = 0,
+    /// On the board: which of its `kits` has the role and the settings that were taken out of this
+    /// work, because most agents have the same. 0 when it holds them itself. See `stow`.
+    kit: u64 = 0,
 }
 
 /// A review, or the check of what was fixed after one.
@@ -269,6 +272,11 @@ pub struct BoardState {
     /// What agents are told first, and what reviewers are; see `stow`.
     guide: str = "",
     review_guide: str = "",
+    /// Roles and settings of agents, each kept once for all that have it. See `stow`.
+    kits: Vec<Kit> = [],
+    next_kit: u64 = 1,
+    /// How many there may be before those that nobody has any more are thrown away.
+    kits_room: u64 = KITS_ROOM,
     /// The user's environment, as git gets it and as hooks without a shell do; see `stow`.
     git_variables: Vec<(str, str)> = [],
     hook_env: Vec<str> = [],
@@ -1327,6 +1335,9 @@ fn Board.add_output(board: Board, number: u64, bytes: [u8]) {
 /// Takes out of `work` what all agents have alike and what is long: what they are told first, and
 /// the user's environment, which their settings hold twice. There may be a thousand of them, so the
 /// board keeps it once. `Board.commons` gives it to an agent that begins, and `work_of` puts it back.
+///
+/// The role and the larger settings go to `kits`, where agents with the same ones share them: a
+/// thousand agents that have finished would otherwise each keep five kilobytes of them.
 fn stow(mut state: BoardState, move work: Work) -> Work {
     match move work {
         .Agent(agent) => {
@@ -1342,10 +1353,96 @@ fn stow(mut state: BoardState, move work: Work) -> Work {
             if !env.is_empty() {
                 state.hook_env = env
             }
+            share_kit(mut state, mut agent)
             .Agent(agent)
         }
         other => other,
     }
+}
+
+/// So many kinds of settings are kept before the board looks which of them are still in use.
+const KITS_ROOM: u64 = 32
+
+/// A role and the larger settings of agents, as the board keeps them for all that have the same.
+struct Kit {
+    /// What the work of an agent names it by. No other kit ever has it.
+    id: u64,
+    role: gambit.roles.Role,
+    workspace: gambit.tools.Workspace,
+    tools: Option<Vec<str>>,
+    roles: Vec<gambit.roles.Shelf>,
+    hooks: gambit.hooks.Hooks,
+    judge: Option<gambit.permissions.Judge>,
+    keys: gambit.accounts.Keys,
+}
+
+fn Kit.is_like(one: Kit, other: Kit) -> bool {
+    // The folder first: it is what differs when anything does.
+    one.workspace == other.workspace && one.role == other.role && one.tools == other.tools && one.roles == other.roles && one.hooks == other.hooks && one.judge == other.judge && one.keys == other.keys
+}
+
+/// Takes the role and the larger settings out of an agent's work, and notes in it which kit has them.
+/// Only its name is left of the role: the board asks for nothing else of an agent that does not run.
+fn share_kit(mut state: BoardState, mut agent: AgentWork) {
+    // It has none of its own: this is how the board keeps it already.
+    if agent.kit != 0 {
+        return
+    }
+    let name = agent.role.name.clone()
+    let kit = Kit {
+        id: 0,
+        role: std.mem.replace(mut agent.role, gambit.roles.Role { name, description: "", tools: [] }),
+        workspace: std.mem.replace(mut agent.config.workspace, gambit.tools.Workspace { root: "" }),
+        tools: std.mem.take(mut agent.config.tools),
+        roles: std.mem.take(mut agent.config.roles),
+        hooks: std.mem.replace(mut agent.config.hooks, gambit.hooks.Hooks {}),
+        judge: std.mem.take(mut agent.config.judge),
+        keys: std.mem.replace(mut agent.config.keys, gambit.accounts.Keys {}),
+    }
+    if state.kits.find_index({ one => one.is_like(kit) }) is .Some(at) {
+        agent.kit = state.kits[at].id
+        return
+    }
+    if state.kits.len() >= state.kits_room {
+        drop_unused_kits(mut state)
+    }
+    kit.id = state.next_kit
+    state.next_kit += 1
+    agent.kit = kit.id
+    state.kits.push(kit)
+}
+
+/// Throws away the kits that no work on the board names any more. Agents that work in a folder of
+/// their own each have a kit of their own, and leave it behind when they leave the board.
+///
+/// Only work on the board names a kit: whatever is handed out has its settings put back first
+/// (`own_kit`), so none that is thrown away here is ever asked for.
+fn drop_unused_kits(mut state: BoardState) {
+    let used: std.Set<u64> = Set.new()
+    for entry in state.entries {
+        if entry.work is .Agent(agent) && agent.kit != 0 {
+            let _ = used.insert(agent.kit)
+        }
+    }
+    state.kits.retain { one => used.contains(one.id) }
+    state.kits_room = std.num.max(state.kits.len() * 2, KITS_ROOM)
+}
+
+/// Puts back what `share_kit` took out, so that the work is as it was given to the board.
+fn own_kit(state: BoardState, mut agent: AgentWork) {
+    if agent.kit == 0 {
+        return
+    }
+    // It is there: see `drop_unused_kits`.
+    let .Some(at) = state.kits.find_index({ one => one.id == agent.kit }) else { return }
+    agent.role = state.kits[at].role.clone()
+    agent.config.workspace = state.kits[at].workspace.clone()
+    agent.config.tools = state.kits[at].tools.clone()
+    agent.config.roles = state.kits[at].roles.clone()
+    agent.config.hooks = state.kits[at].hooks.clone()
+    agent.config.judge = state.kits[at].judge.clone()
+    agent.config.keys = state.kits[at].keys.clone()
+    agent.kit = 0
 }
 
 /// What `stow` took out, for an agent that begins.
@@ -1387,8 +1484,15 @@ fn Board.assignment(board: Board, number: u64) -> Option<Assigned> {
         if task.kind is .Side {
             return .Some(Assigned { task, work: .None, commons: Commons { guide: "", variables: [], env: [] } })
         }
-        let commons = if state.entries[i].work is .Agent(agent) { commons_for(state, agent) } else { Commons { guide: "", variables: [], env: [] } }
-        .Some(Assigned { task, work: .Some(state.entries[i].work.clone()), commons })
+        match move state.entries[i].work.clone() {
+            .Agent(agent) => {
+                // With its own settings again: whether its hooks want the environment is in them.
+                own_kit(state, mut agent)
+                let commons = commons_for(state, agent)
+                .Some(Assigned { task, work: .Some(Work.Agent(agent)), commons })
+            }
+            other => .Some(Assigned { task, work: .Some(other), commons: Commons { guide: "", variables: [], env: [] } }),
+        }
     }
 }
 
@@ -1435,6 +1539,7 @@ fn Board.work_of(board: Board, number: u64) -> Option<(Task, Work)> {
         let i = find_number(state, number) ?? return .None
         let work = match move state.entries[i].work.clone() {
             .Agent(agent) => {
+                own_kit(state, mut agent)
                 agent.config.agent_prompt = state.guide.clone()
                 agent.config.review_prompt = state.review_guide.clone()
                 agent.config.git.variables = state.git_variables.clone()

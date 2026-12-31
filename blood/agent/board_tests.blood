@@ -587,3 +587,114 @@ test "many agents ask at the same time, and each gets its own answer without a w
         })
     }
 }
+
+/// What agents are given, each with settings of its own kind.
+priv fn kit_works() -> Vec<AgentWork> {
+    let roles = gambit.roles.built_in()
+    let hooks = gambit.hooks.Hooks { list: [gambit.hooks.Hook { event: "Stop", command: "c", args: .Some([]), limit_ns: 1, source: "f" }], root: "/w" }
+    let config = AgentConfig { workspace: gambit.tools.Workspace { root: "/w", readable: ["/skills/of/the/user"] }, model: "m", session: "s", data_dir: "/data", tools: .Some(["read", "grep"]), hooks }
+    [
+        AgentWork { role: roles[0].clone(), prompt: "one", first: "one", isolated: false, config: AgentConfig { me: "a", ..config.clone() } },
+        AgentWork { role: roles[0].clone(), prompt: "two", first: "two", isolated: false, config: AgentConfig { me: "b", depth: 1, ..config.clone() } },
+        // A folder of its own, another role, other tools: each of them is not what the first two have.
+        AgentWork { role: roles[0].clone(), prompt: "three", first: "three", isolated: true, config: AgentConfig { me: "c", workspace: gambit.tools.Workspace { root: "/tree" }, ..config.clone() } },
+        AgentWork { role: roles[1].clone(), prompt: "four", first: "four", isolated: false, config: AgentConfig { me: "d", ..config.clone() } },
+        AgentWork { role: roles[0].clone(), prompt: "five", first: "five", isolated: false, config: AgentConfig { me: "e", tools: .None, ..config.clone() } },
+    ]
+}
+
+priv fn kit_task(i: u64) -> Task { Task { id: "t${i}", kind: .Agent, title: "t${i}", status: .Waiting, background: true, session: "s" } }
+
+test "agents with the same role and settings share them on the board, and each gets back its own" {
+    let ran = with_board({ board =>
+        let works = kit_works()
+        for i in 0..works.len() {
+            board.add(kit_task(i), Work.Agent(works[i].clone()))
+        }
+        assert board.state.with { mut state => state.kits.len() == 4 }
+        // On the board an agent has the name of its role, what is its own, and which kit is its.
+        let is_lean = board.state.with { mut state =>
+            let (.Agent(first), .Agent(second), .Agent(third)) = (state.entries[0].work.clone(), state.entries[1].work.clone(), state.entries[2].work.clone()) else { return false }
+            first.kit != 0 && first.kit == second.kit && third.kit != first.kit && first.role.name == works[0].role.name && first.role.tools.is_empty() && first.config.workspace.root.is_empty() && first.config.tools.is_none() && first.config.hooks == gambit.hooks.Hooks {} && first.config.me == "a" && second.config.depth == 1 && first.config.data_dir == "/data"
+        }
+        assert is_lean
+        // Whoever takes work off the board gets it as it was given, and whoever carries it out as well.
+        for i in 0..works.len() {
+            let .Some((_, .Agent(whole))) = board.work_of(i + 1) else { assert false; return }
+            assert whole == works[i]
+            let .Some(found) = board.assignment(i + 1) else { assert false; return }
+            let .Some(.Agent(mine)) = found.work else { assert false; return }
+            assert mine == works[i]
+        }
+        // What an agent leaves behind when it ends is shared again, with what it knew and its new settings.
+        let now = AgentWork { history: [gambit.providers.user_message("hi")], config: AgentConfig { tools: .Some(["read"]), ..works[1].config.clone() }, ..works[1].clone() }
+        let _ = board.begin(2, 1)
+        board.finish_agent(2, now.clone(), .None, .Completed, "out", "", 2)
+        assert board.state.with { mut state => state.kits.len() == 5 }
+        let .Some((ended, .Agent(kept))) = board.work_of(2) else { assert false; return }
+        assert ended.status == TaskStatus.Completed && kept == now
+        // One that has finished and is written to goes on with all it had, and with what it is told now.
+        assert board.reopen("t1", "and now?", false)
+        let .Some(again) = board.assignment(2) else { assert false; return }
+        let .Some(.Agent(mine)) = again.work else { assert false; return }
+        assert mine == AgentWork { prompt: "and now?", ..now.clone() } && again.task.status == TaskStatus.Waiting
+    })
+    assert ran
+}
+
+test "what is written down of an agent has its role, its folder and its tools, though the board keeps them elsewhere" {
+    let ran = with_board({ board =>
+        let works = kit_works()
+        for i in 0..works.len() {
+            board.add(kit_task(i), Work.Agent(works[i].clone()))
+        }
+        let papers: Vec<(str, SavedTask)> = board.state.with { mut state =>
+            let out: Vec<(str, SavedTask)> = []
+            for i in 0..state.entries.len() {
+                out.push(paper_of(state, i))
+            }
+            out
+        }
+        for i in 0..works.len() {
+            let .Some(agent) = papers[i].1.agent else { assert false; return }
+            assert papers[i].0 == task_folder("/data", "s", "t${i}")
+            assert agent.role == works[i].role && agent.root == works[i].config.workspace.root && agent.tools == (works[i].config.tools ?? []) && agent.prompt == works[i].first && agent.depth == works[i].config.depth
+        }
+    })
+    assert ran
+}
+
+test "settings that no agent on the board has any more are thrown away, and no others" {
+    let ran = with_board({ board =>
+        let works = kit_works()
+        // Agents in folders of their own, more of them than kits are kept without a look.
+        let many = KITS_ROOM + 8
+        for i in 0..many {
+            let work = AgentWork { passing: true, config: AgentConfig { workspace: gambit.tools.Workspace { root: "/tree/${i}" }, ..works[0].config.clone() }, ..works[0].clone() }
+            board.add(kit_task(i), Work.Agent(work))
+        }
+        // Nothing is thrown away while agents have them.
+        assert board.state.with { mut state => state.kits.len() == many && state.kits_room == KITS_ROOM * 2 }
+        // All but the last four leave the board.
+        board.state.with { mut state =>
+            state.entries.retain { entry => entry.number > many - 4 }
+            index_again(mut state)
+        }
+        // Still there, until there are too many again: then only those of agents on the board stay.
+        for i in 0..KITS_ROOM * 2 - many {
+            board.add(kit_task(many + i), Work.Agent(AgentWork { config: AgentConfig { workspace: gambit.tools.Workspace { root: "/other/${i}" }, ..works[0].config.clone() }, ..works[0].clone() }))
+        }
+        assert board.state.with { mut state => state.kits.len() == KITS_ROOM * 2 }
+        board.add(kit_task(999), Work.Agent(works[3].clone()))
+        let left = KITS_ROOM * 2 - many + 4
+        assert board.state.with { mut state => state.kits.len() == left + 1 && state.kits_room == std.num.max(left * 2, KITS_ROOM) }
+        // And each of those that stayed still has its own.
+        for number in many - 3..=many {
+            let .Some((_, .Agent(whole))) = board.work_of(number) else { assert false; return }
+            assert whole.config.workspace.root == "/tree/${number - 1}" && whole.role == works[0].role && whole.config.tools == works[0].config.tools
+        }
+        let .Some((_, .Agent(last))) = board.work_of(KITS_ROOM * 2 + 1) else { assert false; return }
+        assert last == works[3]
+    })
+    assert ran
+}
