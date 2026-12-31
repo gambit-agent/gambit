@@ -112,3 +112,12 @@ Start Gambit in a folder of a repository you trust, such as `packages/web`, and 
 - `deny` and `ask` rules hold everywhere in the repository.
 
 The rest stays closed when you do not trust the repository, and when it contains your home folder or Gambit's own data.
+
+### Images outside of the folder
+
+Commands often leave screenshots and plots in folders such as `/tmp`. `viewImage` can open images there, and anywhere else on the disk. An image it opens is sent to the provider of your model, so the same limits hold as for changes outside of the folder:
+
+- Only Auto opens them without asking, and it asks as well where commands are not free. `gambit -p` refuses what it would have to ask about.
+- `deny` and `ask` rules hold everywhere: `/permissions deny Read(~/Pictures/**) everywhere`.
+
+`read`, `glob` and `grep` stay in the folder and its repository.

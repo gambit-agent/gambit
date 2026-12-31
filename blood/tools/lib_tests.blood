@@ -78,8 +78,16 @@ test "viewImage opens pictures under the rules of read" {
         assert refused("viewImage", "{\"path\":\"sub\"}") == "Path is a directory, not an image: sub"
         assert refused("viewImage", "{\"path\":\"note.txt\"}").starts_with("Unsupported image format.")
         assert refused("viewImage", "{\"path\":\"empty.png\"}").starts_with("The image is empty.")
-        assert refused("viewImage", "{\"path\":\"../secret.png\"}").starts_with("Access denied")
-        assert refused("viewImage", "{\"path\":\"/secret.png\"}").starts_with("Access denied")
+        // Elsewhere, too: whether it may is decided before, see `looks_beyond`.
+        std.sys.Fs.write("/shot.png", png_bytes())?
+        assert ok("viewImage", "{\"path\":\"../shot.png\"}") == "Viewed image /shot.png (image/png, 1 KB)."
+        let far = call("viewImage", "{\"path\":\"/shot.png\"}")
+        assert far.ok && far.pictures.len() == 1 && far.pictures[0].name == "shot.png"
+        assert refused("viewImage", "{\"path\":\"/secret.png\"}").starts_with("Unsupported image format.")
+        assert refused("viewImage", "{\"path\":\"/gone.png\"}").starts_with("File not found: /gone.png")
+        assert missing_hint_in(.Windows, " /tmp/a.png").contains("cygpath") && missing_hint_in(.Windows, "a.png") == "" && missing_hint_in(.Posix, "/tmp/a.png") == ""
+        let closed = alone(W, "viewImage", "{\"path\":\"/shot.png\"}", { name, _ => name != "/shot.png" }, { => false })
+        assert !closed.ok && closed.pictures.is_empty() && closed.text.contains("permission rule")
         let hidden = alone(W, "viewImage", "{\"path\":\"pic.png\"}", { _, _ => false }, { => false })
         assert !hidden.ok && hidden.text.starts_with("Access denied")
         assert refused("viewImage", "{\"path\":\" \"}") == "Parameter \"path\" must be a non-empty string."
@@ -151,7 +159,6 @@ test "tools stay inside the workspace" {
         std.sys.write_text("/secret.txt", "s")?
         for path in ["../secret.txt", "/secret.txt", "/workshop/x.txt", "a/../../secret.txt"] {
             assert refused("read", "{\"path\":\"${path}\"}").starts_with("Access denied")
-            assert refused("viewImage", "{\"path\":\"${path}\"}").starts_with("Access denied")
             assert refused("write", "{\"path\":\"${path}\",\"content\":\"x\"}").starts_with("Access denied")
         }
         let patch = "{\"patch\":\"--- a/../secret.txt\\n+++ b/../secret.txt\\n@@ -1 +1 @@\\n-s\\n+t\\n\"}"
