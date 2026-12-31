@@ -39,7 +39,7 @@ Opening a folder for the first time asks whether to trust it; see `permissions-a
 | `--append-system-prompt TEXT`, `--append-system-prompt-file FILE` | Add to it; may be repeated |
 | `--effort LEVEL` | How hard the model thinks: `none` to `ultra`. The nearest level the model knows is used |
 | `--max-cost USD` | Stop when the run has cost this much |
-| `--max-minutes N` | Stop after this many minutes. A review reports what it has by then |
+| `--max-minutes N` | Stop after this many minutes. A review reports what it has by then. The model sees the remaining time at the start and at step boundaries near halfway, one fifth left and the last minute |
 | `--max-steps N` | Most model steps, 200 unless set |
 | `--mcp-config PATH` | MCP servers from this file |
 | `--trust` | Trust the folder for this run |

@@ -778,6 +778,29 @@ fn offer_snapshot_prefix(cfg: AgentConfig, board: Option<Board>, messages: Vec<g
     shared.offer_snapshot_prefix(cfg.session, messages, upto)
 }
 
+/// Append a reminder to the conversation, leaving every previous request's prefix intact.
+/// Announce the remaining budget at entry, halfway through, at a fifth and in the final minute.
+/// Skip milestones crossed during a single long step.
+@derive(Copy)
+struct TimeNotices {
+    initial: u64 = 0,
+    next: u64 = 0,
+}
+
+fn TimeNotices.due(mut notices: TimeNotices, left: u64) -> Option<str> {
+    if left == 0 || (notices.initial != 0 && left > notices.next) { return .None }
+    if notices.initial == 0 { notices.initial = left }
+    notices.next = 0
+    for threshold in [notices.initial / 2, notices.initial / 5, 60_000_000_000] {
+        if threshold < left && left - threshold >= 10_000_000_000 {
+            notices.next = std.num.max(notices.next, threshold)
+        }
+    }
+    let seconds = left / 1_000_000_000
+    let remaining = if seconds < 1 { "less than a second" } else { "${seconds}s" }
+    .Some("<turn_context>\nGambit time limit: ${remaining} left for the run. Leave time to verify and answer.\n</turn_context>")
+}
+
 /// Steps kept for the answer: one that is told, one that does not listen, and one without other tools.
 const STEPS_TO_ANSWER: u64 = 3
 
@@ -829,6 +852,7 @@ pub fn run_prompt(
     let kept_steps: u64 = if cfg.max_steps > STEPS_TO_ANSWER { STEPS_TO_ANSWER } else { std.num.min(cfg.max_steps, 1) }
     let last_cost: f64 = 0.0
     let limits = SkillLimits {}
+    let notices = TimeNotices {}
     // The results the user has just got, while the model is asked whether there is more to do.
     let delivered: Option<str> = .None
     if cfg.given.active is .Some(active) {
@@ -889,6 +913,16 @@ pub fn run_prompt(
         if usage.cost > before_fit && out_of_money(cfg, board, usage.cost) is .Some(why) {
             error = .Some(why.clone())
             break
+        }
+        if cfg.ends_at != 0 {
+            let left = cfg.ends_at - std.num.min(cfg.ends_at, std.perf.now_ns())
+            if left == 0 {
+                error = .Some("time limit reached")
+                break
+            }
+            if notices.due(left) is .Some(note) {
+                messages.push(hear(Letter.Hook { text: note.clone() }))
+            }
         }
         if !model_checked || plan.model != checked_model {
             checked_model = plan.model.clone()
