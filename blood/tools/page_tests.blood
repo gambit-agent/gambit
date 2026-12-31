@@ -1,0 +1,61 @@
+namespace gambit.tools
+
+/// The same page, from all lines of the text.
+fn page_from_lines(text: str, from: u64, until: u64) -> FilePage {
+    let lines = text.lines()
+    let rows: Vec<str> = []
+    for i in from..std.num.max(std.num.min(until, lines.len()), from) {
+        rows.push("${i + 1}: ${clip_line(lines[i])}")
+    }
+    FilePage { rows, total: lines.len() }
+}
+
+fn texts() -> Vec<str> {
+    [
+        "", "\n", "\n\n", "a", "a\n", "a\nb", "a\r\nb\r", "\r\n\r\n", "a\r\rb\n\r", "one\ntwo\n\nfour\n",
+        "gr\u{fc}\u{df}e\n\u{65e5}\u{672c}\u{8a9e}\n\u{1f600}\u{1f600}\n", "${"x".repeat(2_000)}\nend", "${"x".repeat(2_000)}\r\nend", "${"x".repeat(2_001)}\nend\n",
+        "${"x".repeat(1_999)}\u{e9}\n", "${"\u{65e5}".repeat(700)}\r\nend", "${"y".repeat(5_000)}\r",
+    ]
+}
+
+test "a page read piece by piece is the page of the whole text" {
+    provide { std.sys.MemFs } {
+        for text in texts() {
+            std.sys.Fs.write("/a.txt", std.bytes.of_str(text))?
+            for (from, until) in [(0u64, 2_000u64), (0, 1), (1, 2), (1, 3), (2, 9), (3, 4), (7, 9)] {
+                let wanted = page_from_lines(text, from, until)
+                let whole = page_of(text, from, until)
+                assert whole.rows == wanted.rows && whole.total == wanted.total
+                for size in [1u64, 2, 3, 5, 7, 64, 4_096] {
+                    let made = read_page("/a.txt", from, until, size)?
+                    assert made.rows == wanted.rows && made.total == wanted.total
+                }
+            }
+        }
+    }
+}
+
+fn is_text(path: str, size: u64) -> bool needs { std.sys.Fs } {
+    try {
+        let _ = read_page(path, 0, 1, size)?
+        true
+    } catch {
+        std.Malformed { .. } => false,
+        std.sys.IoError { .. } => true,
+    }
+}
+
+test "a file that is not text is refused, wherever that shows" {
+    provide { std.sys.MemFs } {
+        let good = std.bytes.of_str("line\n".repeat(50))
+        let broken: Vec<Vec<u8>> = [[0xff], [0xe6, 0x97], [0xc0, 0xaf]]
+        for bad in broken {
+            let bytes = good.clone()
+            bytes.append_copy(bad)
+            std.sys.Fs.write("/a.txt", bytes)?
+            for size in [3u64, 16, 4_096] {
+                assert !is_text("/a.txt", size)
+            }
+        }
+    }
+}

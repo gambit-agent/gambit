@@ -165,11 +165,14 @@ fn list_folder(target: Target, args: ReadArgs) -> str needs { std.sys.Fs } fails
     "<path>${target.display}</path>\n<type>directory</type>\n<entries>\n${body}\n\n${footer}\n</entries>"
 }
 
+/// What stands in place of the rest of a long line.
+const CUT_LINE: str = "... (line truncated to 2000 chars)"
+
 fn clip_line(line: str) -> str {
     if line.len() <= MAX_LINE_CHARS {
         return line.clone()
     }
-    "${line[0..line.floor_char_boundary(MAX_LINE_CHARS)]}... (line truncated to ${MAX_LINE_CHARS} chars)"
+    "${line[0..line.floor_char_boundary(MAX_LINE_CHARS)]}${CUT_LINE}"
 }
 
 fn read_path(ws: Workspace, args: ReadArgs) -> str needs { Drafts, std.sys.Fs } fails { ToolError } {
@@ -183,13 +186,17 @@ fn read_path(ws: Workspace, args: ReadArgs) -> str needs { Drafts, std.sys.Fs } 
     if !(stat.kind is .File) {
         fail ToolError { message: "Path is not a regular file: ${target.display}" }
     }
-    let lines = latest_text(target)?.lines()
-    let total = lines.len()
-    let (from, to) = page(total, args.offset, args.limit, target.display, "lines")?
-    let rows: Vec<str> = []
-    for i in from..to {
-        rows.push("${i + 1}: ${clip_line(lines[i])}")
+    let first = std.num.max(args.offset ?? 1, 1) - 1
+    let size = std.num.max(args.limit ?? DEFAULT_READ_LIMIT, 1)
+    let until = if size < std.u64.MAX - first { first + size } else { std.u64.MAX }
+    let FilePage { rows, total } = match Drafts.recall(target.real) {
+        .Some(text) => page_of(text, first, until),
+        .None => try { read_page(target.path, first, until)? } catch {
+            std.sys.IoError { kind, .. } => fail unread(target, kind),
+            std.Malformed { .. } => fail not_text(target),
+        },
     }
+    let (from, to) = page(total, args.offset, args.limit, target.display, "lines")?
     let footer = if to < total {
         "(Showing lines ${from + 1}-${to} of ${total}. Use offset=${to + 1} to continue.)"
     } else {
@@ -199,13 +206,14 @@ fn read_path(ws: Workspace, args: ReadArgs) -> str needs { Drafts, std.sys.Fs } 
     clip("<path>${target.display}</path>\n<type>file</type>\n<content>\n${body}\n\n${footer}\n</content>", MAX_RESULT_CHARS)
 }
 
+fn unread(target: Target, kind: std.sys.IoKind) -> ToolError { ToolError { message: "${if kind is .NotFound { "File not found" } else { "Cannot read file" }}: ${target.display}" } }
+
+fn not_text(target: Target) -> ToolError { ToolError { message: "Cannot read ${target.display}: file is not valid UTF-8" } }
+
 fn read_text(target: Target) -> str needs { std.sys.Fs } fails { ToolError } {
     std.sys.Fs.read_text(target.path) catch {
-        std.sys.IoError { kind, .. } => {
-            let why = if kind is .NotFound { "File not found" } else { "Cannot read file" }
-            fail ToolError { message: "${why}: ${target.display}" }
-        }
-        std.Malformed { .. } => fail ToolError { message: "Cannot read ${target.display}: file is not valid UTF-8" }
+        std.sys.IoError { kind, .. } => fail unread(target, kind)
+        std.Malformed { .. } => fail not_text(target)
     }
 }
 

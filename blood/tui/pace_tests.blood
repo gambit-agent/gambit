@@ -1,0 +1,262 @@
+namespace gambit.tui
+
+const SECOND: u64 = 1_000_000_000
+
+/// A conversation in which nothing is going on, at 100 seconds, with a clock that is good for 10 more.
+priv fn resting() -> AppState {
+    let s = new_state(Setup { model: "m", session: "s" })
+    s.blocks.push(Block { kind: .User, text: "hi" })
+    s.now = 100 * SECOND
+    s.active_at = s.now
+    s.clock_ends = s.now + 10 * SECOND
+    s
+}
+
+priv fn some_work(kind: gambit.agent.TaskKind, status: gambit.agent.TaskStatus) -> gambit.agent.Task {
+    gambit.agent.Task { id: "t", kind, title: "work", status, background: true, session: "s" }
+}
+
+test "a conversation in which nothing happens rests until the clock changes" {
+    let s = resting()
+    assert next_frame(s) == 110 * SECOND
+    s.tasks = [some_work(.Agent, .Completed), some_work(.Command, .Failed), some_work(.Loop, .Cancelled)]
+    assert next_frame(s) == 110 * SECOND
+}
+
+test "whatever is at work is drawn ten times a second, and looked at for its end" {
+    let soon = 100 * SECOND + FRAME_NS
+    let busy = resting()
+    busy.busy = true
+    assert next_frame(busy) == soon
+    for kind in [gambit.agent.TaskKind.Command, .Agent, .Review, .Workflow, .Loop, .Side] {
+        let s = resting()
+        s.tasks = [some_work(.Agent, .Completed), some_work(kind, .Running)]
+        assert next_frame(s) == soon
+        // It begins without telling the screen.
+        s.tasks = [some_work(kind, .Waiting)]
+        assert next_frame(s) == 100 * SECOND + LOOK_NS
+    }
+    // Between two of its agents nobody may be at work, and its end is a letter.
+    let team = resting()
+    team.team = .Some(gambit.teams.Glance { name: "t", done: 1, total: 2, tasks: [] })
+    assert next_frame(team) == soon
+    let call = resting()
+    call.blocks.push(Block { kind: .Tool, call: .Some(Call { name: "bash", arguments: "{}" }) })
+    let _ = lay_out(mut call, 80, 0)
+    assert next_frame(call) == soon
+    call.blocks[1].call = .Some(Call { name: "bash", arguments: "{}", status: .Some(.Completed) })
+    let _ = lay_out(mut call, 80, 0)
+    assert next_frame(call) == 110 * SECOND
+}
+
+test "what goes away by itself is drawn when it does" {
+    let copied = resting()
+    copied.copied_at = .Some(99 * SECOND)
+    assert next_frame(copied) == 99 * SECOND + COPIED_NS
+    copied.copied_at = .Some(50 * SECOND)
+    assert next_frame(copied) == 110 * SECOND
+    let leaving = resting()
+    leaving.ctrl_c_at = .Some(leaving.now)
+    assert exit_pending(leaving) && next_frame(leaving) == 100 * SECOND + QUIT_WINDOW_NS
+    leaving.now = next_frame(leaving)
+    assert !exit_pending(leaving)
+    let news = resting()
+    news.upgrade = .Some(Upgrade { version: "9.9.9", seen_at: .Some(99 * SECOND) })
+    assert next_frame(news) == 99 * SECOND + NOTICE_NS
+    // It stays for whoever looks at another window, and their return is an event.
+    news.focused = false
+    assert next_frame(news) == 110 * SECOND
+}
+
+test "the code for signing in counts its minutes" {
+    let s = resting()
+    s.clock_ends = 10_000 * SECOND
+    let connect = Connect { code_ends: s.now + 150 * SECOND }
+    s.connect = .Some(connect.clone())
+    // From 3 to 2 minutes, to less than one, and to its end.
+    let shown = life_text(connect, s.now)
+    for left in [120u64, 60, 0] {
+        let next = next_frame(s)
+        assert next == 250 * SECOND - left * SECOND
+        assert life_text(connect, next - 1) == shown
+        s.now = next
+        shown = life_text(connect, s.now)
+    }
+    assert next_frame(s) == 10_000 * SECOND
+}
+
+test "the picture of the start screen turns for whoever watches, and rests after a while" {
+    let s = resting()
+    s.blocks = []
+    assert is_turning(s) && next_frame(s) == 100 * SECOND + FRAME_NS
+    s.now += TURNING_NS
+    s.clock_ends = s.now + 5 * SECOND
+    assert !is_turning(s) && next_frame(s) == s.clock_ends
+    // Any key sets it going again, also one that does nothing else.
+    let _ = handle_event(mut s, terminal.Event.Focus(true), [], s.now)
+    assert is_turning(s)
+    let _ = handle_event(mut s, terminal.Event.Focus(false), [], s.now)
+    assert !is_turning(s)
+}
+
+test "the first screen does not wait for the piece, and the second has it" {
+    let s = new_state(Setup { model: "m", session: "s" })
+    let app = tui.TestApp.new<Msg>(150, 44)
+    app.now_ns = 100 * SECOND
+    let _ = app.draw({ mut v => draw(mut s, mut v) })
+    assert app.text().contains("Ask") || app.text().contains("/")
+    assert s.scene is .Some(first) && first.is_rough && first.points.is_empty() && next_frame(s) == 100 * SECOND + LEAST_NS
+    app.now_ns = next_frame(s)
+    let _ = app.draw({ mut v => draw(mut s, mut v) })
+    assert s.scene is .Some(second) && !second.is_rough && second.points.len() > 10_000
+    assert next_frame(s) == app.now_ns + FRAME_NS
+}
+
+test "the clock is read when it can have changed" {
+    provide { std.sys.Clock.Fixed } {
+        let s = new_state(Setup { model: "m", session: "s" })
+        read_clock(mut s, 100 * SECOND)
+        assert !s.clock.is_empty() && s.clock_ends > 100 * SECOND && s.clock_ends <= 100 * SECOND + CLOCK_NS
+        s.clock = "old"
+        // Within a second it is still good.
+        read_clock(mut s, 100 * SECOND + SECOND / 2)
+        assert s.clock == "old"
+        read_clock(mut s, 101 * SECOND)
+        assert s.clock != "old"
+    }
+}
+
+test "the notice about a release waits for the return to the window, however long that takes" {
+    let s = resting()
+    s.upgrade = .Some(Upgrade { version: "9.9.9", seen_at: .Some(s.now) })
+    let _ = handle_event(mut s, terminal.Event.Focus(false), [], s.now)
+    // Nothing is drawn for an hour.
+    let back = s.now + 3_600 * SECOND
+    let _ = handle_event(mut s, terminal.Event.Focus(true), [], back)
+    s.clock_ends = back + 10 * SECOND
+    assert next_frame(s) == back + NOTICE_NS
+}
+
+test "messages that come in a rush are drawn together, and the first of them at once" {
+    let s = resting()
+    s.drawn_at = s.now - LEAST_NS
+    assert drawn_later(s, s.now).is_none()
+    s.drawn_at = s.now
+    // All of them at the same time, however late they come.
+    for late in [0u64, 1, LEAST_NS - 1] {
+        assert drawn_later(s, s.now + late) == .Some(s.now + LEAST_NS)
+    }
+    assert drawn_later(s, s.now + LEAST_NS).is_none()
+}
+
+priv fn typed_key(code: u32, mods: u8 = 0) -> terminal.Event { .Key { code, mods, kind: terminal.KEY_PRESS } }
+
+test "letters and turns of the wheel may be drawn together, and what a dialog or a menu does with keys may not" {
+    let s = resting()
+    let letters: Vec<u32> = ['a', ' ', '/', 0xE9, terminal.KEY_BACKSPACE]
+    for code in letters {
+        assert in_bursts(s, typed_key(code))
+    }
+    for kind in [terminal.MOUSE_SCROLL_UP, terminal.MOUSE_SCROLL_DOWN, terminal.MOUSE_DRAG] {
+        assert in_bursts(s, .Mouse { kind, button: 0, mods: 0, col: 1, row: 1 })
+    }
+    assert !in_bursts(s, .Mouse { kind: terminal.MOUSE_PRESS, button: 0, mods: 0, col: 1, row: 1 })
+    for code in [terminal.KEY_ENTER, terminal.KEY_TAB, terminal.KEY_ESCAPE, terminal.KEY_UP, terminal.KEY_PAGE_UP] {
+        assert !in_bursts(s, typed_key(code))
+    }
+    assert !in_bursts(s, typed_key('c', terminal.MOD_CTRL))
+    assert !in_bursts(s, .Focus(true))
+    let picking = resting()
+    open_picker(mut picking, .Theme)
+    assert !in_bursts(picking, typed_key('a'))
+    let searching = resting()
+    begin_search(mut searching)
+    assert !in_bursts(searching, typed_key('a'))
+}
+
+/// Waits for the next message, for a second at most.
+priv fn heard(inbox: std.sync.Channel<Msg>) -> bool { inbox.recv_timeout(SECOND).is_ok() }
+
+priv fn is_quiet_for(inbox: std.sync.Channel<Msg>, ns: u64) -> bool { inbox.recv_timeout(ns).is_err() }
+
+test "the pacemaker says when a frame is due, once, and can be woken for an earlier one" {
+    provide { std.sys.Host, std.os.Libc, terminal.TermWakeSys, terminal.TermWakeCtlSys, std.tasks.PoolTasks } {
+        let wake = terminal.WakeChannel.open()
+        defer terminal.WakeChannel.close(move wake)
+        let waker = wake.waker()
+        let inbox = std.sync.Channel.new<Msg>(0)
+        let sink = inbox.sink()
+        let nudges = std.sync.Channel.new<u64>(0)
+        let pace = Pace.new()
+        scope {
+            let pacemaker = fork { keep_pace(pace, nudges, sink, waker) }
+            // Nothing is due.
+            assert is_quiet_for(inbox, 30_000_000)
+            for _ in 0..3 {
+                let due = std.sys.Clock.now() + 20_000_000
+                pace.set(nudges, due)
+                assert heard(inbox) && std.sys.Clock.now() >= due
+                // However long the screen takes to draw.
+                assert is_quiet_for(inbox, 30_000_000)
+            }
+            // It sleeps for an hour, and something begins to move.
+            pace.set(nudges, std.sys.Clock.now() + 3_600 * SECOND)
+            assert is_quiet_for(inbox, 30_000_000)
+            pace.set(nudges, std.sys.Clock.now() + 10_000_000)
+            assert heard(inbox)
+            // One that was drawn meanwhile for another reason is not drawn again at the old time.
+            pace.set(nudges, std.sys.Clock.now() + 20_000_000)
+            pace.set(nudges, std.sys.Clock.now() + 3_600 * SECOND)
+            assert is_quiet_for(inbox, 60_000_000)
+            std.sync.Channel.close(nudges)
+            std.tasks.Task.join_ok(move pacemaker)
+        }
+        std.sync.Channel.close(inbox)
+        let _ = std.sync.Channel.into_vec<Msg>(move inbox)
+        let _ = std.sync.Channel.into_vec<u64>(move nudges)
+        std.sync.Sink.release<Msg>(move sink)
+    }
+}
+
+test "the end of a command, and the letter about it, are found by a screen that looks" {
+    assert side_with_board({ board =>
+        board.open("s")
+        let s = resting()
+        look_at_board(mut s, board)
+        assert next_frame(s) == 110 * SECOND
+        board.add(some_work(.Command, .Waiting), .Command { workspace: gambit.tools.Workspace { root: "/w" }, command: gambit.tools.Command { text: "x", folder: "/w", timeout_ms: .None }, data_dir: "" })
+        look_at_board(mut s, board)
+        assert s.tasks.len() == 1 && next_frame(s) == 100 * SECOND + LOOK_NS
+        let _ = board.post("", gambit.agent.Letter.Report { title: "x", text: "It ended.", ok: true })
+        look_at_board(mut s, board)
+        // It starts a turn, and that is drawn.
+        assert s.busy && next_frame(s) == 100 * SECOND + FRAME_NS
+    })
+}
+
+test "what an agent does wakes a screen that rests" {
+    provide { std.sys.Host, std.os.Libc, terminal.TermWakeSys, terminal.TermWakeCtlSys, std.tasks.PoolTasks } {
+        let wake = terminal.WakeChannel.open()
+        defer terminal.WakeChannel.close(move wake)
+        let waker = wake.waker()
+        let inbox = std.sync.Channel.new<Msg>(0)
+        let sink = inbox.sink()
+        let news = std.sync.Channel.new<gambit.agent.News>(0)
+        scope {
+            let watcher = fork { watch_agents(news, sink, waker) }
+            let teller = fork {
+                let _ = news.try_send(gambit.agent.News { id: "a", event: gambit.agent.Event.Said { text: "done" } })
+            }
+            // Like the screen, without a time at which it would look by itself.
+            assert (wake.wait(-1, -1, -1) & terminal.WAIT_WAKE) != 0
+            assert inbox.try_recv().is_ok()
+            std.tasks.Task.join_ok(move teller)
+            std.sync.Channel.close(news)
+            std.tasks.Task.join_ok(move watcher)
+        }
+        std.sync.Channel.close(inbox)
+        let _ = std.sync.Channel.into_vec<Msg>(move inbox)
+        let _ = std.sync.Channel.into_vec<gambit.agent.News>(move news)
+        std.sync.Sink.release<Msg>(move sink)
+    }
+}
