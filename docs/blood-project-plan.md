@@ -1,7 +1,7 @@
 # Gambit in Blood: plan and parity checklist
 
 Goal: feature parity with the TypeScript version, then remove it, so that about 99% of the
-repository is well-organized [Blood](https://github.com/anomalyco/blood), version 0.0.27. The
+repository is well-organized [Blood](https://github.com/anomalyco/blood), version 0.0.28. The
 TypeScript version was removed on 2026-12-28, when branch `blood/rewrite` was merged into `main`. Its
 last state is commit `1fbb91b`. History and reasons are in [`blood-migration.md`](blood-migration.md).
 
@@ -202,11 +202,20 @@ See [Next](#next).
   scripts that programs such as `npx` are on Windows, and serves language servers too.
 - `mcp.oauth` builds the requests of a sign-in and checks challenges and the redirect. The answers of
   authorization servers are read by Gambit: the package refuses a whole document for a `null` or for a
-  number in quotes, and metadata of a server that is only named by the start of its address.
+  number in quotes, and metadata of a server that is only named by the start of its address. For the
+  same reason `protected_resource_metadata_candidates` (0.0.28) is not used: it pairs each address with
+  the one exact name its metadata may have.
 - `image.crop` is not used for sixel images: it needs an `Image` of its own, a copy of every pixel for
   each part that is shown.
 - `crypto` signs requests to Amazon Bedrock. Which implementation does it is chosen once, in
   `gambit.app`, like the one for TLS. Checksums of what is no secret stay with `std.crypto`.
+- `tls.awslc` and `crypto.awslc` (0.0.28) put AWS-LC behind the same services, but are not used yet. They
+  have no archive for musl, and a package without one for the target stops the build, also when
+  its code is not reached. Gambit's programs for Linux are linked with musl. Once there is an archive,
+  it is a change of `gambit.app` alone. To try them on Windows, the `tar` of the system has to come
+  before the one of Git on the path.
+- Addresses are read by `std.url` and `http.parse_url`. What is signed for Amazon Bedrock is what
+  `http.parse_url` says, as the client sends its `Host` by that.
 - `semver` reads and orders versions for `gambit update`. What it allows behind a plus is refused.
 - `schedule` (the package) is about retries and cron. Loops keep to an interval from their start and to
   the user's clock, so they have their own arithmetic.
@@ -237,7 +246,9 @@ See [Next](#next).
 - The built-in prompt (`blood/prompt/builtin.blood`) only describes what this version can do. Extend
   it with each feature.
 - Blood's TLS is unaudited, and it carries the API key. This was to change before Blood ships by
-  default. It has shipped since `0.27.0` and is still open; `SECURITY.md` says so.
+  default. It has shipped since `0.27.0` and is still open; `SECURITY.md` says so. AWS-LC would
+  be a step: the library is widely used, though Blood's binding of it is unaudited too. See
+  [Decisions on packages](#decisions-on-packages).
 
 ## Checking
 

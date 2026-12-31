@@ -38,7 +38,7 @@ Models without a provider in front are OpenRouter's. `codex/<model>` uses the lo
 - **Reasoning effort**, with `Left` and `Right`: how hard the model thinks before it answers. More takes longer and costs more. Only the levels that the model knows are shown.
 - **Provider**, with `Up` and `Down`, for models of OpenRouter and TrustedRouter: which company runs the model. `Auto routing` leaves that to the router. `Fastest (nitro)` takes the one with the most tokens per second, which can cost more; `:nitro` after the id does the same.
 
-The choice is kept for later sessions. `-m <id>` sets the model for one start, and an [agent](agents.md#custom-agents) can have a model and an effort of its own.
+The choice is kept for later sessions. `-m <id>` sets the model for one start. Agents take the model of the conversation, unless you choose another one [for their kind](#models-for-agents) or in the file of a [custom agent](agents.md#custom-agents).
 
 ### Models on your own computer
 
@@ -94,7 +94,15 @@ This is new, and has only been tried with a server made for the tests, not with 
 
 ## Settings
 
-Settings live in `~/.gambit/config.json` (under `GAMBIT_DATA_HOME` when set). `/connect`, `/themes`, `/sidebar`, `/auto-review` and `/cost limit … everywhere` write to it. Every entry is optional. What you change by hand counts after a restart, `providers` and `spendingLimit` at once:
+`/settings` shows everything you can choose, and changes it:
+
+![The settings: a model for each kind of agent, and how Gambit works and looks](images/settings.png)
+
+- `Up` and `Down` move, and typing searches. `Enter` changes the chosen setting: it opens the list of models or themes, or takes the next choice. `Left` and `Right` go through the choices, and `Del` takes yours back.
+- `/settings <name> <value>` does the same without the dialog, also with `gambit -p` and in editors: `/settings reviewer anthropic:claude-sonnet-5-6 medium`. `/settings reviewer default` takes it back. `/settings` alone lists all of them there.
+- Or tell Gambit what you want, such as "use Sonnet for reviews from now on". It knows these settings.
+
+They live in `~/.gambit/config.json` (under `GAMBIT_DATA_HOME` when set), and every entry is optional. `agentModels`, `compactionModel`, `keepCacheWarm`, `spendingLimit` and `providers` count from the next message on, also when you change the file by hand, and `autoReview`, `autoReviewModel`, `sidebar`, `showThinking` and `theme` at once with `/settings`. The others count after a restart:
 
 | Entry | Default | Meaning |
 |---|---|---|
@@ -107,9 +115,11 @@ Settings live in `~/.gambit/config.json` (under `GAMBIT_DATA_HOME` when set). `/
 | `imageProtocol` | `"blocks"` | How [images](guide.md#images) are drawn: `blocks`, `auto` (sharp where the terminal can), `kitty` or `sixel` |
 | `sandbox` | `false` | Confine the commands that Gambit runs: `true`, or `{"enabled": true, "network": false, "writable": ["..."]}`; see [Sandbox](sandbox.md) |
 | `spendingLimit` | none | US dollars a conversation may cost before Gambit asks, unless it has a limit of its own |
+| `agentModels` | `{}` | [Models for kinds of agents](#models-for-agents) |
 | `compactionModel` | none | Model that summarizes long conversations, instead of the one in use |
 | `autoReview` | `false` | Have a model judge calls before you are asked; see [Auto-review](permissions.md#auto-review) |
 | `autoReviewModel` | none | Model for that reviewer, instead of the one in use |
+| `keepCacheWarm` | `"working"` | Keep [what the provider has cached](#keeping-the-cache): `working`, `always` or `off` |
 | `providers` | `{}` | Keys and logins, see below |
 
 For example:
@@ -121,6 +131,42 @@ For example:
   "sandbox": true
 }
 ```
+
+### Models for agents
+
+Agents run on the model of the conversation, and think as hard, unless you choose something else for their kind. For example, a fast model for searching, and a careful one for reviews:
+
+```json
+{
+  "agentModels": {
+    "reviewer": { "model": "anthropic:claude-opus-5-6", "effort": "high" },
+    "explorer": { "model": "zai:glm-4.5-air" },
+    "worker": { "effort": "low" }
+  }
+}
+```
+
+| `/settings` | Entry | For |
+|---|---|---|
+| Reviewer | `reviewer` | [`/review`](review.md): the agents that look for problems, and those that check what was found |
+| Explorer | `explorer` | Searching and reading |
+| Worker | `worker` | Changing files and running commands, also in teams and swarms |
+| General agent | `default` | Agents without a kind |
+
+- `effort` or `host` alone keeps the model of the conversation. `host` is the only host a router may use, and a model there can end in `:nitro` for the fastest one.
+- A name of [your own agents](agents.md#custom-agents) works in the file as well, and comes before the `model` in the agent's own file. A workflow that names a model for an agent comes before both.
+- Teams and swarms are led by the conversation, so their lead has its model.
+- Agents that run already keep theirs.
+
+### Keeping the cache
+
+Claude forgets what it has cached of a conversation five minutes after it was used last, and the next request then costs many times as much. While Gambit waits for a long command or for agents, it therefore sends its last request again shortly before that, with an answer of one token. It does so only when that saves at least five cents, for an hour at most, and never past a spending limit.
+
+- `working` does this while a turn or agents of the conversation are at work.
+- `always` goes on for up to half an hour after an answer, in case you write again. That is a bet: in a long conversation it can cost some cents for each pause and saves more when you do come back in time.
+- `off` never does it.
+
+This is for Claude models since 4.6, connected directly or over Amazon Bedrock. Others keep their cache longer, or cost nothing by the token. It is left out when a hook for `PreModel` decides about requests. `/cost` shows it as "Keeping the cache".
 
 `providers` has the keys that `/connect` writes. A key there comes before one from the environment. `maxDepth` and `animations` of version 0.25 have no effect any more. `skippedUpdate` is the release you skipped.
 

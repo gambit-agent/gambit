@@ -13,11 +13,13 @@ All entries may be left out. Unknown ones are kept when Gambit writes the file.
 | `lsp` | `true` | Use the language servers that are installed |
 | `updateCheck` | `true` | Look for a newer release when the terminal UI starts, by asking GitHub |
 | `spendingLimit` | none | US dollars a conversation may cost before Gambit asks, unless it has a limit of its own |
+| `agentModels` | `{}` | Models for kinds of agents, see below |
 | `compactionModel` | none | Model that summarizes long conversations, instead of the one in use |
 | `autoReview` | `false` | Have a model judge risky calls before the user is asked. `/auto-review on` sets it |
 | `autoReviewModel` | none | Model for that, instead of the one in use |
 | `sandbox` | `false` | Confine the model's commands: `true`, or `{"enabled": true, "network": false, "writable": ["../other"]}`. Not on Windows: there is none, and commands would be refused |
 | `imageProtocol` | `"blocks"` | How images are drawn: `blocks`, `auto`, `kitty` or `sixel` |
+| `keepCacheWarm` | `"working"` | Send the last request again before Claude forgets what it has cached: `working` (while a turn or agents are at work), `always` (also for half an hour after an answer) or `off` |
 | `providers` | `{}` | Keys and logins, see below |
 
 `maxDepth` and `animations` of earlier versions have no effect in this one. `skippedUpdate` is written by Gambit: the release the user skipped. Take it out to be told about that one again.
@@ -50,6 +52,23 @@ A key or address in `providers` comes before the environment. Bedrock also needs
 | `custom` | `custom:<model>` | `GAMBIT_CUSTOM_BASE_URL`; `GAMBIT_CUSTOM_API_KEY` when the server wants one; `GAMBIT_CUSTOM_ALLOW_HTTP` |
 
 `codex/<model>` uses the login of the `codex` program: `OPENAI_CODEX_ACCESS_TOKEN`, `CODEX_ACCESS_TOKEN`, or the file in `CODEX_AUTH_FILE` (`~/.codex/auth.json`).
+
+## Models for agents: `agentModels`
+
+```json
+{ "agentModels": { "reviewer": { "model": "anthropic:claude-opus-5-6", "effort": "high" }, "explorer": { "model": "zai:glm-4.5-air" }, "worker": { "effort": "low" } } }
+```
+
+| Name | For |
+|---|---|
+| `reviewer` | `/review`: the agents that look for problems and those that check them |
+| `explorer` | Searching and reading |
+| `worker` | Changing files and running commands, also as members of teams and swarms |
+| `default` | Agents without a kind |
+
+The name of an own agent works, too. `model`, `effort` and `host` (OpenRouter and TrustedRouter only) can each be left out; without a model it is that of the conversation. The lead of a team or swarm is the conversation itself, so its model is the one of `/model`.
+
+The safest way to change one is `gambit -p "/settings reviewer anthropic:claude-opus-5-6 high"` with `bash`: it checks the words, keeps everything else in the file, asks no model and costs nothing. `default` as the value takes the choice back. The same works for every other setting here except `providers`; `gambit -p "/settings"` lists them. If the running program is not `gambit` on the `PATH`, edit the file instead. It counts from the next message on, and agents that already run keep their model. Before you set a model, make sure that its provider is connected and that the id is one the user means.
 
 ## `~/.gambit/model-selection.json`
 

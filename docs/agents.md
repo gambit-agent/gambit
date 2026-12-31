@@ -41,7 +41,7 @@ With `-p`, Gambit waits for background agents and lets the model act on their re
 3. **Grow.** For work in many pieces it describes a kind of agent, and Gambit starts one for each task that is ready. After five tasks a fresh one takes over. Agents add the tasks they discover, so one that maps out a part of the system calls in others to go into depth, and findings bring in agents that try to refute them.
 4. **Check.** The lead puts the parts together. Then agents that built none of it review them and run the tests. What they find is fixed and checked again.
 
-**There is no limit to the number of agents.** How many work at the same time depends on the computer: about 160 with 32 processor threads, and 70 with 16 or fewer. The others follow as places become free. Agents run as many commands at once as there are processor threads. With a simulated model, a swarm of 10,000 agents and 50,000 tasks took 350 MB of memory.
+**There is no limit to the number of agents.** How many work at the same time depends on the computer: about 160 with 32 processor threads, and 70 with 16 or fewer. The others follow as places become free. Agents run as many commands at once as there are processor threads. With a simulated model, a swarm of 10,000 agents and 50,000 tasks took 194 MB of memory on Linux, with 160 agents at work at once.
 
 **It costs as much as all its agents**, and a large one can run for hours or days. `--max-cost` or a [spending limit](guide.md#costs) ends it when enough is spent.
 
@@ -95,6 +95,9 @@ return pipeline(args.claims,
 ```
 
 - A workflow can have 1,000 agents, 16 at work at the same time unless told otherwise and 64 at most. It costs as much as all of them.
+- A script can make any number of tool calls. `call_all` runs 64 of them at the same time and begins the next when one is done. `--max-cost` and `--max-minutes` hold for scripts, too, and you can stop one at any time.
+- `maxTurns` stops an agent after so many model turns: `ask(prompt, { maxTurns = 10 })`.
+- `tools` leaves an agent only some of the tools of its role: `ask(prompt, { tools = { "Read", "mcp__docs" } })`. With `tools = {}` it has none and is told nothing about the project. Use that to sum up, sort or rewrite what is in the prompt: it costs far less.
 - In Normal mode Gambit shows the script and asks once. Everything a script or its agents do goes through your rules, hooks and mode.
 - Lua has no access to files, programs or the network except through tools, and there are limits on steps and memory.
 - `Ctrl+B` shows a workflow with its agents. `x` or `/workflow stop` stops it, and `/workflow edit <change>` changes the last script and runs it again.
@@ -135,9 +138,10 @@ Gambit reads `.gambit/agents/` and `.claude/agents/` in the project, then `~/.ga
 
 `gambit --agent auditor` runs the whole conversation as that agent, with its instructions, tools, model, effort, skills and turn limit. The footer shows its name. It works with `-p`, `-c` and `-r`, and with the built-in agents: `gambit --agent explorer` cannot change files or run commands, and `gambit --agent reviewer` can read and run commands but cannot edit files.
 
+- It is only told about the tools it has.
 - Its limits also apply to agents it starts. Commands you type yourself with `!` are not limited.
 - An agent without a `tools` list gets every tool, including MCP ones. One with a list gets MCP tools only if the list names them, such as `mcp__github`.
-- `/model` still changes the model. `isolation` has no effect.
+- `--model` and, with `-p`, `--effort` come before the agent's own. `/model` still changes the model. `isolation` has no effect.
 - The choice is not saved with the conversation. Pass `--agent` again when you resume it.
 
 ### Claude Code agents

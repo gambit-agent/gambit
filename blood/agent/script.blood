@@ -41,7 +41,7 @@ fn script_def(tools: Vec<gambit.providers.ToolDef>) -> gambit.providers.ToolDef 
         }
     }
     let servers = if has_servers { ", and all tools whose names start with mcp__" } else { "" }
-    def<ScriptArgs>(RUN_SCRIPT, "${SCRIPT_DESCRIPTION}\n\n${gambit.script.GUIDE}\nTools for scripts: ${std.text.join(names, ", ")}${servers}. They take the same arguments as always. Up to ${gambit.script.MAX_CALLS} calls; each needs the same permission as without a script.")
+    def<ScriptArgs>(RUN_SCRIPT, "${SCRIPT_DESCRIPTION}\n\n${gambit.script.GUIDE}\nTools for scripts: ${std.text.join(names, ", ")}${servers}. They take the same arguments as always. There is no limit to their number. Each call needs the same permission as without a script.")
 }
 
 /// Shows a call of a script and what came of it. The script reads what is too long to show.
@@ -60,7 +60,7 @@ fn run_plain(cfg: AgentConfig, board: Option<Board>, call: gambit.providers.Tool
 } {
     let (name, arguments) = (call.function.name.clone(), call.function.arguments.clone())
     if name == "bash" {
-        return gambit.tools.run_bash_plain(cfg.workspace, arguments, { => Frontend.stopped() || cfg.is_late() })
+        return cfg.told(gambit.tools.run_bash_plain(cfg.workspace, arguments, { => Frontend.stopped() || cfg.is_late() }))
     }
     if can_run_beside(name) || name == gambit.lsp.TOOL {
         return outside_result(call, Outside.run(call))
@@ -83,7 +83,7 @@ layer Caller.Tools(
     active: view Vec<gambit.tools.Active>,
     offered: view Vec<str>,
     move id: str,
-    cost: view std.sync.Mutex<(u64, f64)>,
+    bill: view std.sync.Mutex<Bill>,
     move store: str,
     move plugin: str,
 ): gambit.script.Caller needs {
@@ -113,9 +113,9 @@ layer Caller.Tools(
         let shown: Vec<gambit.providers.ToolCall> = []
         // Questions to the user come one after the other.
         for wanted in calls {
-            let number = cost.with { mut sum =>
-                sum.0 += 1
-                sum.0
+            let number = bill.with { mut now =>
+                now.calls += 1
+                now.calls
             }
             let tool = gambit.tools.canonical_id(wanted.name)
             let call = gambit.providers.ToolCall { id: "${id}-${number}", kind: gambit.providers.IN_SCRIPT.clone(), function: gambit.providers.FunctionCall { name: tool, arguments: wanted.arguments.clone() } }
@@ -146,14 +146,19 @@ layer Caller.Tools(
                 beside.push(ready.call.clone())
             }
         }
-        let results: Vec<(str, gambit.tools.PlainResult)> = []
+        let results: Vec<(str, Ran)> = []
         for one in cleared {
             if one is .Ok(ready) && (beside.len() < 2 || board.is_none() || !can_run_beside(ready.call.function.name)) {
-                results.push((ready.call.id.clone(), run_plain(cfg, board, ready.call)))
+                let done: Ran = if bill_refuses(cfg, board, bill, ready.call) is .Some(why) { Ran.No(why.clone()) } else {
+                    let result = run_plain(cfg, board, ready.call)
+                    charge(cfg, board, bill, ready.call, result)
+                    Ran.Yes(result)
+                }
+                results.push((ready.call.id.clone(), done))
             }
         }
         if beside.len() > 1 && board is .Some(shared) {
-            let done = shared.run_beside(cfg, beside)
+            let done = shared.run_beside(cfg, beside, bill)
             for i in 0..done.len() {
                 results.push((beside[i].id.clone(), done[i].clone()))
             }
@@ -168,8 +173,10 @@ layer Caller.Tools(
                 .Ok(one) => one.clone(),
             }
             let at = results.find_index { known => known.0 == ready.call.id }
-            let result = if at is .Some(found) { results[found].1.clone() } else { gambit.tools.plain_failure("It did not run.") }
-            cost.with { mut sum => sum.1 += result.cost }
+            let (result, ran): (gambit.tools.PlainResult, bool) = match if at is .Some(found) { results[found].1.clone() } else { Ran.No("It did not run.") } {
+                .Yes(done) => (cfg.told(done), true),
+                .No(why) => (gambit.tools.plain_failure(cfg.why_failed(why)), false),
+            }
             let (told, status, is_changed) = close_call(cfg, ready, gambit.tools.ToolResult { text: result.text.clone(), ok: result.ok })
             if !is_alone {
                 Frontend.show(Event.ToolStart { call: ready.call.clone(), preamble: .None })
@@ -178,11 +185,11 @@ layer Caller.Tools(
                 result.shown = told.text.clone()
             }
             show_inner(ready.call, result, status)
-            out.push(gambit.script.Reply { ok: result.ok, text: told.text, code: result.code })
+            out.push(gambit.script.Reply { ok: result.ok, text: told.text, code: result.code, ran })
         }
         out
     }
-    fn stopped() -> bool { Frontend.stopped() }
+    fn stopped() -> bool { Frontend.stopped() || cfg.is_late() }
 }
 
 /// The tools that plugins add.
@@ -206,12 +213,12 @@ fn run_plugin(cfg: AgentConfig, board: Option<Board>, active: Vec<gambit.tools.A
     std.sys.Random,
 } {
     let (plugin, tool) = gambit.plugins.find_tool(cfg.hooks.plugins, call.function.name) ?? return plain_result("No plugin has a tool ${call.function.name}.", false)
-    let cost: std.sync.Mutex<(u64, f64)> = std.sync.Mutex.new((0, 0.0))
+    let bill = std.sync.Mutex.new(Bill {})
     let id = call.id.clone()
     let (store, name) = (plugin.store_file(cfg.hooks.data_dir), plugin.name.clone())
-    let outcome = provide { Caller.Tools(cfg, board, active, offered, move id, cost, move store, move name) } { plugin.use(tool.name, call.function.arguments) }
-    let spent = std.sync.Mutex.into_inner(move cost).1
-    gambit.tools.ToolResult { text: outcome.text, ok: outcome.ok, cost: spent }
+    let outcome = provide { Caller.Tools(cfg, board, active, offered, move id, bill, move store, move name) } { plugin.use(tool.name, call.function.arguments) }
+    let spent = std.sync.Mutex.into_inner(move bill).cost
+    gambit.tools.ToolResult { text: if outcome.ok { outcome.text } else { cfg.why_failed(outcome.text) }, ok: outcome.ok, cost: spent }
 }
 
 fn run_script(cfg: AgentConfig, board: Option<Board>, active: Vec<gambit.tools.Active>, offered: Vec<str>, call: gambit.providers.ToolCall) -> gambit.tools.ToolResult needs {
@@ -228,10 +235,10 @@ fn run_script(cfg: AgentConfig, board: Option<Board>, active: Vec<gambit.tools.A
     if args.code.trim().is_empty() {
         return plain_result("The script is empty.", false)
     }
-    let cost: std.sync.Mutex<(u64, f64)> = std.sync.Mutex.new((0, 0.0))
+    let bill = std.sync.Mutex.new(Bill {})
     let id = call.id.clone()
     let (store, name) = ("", "")
-    let outcome = provide { Caller.Tools(cfg, board, active, offered, move id, cost, move store, move name) } { gambit.script.run(args.code) }
-    let spent = std.sync.Mutex.into_inner(move cost).1
-    gambit.tools.ToolResult { text: outcome.text, ok: outcome.ok, cost: spent }
+    let outcome = provide { Caller.Tools(cfg, board, active, offered, move id, bill, move store, move name) } { gambit.script.run(args.code) }
+    let spent = std.sync.Mutex.into_inner(move bill).cost
+    gambit.tools.ToolResult { text: if outcome.ok { outcome.text } else { cfg.why_failed(outcome.text) }, ok: outcome.ok, cost: spent }
 }

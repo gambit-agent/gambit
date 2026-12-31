@@ -174,7 +174,7 @@ such as `Vec` or `Box`; wrapping the field in `Option` alone is not enough.
 `Box<T>` (`std/mem/box.blood`) holds one heap value (`new`/`view`/`into_inner` allow `?Discard`):
 `Box.new(x)`, `.get()` (`Clone`), `.view()`, `.into_inner()`, `.set(x)`, `.take()`.
 `where` refines a type (`type Percent = u64 where self <= 100`) and traps at the
-constructor when broken. Over an unsigned base the checker proves the rule for a literal or a value
+constructor when broken. Over an integer base the checker proves the rule for a literal or a value
 guarded on its path (`if n <= 100 { .. }`); where it cannot, `type_mismatch` names the fix: `Percent(n)`
 traps, `Percent.check(n)` answers an `Option`.
 `requires cond` and `ensures { r => cond }` (legacy `ensures |r| cond` still parses; `ensures {}` is rejected) are runtime entry/exit contracts on free functions

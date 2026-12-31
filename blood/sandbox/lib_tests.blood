@@ -725,13 +725,25 @@ test "the seccomp filter refuses Unix sockets, io_uring and foreign architecture
     assert run_seccomp(arm, 0x40000003, 198, 1) == deny
 }
 
-test "shell_quote survives quotes, empty text and newlines" {
+test "commands with quotes, empty text and newlines reach bubblewrap as they are" {
     provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("gambit it's quoted")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        // Stands in for bubblewrap: says the last thing it was given, which is the command.
+        let bwrap = gambit.paths.to_slash(gambit.paths.join(dir.path(), "bwrap"))
+        std.sys.write_text(bwrap, "#!/bin/sh\nfor last; do :; done\nprintf %s \"$$last\"\n")?
+        let chmod = std.sys.command("bash")
+        for arg in ["-c", "chmod +x \"$$1\"", "bash", bwrap.clone()] {
+            std.sys.arg(mut chmod, arg)
+        }
+        assert std.sys.Process.run_status(chmod)?.status is .Code(0)
+        let seccomp_file = gambit.paths.to_slash(gambit.paths.join(dir.path(), "filter"))
+        std.sys.write_text(seccomp_file, "")?
         let cases: Vec<str> = ["", "'", "''", "'echo' hi", "echo 'hi'", "it's 'all' 'quoted'", "line1\nline2", r"back\slash and $x `cmd`"]
         for text in cases {
-            let script = "printf %s ${shell_quote(text)}"
-            let cmd = std.sys.command("bash")
-            for arg in ["-c", script] {
+            let call = bwrap_invocation(Policy { bwrap: bwrap.clone(), seccomp_file: seccomp_file.clone(), ..sample(false) }, "bash", text, "/work/repo")
+            let cmd = std.sys.command(call.program)
+            for arg in call.args {
                 std.sys.arg(mut cmd, arg)
             }
             let out = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => { assert false; return } }
@@ -909,6 +921,8 @@ test "Gambit's git asks no remote and does not look into nested or planted repos
 
 test "Gambit's git keeps the settings the user gives through the environment" {
     let own = Git { variables: [("A", "1"), ("GIT_CONFIG_COUNT", "1"), ("GIT_CONFIG_KEY_0", "safe.directory"), ("GIT_CONFIG_VALUE_0", "*"), ("GIT_ALLOW_PROTOCOL", "ssh"), ("=C:", "C:/x")] }
+    // Only a call that is meant to ask a remote may do so, whatever the user's own setting says.
+    assert (child_env(own, [], []) ?? []).contains("GIT_ALLOW_PROTOCOL=none") && (child_env(own, [], [], "https:ssh") ?? []).contains("GIT_ALLOW_PROTOCOL=https:ssh")
     assert child_env(own, [("GIT_COMMON_DIR", "/r/.git")], [("hook.a=b.enabled", "false")]) == .Some([
         "A=1", "GIT_CONFIG_KEY_0=safe.directory", "GIT_CONFIG_VALUE_0=*", "GIT_ALLOW_PROTOCOL=none", "GIT_COMMON_DIR=/r/.git",
         "GIT_CONFIG_KEY_1=hook.a=b.enabled", "GIT_CONFIG_VALUE_1=false", "GIT_CONFIG_COUNT=2",

@@ -206,36 +206,42 @@ struct Level { effort: Option<str> = .None }
 struct RoutedReasoning {
     supported_efforts: Option<Vec<str>> = .None,
     default_effort: Option<str> = .None,
+    default_enabled: Option<bool> = .None,
+    /// It cannot be told not to think.
+    mandatory: Option<bool> = .None,
 }
 
-/// The efforts a router's list says a model takes, when it says them. None of them may be left.
+/// What a router's list says about how hard a model can be told to think, if it says anything.
+/// The model may have nothing to choose from.
 fn listed_efforts(entry: ModelEntry) -> Option<Efforts> {
     let .Some(value) = entry.reasoning else { return .None }
     let said = std.json.decode<RoutedReasoning>(value.encode()) ?? return .None
-    let named = said.supported_efforts ?? return .None
-    let known = ordered_efforts(named)
+    let must_think = said.mandatory ?? false
+    if value.get_view("supported_efforts").is_none() {
+        // It has no levels, only on and off, and `medium` is what OpenRouter takes for on.
+        return .Some(if must_think { Efforts {} } else { Efforts { known: ["none", "medium"], usual: if said.default_enabled ?? true { "medium" } else { "none" } } })
+    }
+    // `null` stands for all of them.
+    let known = if said.supported_efforts is .Some(named) { ordered_efforts(named) } else { routed_efforts().known }
+    if must_think {
+        known.retain { effort => effort != "none" }
+    }
     let usual = (said.default_effort ?? "").clone()
     if !known.contains(usual) {
         // Pickers start here, so a list that does not say must not lead to no thinking at all.
-        let thinking = Efforts { known: known.filter { effort => effort != "none" } }
-        usual = thinking.nearest(.Some("medium")) ?? ""
+        usual = Efforts { known: known.clone() }.nearest(.Some("medium")) ?? ""
     }
     .Some(Efforts { known, usual })
 }
 
 fn ModelEntry.efforts(entry: ModelEntry, model: ModelName) -> Efforts {
     if model.provider.lists_efforts() {
-        // A router's list says which efforts a model takes, and the one it uses by itself.
-        let listed = listed_efforts(entry)
-        if listed is .Some(found) {
-            return found
-        }
         // A list that names no parameters says nothing; one that names them and leaves reasoning
         // out says the model cannot be told to think.
         let .Some(parameters) = entry.supported_parameters else {
-            return if model.provider == Provider.Custom { routed_efforts() } else { Efforts {} }
+            return listed_efforts(entry) ?? (if model.provider == Provider.Custom { routed_efforts() } else { Efforts {} })
         }
-        return if parameters.contains("reasoning") || parameters.contains("include_reasoning") || parameters.contains("reasoning_effort") { routed_efforts() } else { Efforts {} }
+        return if parameters.contains("reasoning") || parameters.contains("include_reasoning") || parameters.contains("reasoning_effort") { listed_efforts(entry) ?? routed_efforts() } else { Efforts {} }
     }
     let own: Vec<str> = []
     for level in entry.supported_reasoning_levels ?? [] {

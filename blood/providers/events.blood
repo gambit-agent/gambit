@@ -26,26 +26,6 @@ pub fn EventFrame.header(frame: EventFrame, name: str) -> Option<str> {
     .None
 }
 
-fn u16_at(bytes: Vec<u8>, at: u64) -> u16 {
-    (bytes[at].to_u16() << 8) | bytes[at + 1].to_u16()
-}
-
-fn u32_at(bytes: Vec<u8>, at: u64) -> u32 {
-    (bytes[at].to_u32() << 24) | (bytes[at + 1].to_u32() << 16) | (bytes[at + 2].to_u32() << 8) | bytes[at + 3].to_u32()
-}
-
-fn push_u16(mut out: Vec<u8>, value: u16) {
-    out.push((value >> 8).to_u8())
-    out.push((value & 255).to_u8())
-}
-
-fn push_u32(mut out: Vec<u8>, value: u32) {
-    out.push((value >> 24).to_u8())
-    out.push(((value >> 16) & 255).to_u8())
-    out.push(((value >> 8) & 255).to_u8())
-    out.push((value & 255).to_u8())
-}
-
 /// Larger than any event of these services.
 const MAX_FRAME: u32 = 67_108_864
 
@@ -89,14 +69,14 @@ fn parse_headers(bytes: Vec<u8>, start: u64, end: u64) -> Vec<(str, str)> fails 
             },
             6 => {
                 let _ = need(at, 2, end)?
-                let len = u16_at(bytes, at).to_u64()
+                let len = std.bytes.load_u16_be(bytes, at).to_u64()
                 at += 2
                 let _ = need(at, len, end)?
                 at += len
             },
             7 => {
                 let _ = need(at, 2, end)?
-                let len = u16_at(bytes, at).to_u64()
+                let len = std.bytes.load_u16_be(bytes, at).to_u64()
                 at += 2
                 let _ = need(at, len, end)?
                 out.push((name, std.text.from_utf8_lossy(bytes.slice(at, at + len)).clone()))
@@ -140,22 +120,22 @@ fn EventStream.next(mut stream: EventStream) -> Option<EventFrame> fails { Event
     if there < 12 {
         return .None
     }
-    let total = u32_at(stream.pending, start)
-    let headers_len = u32_at(stream.pending, start + 4)
+    let total = std.bytes.load_u32_be(stream.pending, start)
+    let headers_len = std.bytes.load_u32_be(stream.pending, start + 4)
     if total < 16 || total > MAX_FRAME {
         fail EventStreamError { detail: "a frame has an impossible length" }
     }
     if headers_len > total - 16 {
         fail EventStreamError { detail: "a frame's headers do not fit in it" }
     }
-    if std.hash.crc32(stream.pending.view_of()[start..start + 8]) != u32_at(stream.pending, start + 8) {
+    if std.hash.crc32(stream.pending.view_of()[start..start + 8]) != std.bytes.load_u32_be(stream.pending, start + 8) {
         fail EventStreamError { detail: "a frame's prelude checksum is wrong" }
     }
     if there < total.to_u64() {
         return .None
     }
     let end = start + total.to_u64()
-    if std.hash.crc32(stream.pending.view_of()[start..end - 4]) != u32_at(stream.pending, end - 4) {
+    if std.hash.crc32(stream.pending.view_of()[start..end - 4]) != std.bytes.load_u32_be(stream.pending, end - 4) {
         fail EventStreamError { detail: "a frame's message checksum is wrong" }
     }
     let payload_start = start + 12 + headers_len.to_u64()
@@ -177,16 +157,16 @@ fn event_frame(headers: Vec<(str, str)>, payload: [u8]) -> Vec<u8> {
             header_bytes.push(name.byte(i))
         }
         header_bytes.push(7)
-        push_u16(mut header_bytes, value.len().to_u16())
+        header_bytes.push_u16_be(value.len().to_u16())
         for i in 0..value.len() {
             header_bytes.push(value.byte(i))
         }
     }
     let total = 12 + header_bytes.len().to_u32() + payload.len().to_u32() + 4
     let out: Vec<u8> = []
-    push_u32(mut out, total)
-    push_u32(mut out, header_bytes.len().to_u32())
-    push_u32(mut out, std.hash.crc32(out))
+    out.push_u32_be(total)
+    out.push_u32_be(header_bytes.len().to_u32())
+    out.push_u32_be(std.hash.crc32(out))
     for b in header_bytes {
         out.push(b)
     }
@@ -194,6 +174,6 @@ fn event_frame(headers: Vec<(str, str)>, payload: [u8]) -> Vec<u8> {
         out.push(b)
     }
     let crc = std.hash.crc32(out)
-    push_u32(mut out, crc)
+    out.push_u32_be(crc)
     out
 }

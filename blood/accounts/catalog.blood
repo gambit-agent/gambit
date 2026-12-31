@@ -31,12 +31,12 @@ fn Keys.save_list(keys: Keys, provider: gambit.providers.Provider, list: SavedLi
     // Without it the list is only asked for more often.
     std.sys.Fs.make_dir_all(gambit.paths.join(keys.data_dir, "cache")) ?? return
     std.sys.Fs.write_atomic(keys.list_file(provider), std.json.encode(list)) ?? ()
-    keys.forget_images()
+    keys.forget_lists()
 }
 
 fn Keys.drop_models(keys: Keys, provider: gambit.providers.Provider) needs { std.sys.Fs } {
     std.sys.Fs.remove(keys.list_file(provider)) ?? ()
-    keys.forget_images()
+    keys.forget_lists()
 }
 
 /// What to offer before the provider has been asked: its list from last time, however old, or else
@@ -269,8 +269,16 @@ struct Seen {
     shared: Stamp,
 }
 
+/// What a list said about how hard a model can be told to think.
+struct SeenEfforts {
+    key: str,
+    value: gambit.providers.Efforts,
+    list: Stamp,
+}
+
 struct SeenCache {
     entries: Vec<Seen> = [],
+    efforts: Vec<SeenEfforts> = [],
     /// Models that turned down images while the program ran, whatever a list says.
     refused: Vec<str> = [],
 }
@@ -323,12 +331,16 @@ fn Keys.remember_images(keys: Keys, entry: Seen) {
     })
 }
 
-fn Keys.forget_images(keys: Keys) {
+/// Drops what lists said. A new one can have the size and the time of the one before.
+fn Keys.forget_lists(keys: Keys) {
     if keys.cache == 0 {
         return
     }
     for _ in 0..4 {
-        if std.hot.try_with_box_mut(keys.cache, { mut cache: SeenCache => cache.entries.clear() }) is .Some(_) {
+        if std.hot.try_with_box_mut(keys.cache, { mut cache: SeenCache =>
+            cache.entries.clear()
+            cache.efforts.clear()
+        }) is .Some(_) {
             break
         }
     }
@@ -389,8 +401,63 @@ pub fn Keys.effort_for(keys: Keys, id: str, wished: Option<str>) -> Option<str> 
     if wished.is_none() || !provider.lists_efforts() {
         return wished.clone()
     }
-    let models: Vec<gambit.providers.ModelInfo> = if keys.data_dir.is_empty() { [] } else { keys.first_models(provider) }
-    gambit.providers.efforts_in(models, id).nearest(wished)
+    keys.listed_efforts(provider, id).nearest(wished)
+}
+
+/// What the remembered list says a model can be told. Every request asks, and a list can hold hundreds
+/// of models, so it is only read again when it has changed.
+fn Keys.listed_efforts(keys: Keys, provider: gambit.providers.Provider, id: str) -> gambit.providers.Efforts needs { std.sys.Fs } {
+    if keys.data_dir.is_empty() {
+        return gambit.providers.efforts_in([], id)
+    }
+    let key = "${keys.data_dir}\n${id}"
+    let list = stamp_of(keys.list_file(provider))
+    if keys.cached_efforts(key, list) is .Some(known) {
+        return known
+    }
+    let known = gambit.providers.efforts_in(keys.saved_list(provider).models, id)
+    if keys.cache != 0 {
+        let _ = std.hot.try_with_box_mut(keys.cache, { mut cache: SeenCache =>
+            cache.efforts.retain { seen => seen.key != key }
+            cache.efforts.push(SeenEfforts { key: key.clone(), value: known.clone(), list })
+        })
+    }
+    known
+}
+
+fn Keys.cached_efforts(keys: Keys, key: str, list: Stamp) -> Option<gambit.providers.Efforts> {
+    if keys.cache == 0 {
+        return .None
+    }
+    let got: Option<Option<gambit.providers.Efforts>> = std.hot.try_with_box_mut(keys.cache, { mut cache: SeenCache =>
+        for i in 0..cache.efforts.len() {
+            if cache.efforts[i].key == key && cache.efforts[i].list == list {
+                return .Some(cache.efforts[i].value.clone())
+            }
+        }
+        .None
+    })
+    match got {
+        .Some(found) => found,
+        .None => .None,
+    }
+}
+
+/// What a model costs, going by OpenRouter's list. Empty when nobody pays by the token, or knows.
+pub fn Keys.prices(keys: Keys, id: str) -> Vec<gambit.providers.Price> needs {
+    crypto.Crypto,
+    http.Tls,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    http.HostLookup,
+    std.sys.Fs,
+} {
+    let model = gambit.providers.model_name(id)
+    if model.provider.is_included() || model.provider == gambit.providers.Provider.Custom {
+        return []
+    }
+    if keys.routed_twin(model) is .Some(twin) { twin.prices.clone() } else { [] }
 }
 
 /// US dollars for a request. Providers other than routers do not say, so it is worked out.

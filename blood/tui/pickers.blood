@@ -38,10 +38,11 @@ fn describe_model(s: AppState, model: gambit.providers.ModelInfo) -> str {
     if !model.warning.is_empty() {
         parts.push("warning: ${model.warning}")
     }
-    if model.id == gambit.providers.without_nitro(s.model) {
-        let fastest = if model.id == s.model { "" } else { ", fastest" }
-        let effort = if s.effort is .Some(effort) { ", effort ${effort}" } else { "" }
-        let host = if s.host is .Some(host) { ", provider ${host}" } else { "" }
+    let now = chosen_now(s)
+    if model.id == gambit.providers.without_nitro(now.model) {
+        let fastest = if model.id == now.model { "" } else { ", fastest" }
+        let effort = if now.effort is .Some(effort) { ", effort ${effort}" } else { "" }
+        let host = if now.host is .Some(host) { ", provider ${host}" } else { "" }
         parts.push("current${effort}${fastest}${host}")
     }
     if model.id != model.name {
@@ -50,8 +51,14 @@ fn describe_model(s: AppState, model: gambit.providers.ModelInfo) -> str {
     std.text.join(parts, " · ")
 }
 
+/// What has been chosen for whom the list is open: the conversation, or a setting such as a kind of agent.
+fn chosen_now(s: AppState) -> gambit.roles.ModelChoice { if row_named(s, s.setting_for) is .Some(row) { row.choice() } else { gambit.roles.ModelChoice { role: "", model: s.model.clone(), effort: sent_effort(s), host: s.host.clone() } } }
+
 fn model_choices(s: AppState) -> Vec<Choice> {
     let out: Vec<Choice> = []
+    if !s.setting_for.is_empty() {
+        out.push(Choice { id: "", label: "Same as the conversation", detail: "Goes along when you change its model" })
+    }
     for model in s.models {
         let from = gambit.providers.definition(gambit.providers.model_name(model.id).provider)
         let badge = match from.provider {
@@ -105,7 +112,10 @@ fn take_hosts(mut s: AppState, model: str, hosts: Option<Vec<gambit.providers.Ho
     s.hosts_state = .Done
     s.hosts = found.clone()
     // Someone may have chosen already while the hosts were asked for.
-    if s.host_index == 0 && model == s.model && s.host is .Some(host) {
+    let now = chosen_now(s)
+    // A kind of agent can have a host for the model of the conversation.
+    let has_same = model == now.model || now.model.is_empty() && model == s.model
+    if s.host_index == 0 && has_same && now.host is .Some(host) {
         let choices = host_choices(s)
         for i in 0..choices.len() {
             if choices[i].id == host {
@@ -141,10 +151,20 @@ pub fn open_picker(mut s: AppState, kind: PickerKind) {
             }
             s.picker_index = s.theme
         }
+        .Settings => {
+            s.settings_note = ""
+            s.picker_items = setting_choices(s)
+            s.picker_loading = s.settings.is_empty()
+            s.picker_index = s.setting_index
+            s.chores.push(.ListSettings)
+        }
         .Options => {
             let about = find_info(s, s.pending_model)
             let (efforts, usual): (Vec<str>, str) = if about is .Some(model) { (model.efforts.clone(), model.usual_effort.clone()) } else { ([], "") }
-            let wished = if s.effort is .Some(effort) && efforts.contains(effort) { effort.clone() } else { usual }
+            let is_current = gambit.providers.without_nitro(s.model) == s.pending_model
+            let own = chosen_now(s).effort
+            let now: Option<str> = if own.is_some() && (is_current || !s.setting_for.is_empty()) { own.clone() } else { s.effort.clone() }
+            let wished = if now is .Some(effort) && efforts.contains(effort) { effort.clone() } else { usual }
             for i in 0..efforts.len() {
                 s.picker_items.push(Choice { id: efforts[i].clone(), label: efforts[i].clone() })
                 if efforts[i] == wished {
@@ -186,6 +206,20 @@ pub fn picker_rows(s: AppState) -> Vec<Choice> {
 }
 
 fn use_model(mut s: AppState, id: str, effort: Option<str>, host: Option<str>) {
+    if !s.setting_for.is_empty() {
+        let name = s.setting_for.clone()
+        let words = "${id}${if effort is .Some(level) { " ${level}" } else { "" }}${if host is .Some(place) { " host=${place}" } else { "" }}"
+        back_to_settings(mut s)
+        return change_setting(mut s, name, words)
+    }
+    set_conversation(mut s, id, effort, host)
+    if s.from_settings {
+        back_to_settings(mut s)
+    }
+}
+
+/// The conversation goes on with this model.
+fn set_conversation(mut s: AppState, id: str, effort: Option<str>, host: Option<str>) {
     s.model = id.clone()
     s.effort = effort.clone()
     s.host = host.clone()
@@ -197,12 +231,15 @@ pub fn choose_model(mut s: AppState, id: str) {
     if find_info(s, id) is .Some(known) && !known.warning.is_empty() {
         notice(mut s, "Warning: ${known.name}: ${known.warning}")
     }
-    if find_info(s, id) is .Some(model) && (!model.efforts.is_empty() || is_routed(id)) {
+    // Those that only take a model are not asked how hard it should think.
+    let has_options = if row_named(s, s.setting_for) is .Some(row) { row.setting.kind is .Model(true) } else { true }
+    if has_options && find_info(s, id) is .Some(model) && (!model.efforts.is_empty() || is_routed(id)) {
         let plain = gambit.providers.without_nitro(id)
         s.pending_model = plain.clone()
         open_picker(mut s, .Options)
         // Asked for by name, or used until now.
-        if plain != id || s.model != plain && gambit.providers.without_nitro(s.model) == plain {
+        let now = chosen_now(s).model
+        if plain != id || now != plain && gambit.providers.without_nitro(now) == plain {
             s.host_index = 1
         }
         return
@@ -225,13 +262,21 @@ fn apply_options(mut s: AppState) {
 fn choose(mut s: AppState, kind: PickerKind, id: str) {
     s.picker = .None
     match kind {
-        .Model => choose_model(mut s, id),
+        .Model => if id.is_empty() {
+            let name = s.setting_for.clone()
+            back_to_settings(mut s)
+            change_setting(mut s, name, "default")
+        } else {
+            choose_model(mut s, id)
+        },
+        .Settings => (),
         .Options => apply_options(mut s),
         .Session => s.jobs.push(.OpenSession(id.clone())),
         .Theme => {
-            let index = theme_index(s.themes, id)
-            set_theme(mut s, index)
-            s.jobs.push(.SetTheme(id.clone()))
+            if s.from_settings {
+                back_to_settings(mut s)
+            }
+            change_setting(mut s, "theme", id)
         }
     }
 }
@@ -242,6 +287,9 @@ fn close_picker(mut s: AppState) {
         set_theme(mut s, before)
     }
     s.picker = .None
+    if s.from_settings {
+        back_to_settings(mut s)
+    }
 }
 
 /// Left and right change the effort, up and down the host.
@@ -265,6 +313,9 @@ fn options_key(mut s: AppState, ev: tui.KeyEvent) {
 fn picker_key(mut s: AppState, kind: PickerKind, ev: tui.KeyEvent) {
     if kind == PickerKind.Options {
         return options_key(mut s, ev)
+    }
+    if kind == PickerKind.Settings {
+        return settings_key(mut s, ev)
     }
     let rows = picker_rows(s)
     let down = ev.code == terminal.KEY_DOWN || is_ctrl(ev, 'n')

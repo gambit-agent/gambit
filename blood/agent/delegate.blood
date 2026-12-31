@@ -223,11 +223,20 @@ enum Waited {
     TimedOut,
 }
 
+/// Whether whoever started a task has said already that it is waited for.
+@derive(Copy)
+enum Awaited {
+    NotYet,
+    Already,
+}
+
 /// Waits for tasks. `any` is content with one of them.
-fn wait_for(cfg: AgentConfig, board: Board, ids: Vec<str>, any: bool, limit_ns: Option<u64>, offer: || -> ()) -> Waited needs { Frontend } {
+fn wait_for(cfg: AgentConfig, board: Board, ids: Vec<str>, any: bool, limit_ns: Option<u64>, offer: || -> (), before: Awaited = .NotYet) -> Waited needs { Frontend } {
     let start = std.perf.now_ns()
-    for id in ids {
-        board.await_task(id, true)
+    if before is .NotYet {
+        for id in ids {
+            board.await_task(id, true)
+        }
     }
     let result: Waited = .Done
     let wanted: std.Set<str> = std.Set.new()
@@ -276,7 +285,11 @@ fn prepare_agent(
     width: u64,
 ) -> (Task, AgentWork) needs { std.sys.Fs, std.sys.Random } fails { gambit.tools.ToolError } { prepare_with(cfg, gambit.roles.custom(cfg.roles), limits, args, background, batch, width)? }
 
-/// `prepare_agent` for many agents: `roles` are the custom ones, which are read from files.
+/// What the user has chosen for a kind of agent, or nothing.
+fn AgentConfig.chosen_for(cfg: AgentConfig, role: str) -> gambit.roles.ModelChoice { if cfg.agent_models.find_index({ one => one.role == role }) is .Some(at) { cfg.agent_models[at].clone() } else { gambit.roles.ModelChoice { role: "", model: "" } } }
+
+/// `prepare_agent` for many agents: `roles` are the custom ones, which are read from files. `only` leaves
+/// the role less than it has, and `most_turns` stops it earlier.
 fn prepare_with(
     cfg: AgentConfig,
     roles: Vec<gambit.roles.Role>,
@@ -285,6 +298,8 @@ fn prepare_with(
     background: bool,
     batch: str,
     width: u64,
+    only: Option<Vec<str>> = .None,
+    most_turns: Option<u64> = .None,
 ) -> (Task, AgentWork) needs { std.sys.Random } fails { gambit.tools.ToolError } {
     if cfg.depth >= cfg.max_depth {
         fail gambit.tools.ToolError { message: "Maximum delegation depth reached (${cfg.max_depth})." }
@@ -297,8 +312,18 @@ fn prepare_with(
         .Ok(role) => role,
         .Err(why) => fail gambit.tools.ToolError { message: why.clone() },
     }
+    if only is .Some(tools) {
+        role = match role.only(tools) {
+            .Ok(less) => less.clone(),
+            .Err(why) => fail gambit.tools.ToolError { message: why.clone() },
+        }
+    }
+    if most_turns is .Some(turns) {
+        role.max_turns = .Some(std.num.min(role.max_turns ?? turns, turns))
+    }
     let id = new_id()?
-    let model = (role.model ?? cfg.model).clone()
+    let chosen = cfg.chosen_for(role.name)
+    let model = if chosen.model.is_empty() { (role.model ?? cfg.model).clone() } else { chosen.model.clone() }
     let bounds = cfg.bounds.clone()
     // Otherwise a limited turn could have an agent act for it.
     if !limits.is_empty() {
@@ -307,12 +332,15 @@ fn prepare_with(
     if !role.rules.is_empty() {
         bounds.push([gambit.tools.Active { source: "agent \"${role.name}\"", allowed: role.rules.clone() }])
     }
+    if !role.narrower.is_empty() {
+        bounds.push([gambit.tools.Active { source: "the workflow", allowed: role.narrower.clone() }])
+    }
     let config = AgentConfig {
         me: id.clone(),
         batch: batch.clone(),
         depth: cfg.depth + 1,
         window: if model == cfg.model { cfg.window } else { 0 },
-        reasoning_effort: if role.effort.is_some() { role.effort.clone() } else { cfg.reasoning_effort.clone() },
+        reasoning_effort: if chosen.effort.is_some() { chosen.effort.clone() } else if role.effort.is_some() { role.effort.clone() } else { cfg.reasoning_effort.clone() },
         max_steps: std.num.min(role.max_turns ?? cfg.max_steps, cfg.max_steps),
         tools: .Some(gambit.roles.narrow(cfg.tools, role.tools)),
         bounds,
@@ -320,7 +348,7 @@ fn prepare_with(
         given: Given {},
         team: "",
         model: model.clone(),
-        model_host: if model == cfg.model { cfg.model_host.clone() } else { .None },
+        model_host: if chosen.host.is_some() { chosen.host.clone() } else if model == cfg.model { cfg.model_host.clone() } else { .None },
         ..cfg.clone()
     }
     let title = gambit.files.one_line(args.description ?? "")
@@ -374,12 +402,14 @@ fn spawn_agent(cfg: AgentConfig, board: Board, limits: Vec<gambit.tools.Active>,
     if background {
         return "Started the agent as task ${id}. Its result will be reported to you when it finishes."
     }
-    agent_answer(cfg, board, id, "Agent task ${id} finished.")?
+    agent_answer(cfg, board, id, finished_heading(id))?
 }
 
+fn finished_heading(id: str) -> str { "Agent task ${id} finished." }
+
 /// Waits for one agent and answers with what it said.
-fn agent_answer(cfg: AgentConfig, board: Board, id: str, heading: str) -> str needs { Frontend } fails { gambit.tools.ToolError } {
-    match wait_for(cfg, board, [id.clone()], false, .None, { => () }) {
+fn agent_answer(cfg: AgentConfig, board: Board, id: str, heading: str, before: Awaited = .NotYet) -> str needs { Frontend } fails { gambit.tools.ToolError } {
+    match wait_for(cfg, board, [id.clone()], false, .None, { => () }, before) {
         .Stopped => {
             board.stop(id)
             fail gambit.tools.ToolError { message: cfg.why_stopped("the agent was stopped") }
@@ -805,37 +835,46 @@ fn write_stdin(cfg: AgentConfig, board: Board, args: gambit.tools.WriteStdinArgs
     gambit.tools.stdin_answer(reply)
 }
 
-/// Runs a command on the board, so that a message can end the wait for it.
-fn run_shell(cfg: AgentConfig, board: Board, args: gambit.tools.BashArgs, messages: Vec<gambit.providers.Message>, upto: u64) -> str needs { Frontend, std.sys.Fs, std.sys.Random } fails { gambit.tools.ToolError } {
+/// Puts a command on the board and answers with its id and text.
+fn start_shell(cfg: AgentConfig, board: Board, args: gambit.tools.BashArgs) -> (str, str) needs { std.sys.Fs, std.sys.Random } fails { gambit.tools.ToolError } {
     let command = gambit.tools.command_of(cfg.workspace, args)?
-    let background = args.background ?? false
     let id = new_id()?
     board.add(Task {
         id: id.clone(),
         kind: .Command,
         title: gambit.files.one_line(command.text),
         status: .Waiting,
-        background,
+        background: args.background ?? false,
         session: cfg.session.clone(),
         started_by: cfg.me.clone(),
     }, Work.Command { workspace: cfg.workspace.clone(), command: command.clone(), data_dir: cfg.data_dir.clone() })
-    let started = "task_id: ${id}\nstatus: ${if background { "started" } else { "still running, moved to the background" }}\ncommand: ${command.text}\n\n"
-    if background {
+    (id, command.text.clone())
+}
+
+/// Runs a command on the board, so that a message can end the wait for it.
+fn run_shell(cfg: AgentConfig, board: Board, args: gambit.tools.BashArgs, messages: Vec<gambit.providers.Message>, upto: u64) -> str needs { Frontend, std.sys.Fs, std.sys.Random } fails { gambit.tools.ToolError } {
+    let (id, text) = start_shell(cfg, board, args)?
+    if args.background ?? false {
         // An agent ends with its answer, the conversation goes on.
         let note = if cfg.me.is_empty() && !cfg.ends_with_turn {
             "Its result is reported to you when it ends, so there is no need to wait or check."
         } else {
             "If you need its result, wait for it with waitForTasks before you finish."
         }
-        return "${started}${note}"
+        return "task_id: ${id}\nstatus: started\ncommand: ${text}\n\n${note}"
     }
-    match wait_for(cfg, board, [id.clone()], false, .None, { => offer_snapshot_prefix(cfg, .Some(board), messages, upto) }) {
+    shell_answer(cfg, board, id, text, messages, upto)?
+}
+
+/// Waits for a command on the board and answers with what it printed.
+fn shell_answer(cfg: AgentConfig, board: Board, id: str, text: str, messages: Vec<gambit.providers.Message>, upto: u64, before: Awaited = .NotYet) -> str needs { Frontend } fails { gambit.tools.ToolError } {
+    match wait_for(cfg, board, [id.clone()], false, .None, { => offer_snapshot_prefix(cfg, .Some(board), messages, upto) }, before) {
         .Stopped => {
             board.stop(id)
             fail gambit.tools.ToolError { message: cfg.why_stopped("command stopped") }
         }
         .Interrupted => if board.detach(id) {
-            return "${started}${interrupt_note(cfg)}"
+            return "task_id: ${id}\nstatus: still running, moved to the background\ncommand: ${text}\n\n${interrupt_note(cfg)}"
         },
         _ => (),
     }

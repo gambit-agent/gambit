@@ -637,3 +637,34 @@ test "a sandboxed command too long for one argument gives a clear error" {
         assert failed.contains("too long to run in the OS sandbox") && failed.contains("bytes in one argument")
     }
 }
+
+test "one call makes several changes of a file, or none" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed } {
+        std.sys.Fs.make_dir_all("/w")?
+        std.sys.write_text("/w/a.txt", "one\r\ntwo\r\nthree\r\nfour")?
+        // They come in any order, and none sees what another has written.
+        let said = ok("edit", "{\"path\":\"a.txt\",\"edits\":[{\"oldString\":\"three\",\"newString\":\"one\\n3\"},{\"oldString\":\"one\",\"newString\":\"three\"},{\"oldString\":\"four\",\"newString\":\"\"}]}")
+        assert said.starts_with("Made 3 edits in a.txt.") && said.contains("```diff")
+        assert std.sys.Fs.read_text("/w/a.txt")? == "three\r\ntwo\r\none\r\n3\r\n"
+        for (edits, why) in [
+            ("[{\"oldString\":\"two\",\"newString\":\"2\"},{\"oldString\":\"gone\",\"newString\":\"x\"}]", "Could not find oldString of edit 2 in the file. Nothing was changed."),
+            ("[{\"oldString\":\"two\",\"newString\":\"2\"},{\"oldString\":\"e\",\"newString\":\"x\"}]", "Found multiple matches for oldString of edit 2."),
+            ("[{\"oldString\":\"two\",\"newString\":\"2\"},{\"oldString\":\"wo\",\"newString\":\"x\"}]", "Edits 1 and 2 overlap."),
+            ("[{\"oldString\":\"two\",\"newString\":\"2\"},{\"oldString\":\"\",\"newString\":\"x\"}]", "oldString of edit 2 must not be empty."),
+            ("[{\"oldString\":\"two\",\"newString\":\"2\"},{\"oldString\":\"three\",\"newString\":\"three\"}]", "of edit 2 are identical"),
+        ] {
+            let told = refused("edit", "{\"path\":\"a.txt\",\"edits\":${edits}}")
+            if !told.contains(why) {
+                assert told == why
+            }
+        }
+        assert refused("edit", "{\"path\":\"a.txt\",\"replaceAll\":true,\"edits\":[{\"oldString\":\"two\",\"newString\":\"2\"},{\"oldString\":\"3\",\"newString\":\"x\"}]}").contains("replaceAll goes with")
+        assert refused("edit", "{\"path\":\"a.txt\",\"oldString\":\"two\"}").contains("newString is missing") && refused("edit", "{\"path\":\"a.txt\"}").contains("must not be empty")
+        assert std.sys.Fs.read_text("/w/a.txt")? == "three\r\ntwo\r\none\r\n3\r\n"
+        // One in a list, with the others left empty as some models do, and both ways at once.
+        assert ok("edit", "{\"path\":\"a.txt\",\"oldString\":\"\",\"newString\":\"\",\"edits\":[{\"oldString\":\"two\",\"newString\":\"2\"}]}").starts_with("Edited a.txt.")
+        assert ok("edit", "{\"path\":\"a.txt\",\"oldString\":\"2\",\"newString\":\"two\",\"edits\":[{\"oldString\":\"3\",\"newString\":\"4\"}]}").starts_with("Made 2 edits")
+        let shown = preview(W, "edit", "{\"path\":\"a.txt\",\"edits\":[{\"oldString\":\"two\",\"newString\":\"2\"},{\"oldString\":\"4\",\"newString\":\"5\"}]}") ?? ""
+        assert shown.contains("+2") && shown.contains("+5") && preview(W, "edit", "{\"path\":\"a.txt\",\"oldString\":\"gone\",\"newString\":\"x\"}").is_none()
+    }
+}

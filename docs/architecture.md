@@ -58,7 +58,7 @@ network.
 | `gambit.script` | Scripts of the model that call tools | `lua` |
 | `gambit.skills` | Installed and built-in skills and their instructions | `html` |
 | `gambit.pack` | Puts the built-in skills into the source. Only for working on Gambit | |
-| `gambit.prompt` | System prompt: built-in text, workspace, project docs, environment | |
+| `gambit.prompt` | System prompt: built-in text, workspace, project docs, environment. `fit` leaves out what is about tools someone does not have | |
 | `gambit.mentions` | `@file` in a message: suggesting and attaching | `walk`, `fuzzy` |
 | `gambit.permissions` | Modes, rules, trust, reading shell commands | `walk` globs |
 | `gambit.guardian` | Auto-review: a model that judges a call before the user is asked | |
@@ -69,7 +69,7 @@ network.
 | `gambit.plugins` | Reading plugins, and calling their functions | `lua`, through `gambit.script` |
 | `gambit.teams` | Who is in a team, its tasks, and who gets what next | |
 | `gambit.loops` | Prompts that come again: times as people write them, and what each step changes | |
-| `gambit.review` | What a review looks at, what its agents are told, what becomes of their findings, and what changed in a repository since the last turn | the `git` program |
+| `gambit.review` | What a review looks at, what its agents are told, what becomes of their findings, and what changed in a repository since the last turn | `gambit.pipes`, the `git` program, and `gh` for pull requests when it is there |
 | `gambit.agent` | The turn loop, behind the `Frontend` and `Model` services, and the board: agents and commands running beside it, each in a task of its own | `std.tasks`, `std.sync` |
 | `gambit.session` | Saved conversations | `std.Uuid` |
 | `gambit.bell` | Waking a task that waits, any number of times. `std.sync.WaitFlag` works only once | `std.sync` |
@@ -108,6 +108,8 @@ allow), then the permission mode. Where these leave the decision to the user, au
 answer first when it is on, and otherwise the user is asked. Then the tool runs, commands in the sandbox
 (`gambit.sandbox`) when that is on. Then `PostToolUse` hooks and plugins, which can replace the result.
 
+- Calls of one step that wait for programs or the network begin together and are finished in their order
+  (`blood/agent/together.blood`). What changes files or git, and all that is quick, runs in its turn.
 - Edits of the same file wait for each other (`Drafts`), so agents that work side by side lose
   nothing. What was just written is remembered instead of read again.
 - What tools change is noted in `gambit.changes`, for the change viewer and for undo.

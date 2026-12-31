@@ -76,8 +76,6 @@ pub enum Job {
     Import { argument: str },
     /// Use a model from now on, and remember it.
     SetModel { id: str, effort: Option<str>, host: Option<str> },
-    SetTheme { id: str },
-    SetSidebar { on: bool },
     ListSessions,
     OpenSession { id: str },
     NewSession,
@@ -127,6 +125,10 @@ pub enum Chore {
     Cost { session: str, argument: str, titles: Vec<(str, str)> },
     /// Tell which permission rules apply, or change them.
     Rules { argument: str },
+    /// Read all settings for their dialog, change one, or answer `/settings` with an argument.
+    ListSettings,
+    ChangeSetting { name: str, value: str },
+    AnswerSettings { argument: str },
     /// Tell whether a model judges risky calls, or turn it on or off.
     AutoReview { argument: str },
     /// Allow the call the reviewer denied last once.
@@ -200,7 +202,8 @@ pub enum Msg {
     TextDelta { text: str },
     ReasoningDelta { text: str },
     ToolStart { call: Call },
-    ToolEnd { output: str, status: gambit.agent.ToolStatus },
+    /// `id` as in the call, or empty for the one that began last.
+    ToolEnd { id: str, output: str, status: gambit.agent.ToolStatus },
     /// `context` is 0 when the model was not asked.
     TurnDone { context: u64, cost: f64, error: Option<str>, interrupted: bool },
     Ask { question: Question },
@@ -221,6 +224,9 @@ pub enum Msg {
     /// What a provider offers, in place of what was known before.
     Models { provider: gambit.providers.Provider, models: Vec<gambit.providers.ModelInfo> },
     NoModels { reason: str },
+    /// The settings as they are now, and what came of a change. `changed` is the setting that was saved,
+    /// or empty.
+    Settings { rows: Vec<gambit.launch.SettingRow>, changed: str, note: str, ok: bool },
     /// All providers have been asked.
     ModelsDone,
     /// Hosts for a model of a router, or nothing when they could not be had.
@@ -291,6 +297,7 @@ pub enum PickerKind {
     Options,
     Session,
     Theme,
+    Settings,
 }
 
 @derive(std.Eq, std.Show, Copy)
@@ -528,6 +535,14 @@ pub struct AppState {
     pub host_index: u64 = 0,
     pub connect: Option<Connect> = .None,
     pub connect_input: tui.TextInputState,
+    /// Everything that can be chosen, and what came of the last change.
+    pub settings: Vec<gambit.launch.SettingRow> = [],
+    pub settings_note: str = "",
+    pub settings_failed: bool = false,
+    pub setting_index: u64 = 0,
+    /// The list on the screen was opened in that dialog, for this setting. Empty for the conversation.
+    pub from_settings: bool = false,
+    pub setting_for: str = "",
     /// Theme to go back to when the picker is closed without choosing.
     pub theme_before: u64 = 0,
 
@@ -611,12 +626,12 @@ fn start_call(mut blocks: Vec<Block>, call: Call) {
     blocks.push(Block { kind: .Tool, call: .Some(call.clone()) })
 }
 
-/// Ends the call that runs, and answers with it.
-fn end_call(mut blocks: Vec<Block>, output: str, status: gambit.agent.ToolStatus) -> Option<Call> {
+/// Ends the call `id`, and answers with it.
+fn end_call(mut blocks: Vec<Block>, id: str, output: str, status: gambit.agent.ToolStatus) -> Option<Call> {
     // Usually the last one. Calls of a script come after it and end before it.
     for back in 1..=blocks.len() {
         let at = blocks.len() - back
-        if blocks[at].call is .Some(call) && call.status.is_none() {
+        if blocks[at].call is .Some(call) && call.status.is_none() && (id.is_empty() || call.id.is_empty() || call.id == id) {
             let ended = Call { output: output.clone(), status: .Some(status), ..call.clone() }
             blocks[at].call = .Some(ended.clone())
             return .Some(ended)
@@ -668,7 +683,7 @@ pub fn apply_msg(mut s: AppState, move msg: Msg) {
         .TextDelta(text) => change(mut s, "", { mut blocks => stream(mut blocks, .Assistant, text) }),
         .ReasoningDelta(text) => change(mut s, "", { mut blocks => stream(mut blocks, .Reasoning, text) }),
         .ToolStart(call) => change(mut s, "", { mut blocks => start_call(mut blocks, call) }),
-        .ToolEnd { output, status } => finish_call(mut s, "", output, status),
+        .ToolEnd { id, output, status } => finish_call(mut s, "", id, output, status),
         .Agent { id, event } => apply_agent_event(mut s, id, event),
         .AgentRead { id, blocks } => change(mut s, id, { mut kept =>
             // It may have gone on meanwhile.
@@ -753,6 +768,7 @@ pub fn apply_msg(mut s: AppState, move msg: Msg) {
                 s.picker_loading = false
             }
         }
+        .Settings { rows, changed, note, ok } => take_settings(mut s, rows, changed, note, ok),
         .Hosts { model, hosts } => take_hosts(mut s, model, hosts),
         .Providers(rows) => take_providers(mut s, rows),
         .Connected(name) => {

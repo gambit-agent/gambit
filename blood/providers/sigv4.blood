@@ -48,7 +48,7 @@ fn canonical_query(raw: str) -> str {
         if part.is_empty() {
             continue
         }
-        let eq = find_at(part, "=") ?? part.len()
+        let eq = part.find("=") ?? part.len()
         let key = part[0..eq].clone()
         let value = if eq < part.len() { part[eq + 1..].clone() } else { "" }
         pairs.push((encode_aws(percent_decode(key)), encode_aws(percent_decode(value))))
@@ -137,22 +137,15 @@ priv fn sign_v4(
 /// The date as SigV4 writes it, such as `20150830T123600Z`.
 fn amz_date(now: std.time.Timestamp) -> str { std.time.format_civil(std.time.utc(now), "%Y%m%dT%H%M%SZ") }
 
-/// Host, path and query of a URL. The host is what goes into the signed `host` header.
-fn split_url(url: str) -> (str, str, str) {
-    let after = if find_at(url, "://") is .Some(at) { url[at + 3..].clone() } else { url.clone() }
-    let slash = find_at(after, "/") ?? after.len()
-    let host = after[0..slash].clone()
-    let rest = if slash < after.len() { after[slash..].clone() } else { "/" }
-    let mark = find_at(rest, "?") ?? rest.len()
-    let path = if mark == 0 { "/" } else { rest[0..mark].clone() }
-    let query = if mark < rest.len() { rest[mark + 1..].clone() } else { "" }
-    (host, path, query)
-}
-
 /// Headers that let a request into AWS: `X-Amz-Date`, the session token when there is one, and
 /// `Authorization`.
 fn sigv4_headers(method: str, url: str, payload: str, access: Access, service: str, date: str) -> Vec<(str, str)> needs { crypto.Crypto } fails { ChatError } {
-    let (host, path, query) = split_url(url)
+    let place = http.parse_url(url) catch { http.BadUrl { .. } => fail ChatError.Refused { detail: "The request to Bedrock could not be signed: ${url} is not an address." } }
+    // What the client sends as `Host`: the port only when it is not the usual one.
+    let host = if place.port == http.default_port(place.scheme) { place.host.clone() } else { "${place.host}:${place.port}" }
+    let mark = place.target.find("?") ?? place.target.len()
+    let path = place.target[0..mark].clone()
+    let query = if mark < place.target.len() { place.target[mark + 1..].clone() } else { "" }
     let headers: Vec<(str, str)> = [("host", host), ("x-amz-date", date.clone())]
     if !access.session_token.is_empty() {
         headers.push(("x-amz-security-token", access.session_token.clone()))

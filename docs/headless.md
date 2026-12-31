@@ -24,7 +24,7 @@ Flags:
 | `--append-system-prompt TEXT`, `--append-system-prompt-file FILE` | Add to it; may be repeated |
 | `--effort LEVEL` | How hard the model thinks, agents included: `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max` or `ultra`. A model that does not know a level gets the nearest one |
 | `--max-cost USD` | Stop when the run has cost this much |
-| `--max-minutes N` | Stop after this many minutes: running commands end, and no new step begins. A [review](review.md) reports what it has by then |
+| `--max-minutes N` | Stop after this many minutes: running commands end, and no new step begins, also for agents and teams. A [review](review.md) reports what it has by then |
 | `--max-steps N` | Most model steps, 200 unless set |
 | `--mcp-config PATH` | [MCP servers](mcp.md) from this file instead of your own |
 | `--trust` | [Trust the folder](permissions.md#trusted-folders) for this run |
@@ -37,7 +37,7 @@ A model has to be chosen: with `--model`, with an earlier `/model` in the termin
 
 ## Commands
 
-The prompt can also be a command, such as `gambit -p "/review"`, `gambit -p "/swarm ..."` or `gambit -c -p "/export"`. Those that work here are `/agents`, `/auto-review`, `/compact`, `/context`, `/cost`, `/export`, `/goal`, `/hooks`, `/import` (only the list), `/lsp`, `/mcp` with `login` and `logout`, `/memory`, `/permissions`, `/plugins`, `/recap`, `/rename`, `/review`, `/sandbox`, `/skill`, `/swarm`, `/team`, `/tree`, `/workflow` and [your own](guide.md#your-own-commands). `!command` and `# note` work, too.
+The prompt can also be a command, such as `gambit -p "/review"`, `gambit -p "/swarm ..."` or `gambit -c -p "/export"`. Those that work here are `/agents`, `/auto-review`, `/compact`, `/context`, `/cost`, `/export`, `/goal`, `/hooks`, `/import` (only the list), `/lsp`, `/mcp` with `login` and `logout`, `/memory`, `/permissions`, `/plugins`, `/recap`, `/rename`, `/review`, `/sandbox`, `/settings`, `/skill`, `/swarm`, `/team`, `/tree`, `/workflow` and [your own](guide.md#your-own-commands). `!command` and `# note` work, too.
 
 In Git Bash on Windows, a prompt that begins with `/` can turn into a path such as `C:/Program Files/Git/review`. Gambit turns it back.
 
@@ -45,4 +45,4 @@ In Git Bash on Windows, a prompt that begins with `/` can turn into a path such 
 
 The last line of `json` and `stream-json` is the result. `total_cost_usd` and `usage` in it are those of the whole run: the conversation, its agents, workflows and teams, web searches, summaries and the reviews of [auto-review](permissions.md#auto-review). `usage.input_tokens` is all input, also what came from the cache. What the conversation had cost before a run with `-c` or `--resume` is not in there. Neither is what another Gambit spends in the same conversation meanwhile, although `--max-cost` counts that.
 
-For the parts, read `conversations/<session_id>/usage.jsonl` in `~/.gambit` (or `GAMBIT_DATA_HOME`). It has one line per request (and one for each change of a spending limit), over all runs of the conversation, with its `source`: `conversation`, `agent`, `search`, `summary`, `review`, `recap` or `side`. `gambit -p "/cost" --resume <session_id>` shows the same as a table.
+For the parts, read `conversations/<session_id>/usage.jsonl` in `~/.gambit` (or `GAMBIT_DATA_HOME`). It has one line per request (and one for each change of a spending limit), over all runs of the conversation, with its `source`: `conversation`, `agent`, `search`, `summary`, `review`, `recap`, `cache` or `side`. `gambit -p "/cost" --resume <session_id>` shows the same as a table.

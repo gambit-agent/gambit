@@ -1,6 +1,6 @@
 # Reviewing changes
 
-`/review` has agents with fresh eyes check a change before it goes in. They do not see what the author said about it, so "all tests pass" cannot colour what they look for. It works in the terminal UI, in editors and with `gambit -p "/review"`. For pull requests on GitHub, see [Reviewing pull requests](pull-request-reviews.md).
+`/review` has agents with fresh eyes check a change before it goes in. They do not see what the author said about it, so "all tests pass" cannot colour what they look for. It works in the terminal UI, in editors and with `gambit -p "/review"`. It also takes the number or address of a [pull request on GitHub](#pull-requests). To have every pull request reviewed there by itself, see [Reviewing pull requests](pull-request-reviews.md).
 
 ![The result of a review: one important problem, with the line, who it hits and why](images/review.png)
 
@@ -13,12 +13,25 @@
 | `/review main` | The commits of this branch that are not in that ref |
 | `/review <commit>`, `/review abc123..HEAD` | One commit; a range |
 | `/review src/teams` | A path |
+| `/review https://github.com/owner/name/pull/12`, `/review #12` | [A pull request](#pull-requests) on GitHub |
 | `/review all [target]` | Also lists minor and existing findings |
 | `/review deep [target]` | Five reviewers that look further |
 | `/review fix [target]` | Reviews, then fixes the confirmed important findings. A fresh agent checks each one once |
 | `/review help` | Explains this |
 
 When a word could be a ref and a path, the report says how it was understood. A command of your own named `review` wins over the built-in one.
+
+## Pull requests
+
+`/review` with the address or the number of a pull request reviews it without changing your files or your branch. Git fetches its commits, the reviewers get a checkout of their own in `~/.gambit/worktrees`, and that is removed afterwards. Only one of the repository itself that you have checked out already is reviewed where it is. It also works for one that is merged or closed.
+
+- Open Gambit in a clone of the repository the pull request belongs to. A number alone means the remote `upstream`, or else `origin`.
+- The folder has to be trusted, because git runs what the settings of the repository say when it fetches. With `gambit -p`, use `--trust`.
+- **Of a pull request from a fork, nothing is run.** Its reviewers can only read and search its files, without commands and without the web, because its code could be made to do harm. The result says so. That goes for merged ones, too, and for those where Gambit cannot tell where they come from. To have commands run as well, check it out yourself and use `/review <branch it goes into>`.
+- Of others, reviewers can run commands as in any review. Installed dependencies are missing in their checkout, so some tests may not run there.
+- When GitHub's program `gh` is installed and signed in, Gambit asks it which branch the pull request goes into. Without it, that is taken to be the default branch.
+- `/review fix #12` needs the pull request to be checked out in the folder where Gambit is open, the top folder of the repository, without uncommitted changes. `gh pr checkout 12` does that. It does not work for those from a fork: look at the change first, check it out, and use `/review fix` without a number.
+- Nothing is posted on GitHub. For comments on every pull request, see [Reviewing pull requests](pull-request-reviews.md).
 
 ## What reviewers look for
 
@@ -37,6 +50,8 @@ When a word could be a ref and a path, the report says how it was understood. A 
 4. The same problem found twice becomes one finding. At most 20 are shown, and the rest are counted.
 
 Reviewers can read and run commands, but have no tools to edit files. If files change during the review, the result names them.
+
+Reviewers run on the model of the conversation. `/settings` gives them one of their own, and says how hard they think: see [Models for agents](configuration.md#models-for-agents).
 
 ## The report
 

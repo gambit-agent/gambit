@@ -7,7 +7,7 @@
 | `read` | Read a file or folder, in pages of 2,000 lines |
 | `glob`, `grep` | Find files by name; search in them with a regular expression |
 | `lsp` | Ask a language server for definitions, uses, types, symbols and problems. Only when one is installed that is of use in the project |
-| `edit`, `write`, `patchFile` | Replace exact text; write a whole file; apply a unified diff to one or more files |
+| `edit`, `write`, `patchFile` | Replace exact text, in several places of a file at once; write a whole file; apply a unified diff to one or more files |
 | `bash` | Run a command from the workspace folder. Stops after 10 minutes unless `timeoutMs` says otherwise; `background: true` returns at once. With `tty: true` as well it runs in a terminal of its own, for programs that ask for input |
 | `writeStdin` | Type into such a command, and read what it says. Rules and the mode judge what is typed like a command |
 | `viewImage` | Open an image file and see it. Only for models that can see images |
@@ -45,7 +45,7 @@ return missing
 ```
 
 - `call(name, arguments)` runs one tool, `call_all({ { name, arguments }, ... })` several at the same time. `lines`, `from_json` and `to_json` help with the results.
-- Scripts can call `read`, `glob`, `grep`, `edit`, `write`, `patchFile`, `bash`, `webFetch`, `webSearch`, the tools that follow up on background work, and those of MCP servers, as far as the agent has them. 64 calls at most.
+- Scripts can call `read`, `glob`, `grep`, `edit`, `write`, `patchFile`, `bash`, `webFetch`, `webSearch`, the tools that follow up on background work, and those of MCP servers, as far as the agent has them. There is no limit to the number of calls; a stop, `--max-cost` and `--max-minutes` end a script.
 - Each call goes through hooks, rules and the permission mode like any other, and is shown in the conversation. Starting a script asks nothing by itself.
 - With `call_all`, commands, web pages and MCP tools run side by side. Questions to the user and changes of files come one after the other.
 - Lua has no access to files, programs or the network except through these calls, and there are limits on steps and memory. Only workflows can have agents work. There are no JavaScript scripts.
@@ -93,7 +93,7 @@ return checked
 ```
 
 - The script is Lua with the functions of scripts, and `agent` (one, waits), `agents` (several at once), `pipeline` (each item goes through all steps by itself; a step returns `ask(...)`, and `steps` of an item has what each step came to), `phase`, `log`, `args` and `spent`.
-- An agent can have a `label`, `role`, `model`, `effort`, a `schema` for its answer, and `worktree = true`.
+- An agent can have a `label`, `role`, `model`, `effort`, a `schema` for its answer, `worktree = true`, `maxTurns`, and `tools`: a list that leaves it only some of the tools of its role. `tools = {}` leaves none, for work that is only thinking about the prompt, and costs far less.
 - 16 agents work at the same time unless told otherwise, 64 at most; 1,000 in one workflow. `tokenBudget` keeps more from starting once so many tokens are used, and the spending limit counts too.
 - In Normal mode Gambit asks once, with the whole script. What the agents do is judged by the same mode and rules.
 - `Ctrl+B` shows the workflow and its agents. `Enter` opens either. `x` or `/workflow stop` stops it with all its agents. A message sent meanwhile puts it into the background, and the result is reported.
@@ -124,6 +124,7 @@ return checked
 `/review [fix] [deep] [all] [target]` has fresh `reviewer` agents check a change and other agents try to refute what they found.
 
 - Target: nothing (what is not in the default branch yet, with uncommitted changes), `uncommitted`, a branch, a commit, a range or a path.
+- A target can be a pull request on GitHub: `/review https://github.com/owner/name/pull/12` or `/review #12`, in a trusted clone of that repository. Its reviewers get a checkout of their own, and the files of the user stay as they are. Of one from a fork, nothing is run. `/review fix` needs it checked out, and does not work for those. Nothing is posted on GitHub.
 - `fix` also has the confirmed important problems fixed and checked again. `deep` uses more reviewers. `all` lists minor problems, too.
 - Reviewers go by `AGENTS.md` and `REVIEW.md` of the default branch. Lock files and generated code are left out. More than about 8,000 changed lines are refused with the advice to choose a smaller target.
 - Plan mode allows `/review`, but not `/review fix`. An own command called `review` takes its place.

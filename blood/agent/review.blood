@@ -121,6 +121,69 @@ priv fn why_incomplete(is_stopped: bool, is_over: bool, helped: Vec<Helped>) -> 
     }
 }
 
+/// A pull request that was checked out for its reviewers.
+struct Checkout {
+    tree: gambit.roles.Worktree,
+    /// Folder with the file that has the change, or empty.
+    beside: str = "",
+}
+
+/// Checks out the pull request of `plan`, and has the plan and the reviewers work there.
+fn check_out(board: Board, id: str, mut plan: gambit.review.Plan, mut config: AgentConfig) -> Option<Checkout> needs { std.sys.Fs, std.sys.Process } fails { gambit.tools.ToolError } {
+    let .Some(pull) = plan.target.pull else { return .None }
+    if pull.is_here {
+        return .None
+    }
+    let made = board.trees.with { mut count =>
+        count += 1
+        try gambit.roles.create_worktree(config.workspace.root, config.data_dir, id, config.git, pull.head, pull.is_own)
+    }
+    let tree = match made {
+        .Ok(tree) => tree.clone(),
+        .Err(error) => fail gambit.tools.ToolError { message: "the pull request could not be checked out: ${error.message}" },
+    }
+    let out = Checkout { tree: tree.clone() }
+    let place = tree.path.clone()
+    let readable = config.workspace.readable.clone()
+    if pull.is_own {
+        readable.append_move(config.workspace.others.clone())
+    } else {
+        // Nothing of a stranger is run. What their code says could also have a reviewer send away what
+        // it reads, so it gets neither commands nor the web, and no other folder of the user.
+        config.tools = .Some(gambit.roles.narrow(config.tools, ["read", "glob", "grep"]))
+        out.beside = "${tree.path}-change"
+        plan.target.change_file = gambit.paths.join(out.beside, "change.diff")
+        let args: Vec<str> = ["diff", pull.from.clone(), pull.head.clone(), "--", "."]
+        // As many as fit into a command. They are not to be read, and can be very long.
+        for item in plan.target.skipped.slice(0, std.num.min(plan.target.skipped.len(), 200)) {
+            args.push(":(exclude,literal)${item.file}")
+        }
+        let shown = gambit.sandbox.run_git_in(tree.path, ["-c", "core.quotepath=off"], args, 0, config.git)
+        if shown.code != 0 || (try gambit.files.save(plan.target.change_file, shown.stdout)).is_err() {
+            board.clear_checkout(out, config.git)
+            fail gambit.tools.ToolError { message: "the change of the pull request could not be written down for the reviewers" }
+        }
+        readable = [out.beside.clone()]
+    }
+    plan.target.place = place.clone()
+    config.workspace = gambit.tools.Workspace { root: place.clone(), others: [], repository: "", plan: "", changes: .None, readable, ..config.workspace.clone() }
+    if config.judge is .Some(known) && known.called_from(place) is .Some(judge) {
+        config.judge = .Some(judge)
+    }
+    .Some(out)
+}
+
+/// Removes a checkout. One that cannot be removed stays where those of agents are.
+fn Board.clear_checkout(board: Board, one: Checkout, git: gambit.sandbox.Git) needs { std.sys.Fs, std.sys.Process } {
+    let _ = board.trees.with { mut count =>
+        count += 1
+        try gambit.roles.drop_worktree(one.tree, git)
+    }
+    if !one.beside.is_empty() {
+        std.sys.Fs.remove_tree(one.beside) ?? ()
+    }
+}
+
 /// Looks for problems, has them checked, and answers with the result.
 fn review_change(board: Board, number: u64, task: Task, plan: gambit.review.Plan, config: AgentConfig) -> gambit.review.Result needs { std.sys.Fs, std.sys.Process, std.sys.Random } {
     let root = config.workspace.root.clone()
@@ -155,7 +218,20 @@ fn review_change(board: Board, number: u64, task: Task, plan: gambit.review.Plan
 /// Runs a review that is on the board, or the check of its fixes.
 fn carry_review(board: Board, number: u64, task: Task, work: ReviewWork) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
     if work.fixed.is_empty() {
-        let result = review_change(board, number, task, work.plan, work.config)
+        let (plan, config) = (work.plan.clone(), work.config.clone())
+        let checkout = check_out(board, task.id, mut plan, mut config) catch {
+            gambit.tools.ToolError { message } => return board.finish(number, .Failed, "", message, std.sys.Clock.now())
+        }
+        let result = review_change(board, number, task, plan, config)
+        // So that one can compare what models find.
+        let chosen = config.chosen_for("reviewer")
+        let effort = chosen.effort ?? config.reasoning_effort ?? ""
+        result.model = "${if chosen.model.is_empty() { config.model.clone() } else { chosen.model.clone() }}${if effort.is_empty() { "" } else { " (${effort})" }}"
+        if checkout is .Some(one) {
+            // Nobody but the reviewers has worked there.
+            result.changedDuringReview = []
+            board.clear_checkout(one, work.config.git)
+        }
         board.change_review(number, { mut kept => kept.report = work.plan.late_report(result) })
         return board.finish(number, .Completed, std.json.encode(result), "", std.sys.Clock.now())
     }
@@ -164,7 +240,7 @@ fn carry_review(board: Board, number: u64, task: Task, work: ReviewWork) needs {
     let helped = run_helpers(board, number, task, limited, ["Verify fixes"], [gambit.review.verify_prompt(work.plan.target, work.fixed, limited.max_steps)], answer_def<gambit.review.VerifyArgs>(), share_of(work.config, std.perf.now_ns(), cost_so_far(work.config, .Some(board), 0.0), LOOKING))
     let verification = gambit.review.read_verification(work.fixed, helped[0].answer, helped[0].error)
     let why = why_incomplete(board.is_stopped(number), work.config.is_late(), helped)
-    if verification.complete && !why.is_empty() {
+    if !why.is_empty() {
         verification.complete = false
         verification.incompleteReason = why
     }
@@ -273,6 +349,14 @@ fn join_outcomes(first: RunOutcome, next: RunOutcome) -> RunOutcome {
     }
 }
 
+/// What was found, without the model's words, when the turn after a review failed. A turn that was to
+/// fix the findings has failed all the same.
+fn plain_outcome(outcome: RunOutcome, found: str, has_fixes: bool) -> RunOutcome {
+    let why = outcome.error ?? ""
+    let note = if has_fixes { "This is the plain result of the review. Fixing it ended early: ${why}. Look at what has been changed so far." } else { "This is the plain result, because the report could not be written: ${why}." }
+    RunOutcome { text: "${found}\n\n${note}", error: if has_fixes { outcome.error.clone() } else { .None }, ..outcome.clone() }
+}
+
 /// Runs a turn like `run_prompt`, with the review it starts with, if any, before the model gets to
 /// it, and a check of the fixes after the model has made them.
 pub fn run_turn(
@@ -284,22 +368,22 @@ pub fn run_turn(
 ) -> RunOutcome needs { Frontend, Model, Outside, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
     let messages = history
     let text = prompt
-    let report: Option<str> = .None
+    let report: Option<(str, bool)> = .None
     if review is .Some(plan) {
         messages.push(gambit.providers.user_message(std.mem.take(mut text)))
         let made = call_review(cfg, board, plan, [])
-        if !plan.fix && result_of(made[made.len() - 1].content ?? "") is .Some(result) {
-            report = .Some(result.text())
+        if result_of(made[made.len() - 1].content ?? "") is .Some(result) {
+            report = .Some((result.text(), plan.fix))
         }
         messages.append_move(made)
     }
     let outcome = run_prompt(cfg, .Some(board), messages, text)
-    // Nobody can ask for it again after this turn, so what was found comes without the model's words.
-    if cfg.ends_with_turn && outcome.error is .Some(why) && report is .Some(found) {
-        let said = "${found}\n\nThis is the plain result, because the report could not be written: ${why}."
-        Frontend.show(Event.Text { text: said.clone() })
-        Frontend.show(Event.Said { text: said.clone() })
-        return RunOutcome { text: said, error: .None, ..outcome }
+    // Nobody can ask for it again after this turn.
+    if cfg.ends_with_turn && report is .Some((found, has_fixes)) && outcome.error.is_some() {
+        let plain = plain_outcome(outcome, found, has_fixes)
+        Frontend.show(Event.Text { text: plain.text.clone() })
+        Frontend.show(Event.Said { text: plain.text.clone() })
+        return plain
     }
     if outcome.error.is_some() || outcome.interrupted || board.has_mail(cfg.me) {
         return outcome

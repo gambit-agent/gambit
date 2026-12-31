@@ -22,7 +22,7 @@ gambit --help | --version
 
 Opening a folder for the first time asks whether to trust it; see `permissions-and-hooks.md`.
 
-**`--agent NAME`** takes a built-in or own agent, also with `-p`, `-c` and `-r`. The conversation then has its instructions, tools, skills, model, effort and `maxTurns`; its limits also hold for agents it starts. `--model` comes before the agent's model, and `/model` still changes it. The status line shows the name. It is not saved with the conversation: name it again when you go on. `isolation` has no effect, and `!` commands are not limited.
+**`--agent NAME`** takes a built-in or own agent, also with `-p`, `-c` and `-r`. The conversation then has its instructions, tools, skills, model, effort and `maxTurns`; its limits also hold for agents it starts. `--model`, and with `-p` also `--effort`, come before the agent's own, and `/model` still changes it. The status line shows the name. It is not saved with the conversation: name it again when you go on. `isolation` has no effect, and `!` commands are not limited.
 
 ## One prompt: `gambit -p`
 
@@ -49,7 +49,7 @@ Opening a folder for the first time asks whether to trust it; see `permissions-a
 - The run waits for background agents and goes on with their results.
 - `stream-json` prints `system` (init), `user`, `tool_use` and `tool_result` with `--verbose` (those of agents have `agent_id` and `agent`, its title), `stream_event` with partial messages, then `assistant` and `result`. `result` has `result`, `is_error`, `duration_ms`, `model`, `total_cost_usd` and `usage`. The last two are those of the whole run, with agents, workflows, searches, summaries and auto-review, but without what the conversation had cost before (`-c`, `--resume`).
 - The exit code is 0 when it worked, otherwise not 0.
-- `/agents`, `/auto-review`, `/compact`, `/context`, `/cost`, `/export`, `/goal`, `/hooks`, `/import` (only lists), `/lsp`, `/mcp`, `/memory`, `/permissions`, `/plugins`, `/recap`, `/rename`, `/review`, `/sandbox`, `/skill`, `/swarm`, `/team`, `/tree`, `/workflow`, own commands, `!command` and `# note` work here too.
+- `/agents`, `/auto-review`, `/compact`, `/context`, `/cost`, `/export`, `/goal`, `/hooks`, `/import` (only lists), `/lsp`, `/mcp`, `/memory`, `/permissions`, `/plugins`, `/recap`, `/rename`, `/review`, `/sandbox`, `/settings`, `/skill`, `/swarm`, `/team`, `/tree`, `/workflow`, own commands, `!command` and `# note` work here too.
 
 ## Installing and updating
 
@@ -112,6 +112,7 @@ Type `/` for the list. Commands written as files are in it too.
 | `/tasks` | Show agents and commands (`Ctrl+B`) |
 | `/permissions` | Show the permission rules that apply |
 | `/permissions allow\|ask\|deny <rule> [everywhere]` | Add a rule, for this project or for all. `/permissions remove <rule>` takes it away |
+| `/settings [name] [value]` | Everything the user can choose, with a model for each kind of agent. See the skill `gambit-config` |
 | `/auto-review [on\|off]`, `/approve` | Have a model judge risky calls first; allow the call it denied last once. See `permissions-and-hooks.md` |
 | `/mcp login <name>`, `/mcp logout <name>` | Sign in to an MCP server in the browser within three minutes, and out again |
 | `/agents`, `/hooks`, `/plugins`, `/mcp`, `/lsp`, `/sandbox` | Show what is set up. They change nothing |

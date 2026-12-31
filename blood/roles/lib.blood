@@ -42,6 +42,8 @@ pub struct Role {
     pub tools: Vec<str>,
     /// Limits within a tool, such as `Bash(git diff:*)`. Empty for none.
     pub rules: Vec<str> = [],
+    /// More such limits, of whoever starts it. They hold as well.
+    pub narrower: Vec<str> = [],
     /// Runs on this model instead of the one of whoever starts it.
     pub model: Option<str> = .None,
     pub effort: Option<str> = .None,
@@ -56,6 +58,17 @@ pub struct Role {
     pub scope: str = "built-in",
     /// What in the file cannot be honoured.
     pub notes: Vec<str> = [],
+}
+
+/// The model the user has chosen for agents of a kind.
+@derive(std.Eq, std.Show)
+pub struct ModelChoice {
+    pub role: str,
+    /// Empty for that of whoever starts them.
+    pub model: str,
+    pub effort: Option<str> = .None,
+    /// The only host a router may use.
+    pub host: Option<str> = .None,
 }
 
 /// Whether an entry such as `mcp__github` or `plugin__jira` stands for a tool.
@@ -223,8 +236,9 @@ fn read_entry(entry: str) -> (Vec<str>, str) {
 
 /// Works out the tools. What cannot be enforced as written takes access away instead of being
 /// ignored, so that a file never grants more than it says.
-fn read_tools(doc: gambit.files.Document, mut role: Role) {
-    let wanted = gambit.files.split_tools(doc.get("tools"))
+fn read_tools(doc: gambit.files.Document, mut role: Role) { set_tools(doc, gambit.files.split_tools(doc.get("tools")), mut role) }
+
+fn set_tools(doc: gambit.files.Document, wanted: Vec<str>, mut role: Role) {
     let has_all = wanted.is_empty() || wanted.contains("*")
     let has_limit = false
     let known_tools = listed(AGENT_TOOLS)
@@ -282,6 +296,32 @@ fn read_tools(doc: gambit.files.Document, mut role: Role) {
     let order = listed(AGENT_TOOLS)
     role.tools = order.filter { id => ids.contains(id) }
     role.tools.append_move(servers)
+}
+
+/// The role with only those of its tools that `wanted` names, written as in the file of an agent. None
+/// at all when it names none. Fails with what is wrong with a name.
+pub fn Role.only(role: Role, wanted: Vec<str>) -> Result<Role, str> {
+    let less = Role { tools: [], notes: [], ..role.clone() }
+    if wanted.is_empty() {
+        return .Ok(Role { rules: [], ..less })
+    }
+    // One by one, so that whoever asked hears which of them is not there.
+    for entry in wanted {
+        let one = Role { rules: [], ..less.clone() }
+        set_tools(gambit.files.parse(""), [entry.clone()], mut one)
+        if !one.notes.is_empty() {
+            return .Err(one.notes[0].clone())
+        }
+        if narrow(.Some(role.tools.clone()), one.tools).all({ tool => tool.starts_with("!") }) {
+            return .Err("The role ${role.name} does not have the tool ${entry}.")
+        }
+    }
+    let asked = Role { rules: [], ..less.clone() }
+    set_tools(gambit.files.parse(""), wanted, mut asked)
+    less.tools = narrow(.Some(role.tools.clone()), asked.tools)
+    // Both hold: what the role may do within a tool, and what was asked for.
+    less.narrower = asked.rules
+    .Ok(less)
 }
 
 /// Claude's short names mean nothing to other providers, so an agent with one keeps the model of

@@ -50,6 +50,7 @@ Type `/` for the list.
 | `/auto-review [on\|off]`, `/approve` | [Have a model judge calls](permissions.md#auto-review) before you are asked; allow the one it denied last |
 | `/sandbox` | Show whether commands run in a [sandbox](sandbox.md) |
 | **Setup** | |
+| `/settings [name] [value]` | [Everything you can choose](configuration.md#settings), with a model for each kind of agent |
 | `/connect [provider]`, `/model [id]`, `/themes` | Choose a [provider](configuration.md#providers), a [model](configuration.md#choosing-a-model) and how hard it thinks, the [colours](themes.md) |
 | `/cost`, `/cost limit` | Show what the conversation cost, or [set a limit](#costs) |
 | `/memory`, `/memory forget <name>` | Show saved [memories](#memory), or forget one |
@@ -312,7 +313,7 @@ The agent can load pages with `webFetch` and search with `webSearch`. Both ask f
 | `viewImage` | Open an [image](#images) and see it. Only for models that can see images |
 | `glob`, `grep` | Find files by name; search in them with a regular expression |
 | `lsp` | Ask a [language server](lsp.md) for definitions, uses and problems, when one is installed |
-| `edit`, `write`, `patchFile` | Replace exact text; write a whole file; apply a unified diff to one or more files |
+| `edit`, `write`, `patchFile` | Replace exact text, in several places of a file at once; write a whole file; apply a unified diff to one or more files |
 | `bash` | Run a command from the workspace folder. Stops after 10 minutes unless `timeoutMs` says otherwise; `background: true` returns at once. With `tty: true` as well, it runs in [a terminal of its own](#programs-that-ask-for-something) |
 | `writeStdin` | Type into such a program, and read what it has printed since |
 | `runScript` | Run a small Lua script that calls other tools |
@@ -329,5 +330,7 @@ The agent can load pages with `webFetch` and search with `webSearch`. Both ask f
 | `workflow` | Run a script that has many agents work |
 | `schedule` | Get a prompt later, or again and again. Only in the terminal UI |
 | `findTools`, `useTool` | Load and call tools that are only listed by name |
+
+When the model asks for several things in one step, commands, web pages, web searches, tools of MCP servers and agents run at the same time. Changes of files, commands that change git and questions to you come one after the other.
 
 Tools read and change files only inside the workspace, and never change what is in `.git`. When you start Gambit in a folder of a repository you trust, they [reach the rest of it](permissions.md#folders-inside-a-repository), too. A few tools, such as those for teams and for managing MCP servers, are only listed by name until the model needs them; see [Tools on demand](mcp.md#tools-on-demand).

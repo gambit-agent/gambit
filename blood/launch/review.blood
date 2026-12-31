@@ -33,12 +33,21 @@ pub fn start_review(ready: Ready, session: gambit.session.Session, argument: str
     if asked.fix && mode is .Plan {
         return .Say { text: "Plan mode is read-only, so /review fix cannot change files. Use /review to see the findings, or switch permission mode first.", is_error: true }
     }
-    match gambit.review.find_target(ready.agent.workspace.root, asked.target, ready.agent.git) {
+    match gambit.review.find_target(ready.agent.workspace.root, asked.target, ready.agent.git, ready.judge.store.trusted) {
         .Not { text, is_error } => .Say { text: text.clone(), is_error },
         .Ready { target, rules } => {
+            if asked.fix && target.pull is .Some(pull) && !pull.is_here {
+                let why = if pull.is_own {
+                    "/review fix needs the pull request to be checked out here, in the top folder of the repository and without uncommitted changes. Use for example gh pr checkout ${pull.number}, and then this again."
+                } else {
+                    "/review fix has commands run, and Gambit runs nothing of a pull request from a fork. Look at it first with /review #${pull.number}. If you trust it, check it out, for example with gh pr checkout ${pull.number}, and use /review fix without its number."
+                }
+                return .Say { text: why, is_error: true }
+            }
             let plan = gambit.review.Plan {
                 target: target.clone(), rules: rules.clone(), fix: asked.fix, show_all: asked.show_all, deep: asked.deep,
-                request: requests_in(session.records() ?? []), seen: gambit.agent.seen_findings(ready.data_dir, session.id),
+                // What was said here is rarely about someone else's change.
+                request: if target.pull.is_some() { "" } else { requests_in(session.records() ?? []) }, seen: gambit.agent.seen_findings(ready.data_dir, session.id),
             }
             let words = argument.trim()
             .Turn(TurnStart { prompt: if words.is_empty() { "/review" } else { "/review ${words}" }, hidden: .Some(plan.note()), review: .Some(plan) })

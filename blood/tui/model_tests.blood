@@ -132,7 +132,7 @@ test "a reason stands with its call, not as a reply of its own" {
     apply_msg(mut s, .TextDelta("Run the tests"))
     apply_msg(mut s, .ToolStart(Call { name: "bash", arguments: "{\"command\":\"npm test\"}", preamble: .Some("Run the tests") }))
     assert s.blocks.len() == 1
-    apply_msg(mut s, .ToolEnd { output: "exit_code: 0", status: .Completed })
+    apply_msg(mut s, .ToolEnd { id: "", output: "exit_code: 0", status: .Completed })
     assert screen(mut s, 60, 14).contains("+ 1 command")
 }
 
@@ -279,7 +279,7 @@ test "a command of the user shows its output" {
     let _ = enter(mut s, "! git status")
     assert s.jobs == [Job.Shell("git status")] && s.busy
     apply_msg(mut s, .ToolStart(Call { name: "bash", arguments: "{\"command\":\"git status\"}", own: true }))
-    apply_msg(mut s, .ToolEnd { output: "exit_code: 0\n\nstdout:\nall clean\n\nstderr: <empty>", status: .Completed })
+    apply_msg(mut s, .ToolEnd { id: "", output: "exit_code: 0\n\nstdout:\nall clean\n\nstderr: <empty>", status: .Completed })
     apply_msg(mut s, .TurnDone { context: 0, cost: 0.0, error: .None, interrupted: false })
     assert !s.busy && s.context == 1_100
     let text = screen(mut s, 60, 20)
@@ -449,13 +449,13 @@ test "a theme is tried on while choosing, and Escape goes back" {
     let _ = enter(mut s, "/themes")
     type_text(mut s, "drac")
     let _ = press(mut s, terminal.KEY_ENTER)
-    assert s.themes[s.theme].id == "dracula" && s.jobs == [Job.SetTheme("dracula")]
+    assert s.themes[s.theme].id == "dracula" && s.chores == [Chore.ChangeSetting { name: "theme", value: "dracula" }]
     assert theme_index(s.themes, "no-such-theme") == 0
     assert s.themes[theme_index(s.themes, "dark-blood")].name == "Dark Blood"
     let _ = enter(mut s, "/themes")
     type_text(mut s, "blood")
     let _ = press(mut s, terminal.KEY_ENTER)
-    assert s.themes[s.theme].id == "dark-blood" && s.jobs == [Job.SetTheme("dracula"), Job.SetTheme("dark-blood")]
+    assert s.themes[s.theme].id == "dark-blood" && s.chores.len() == 2 && s.chores[1] == Chore.ChangeSetting { name: "theme", value: "dark-blood" }
 }
 
 test "a saved conversation opens from the picker" {
@@ -516,7 +516,7 @@ test "letting go of a key does nothing" {
     let _ = handle_key(mut s, tui.KeyEvent { code: terminal.KEY_DOWN, kind: terminal.KEY_REPEAT })
     assert s.theme == 2
     let _ = tap(mut s, terminal.KEY_ENTER)
-    assert s.picker.is_none() && s.jobs == [Job.SetTheme("gambit-light")]
+    assert s.picker.is_none() && s.chores == [Chore.ChangeSetting { name: "theme", value: "gambit-light" }]
     // One Ctrl+C must not count as two and quit.
     let _ = handle_key(mut s, tui.KeyEvent { code: 'c', mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS })
     assert !(handle_key(mut s, tui.KeyEvent { code: 'c', mods: terminal.MOD_CTRL, kind: terminal.KEY_RELEASE }) is .Quit)
@@ -685,11 +685,11 @@ test "a script and its calls end one by one" {
     let s = state()
     apply_msg(mut s, .ToolStart { call: Call { name: "runScript", arguments: "{\"description\":\"count lines\",\"code\":\"local n = 1\\nreturn n\"}" } })
     apply_msg(mut s, .ToolStart { call: Call { name: "read", arguments: "{\"path\":\"a\"}" } })
-    apply_msg(mut s, .ToolEnd { output: "2 lines, read by the script", status: .Completed })
+    apply_msg(mut s, .ToolEnd { id: "", output: "2 lines, read by the script", status: .Completed })
     assert s.blocks[s.blocks.len() - 2].call is .Some(script) && script.status.is_none()
     let running = screen(mut s, 100, 30)
     assert running.contains("Running a script") && running.contains("count lines")
-    apply_msg(mut s, .ToolEnd { output: "7", status: .Completed })
+    apply_msg(mut s, .ToolEnd { id: "", output: "7", status: .Completed })
     assert s.blocks[s.blocks.len() - 2].call is .Some(ended) && ended.output == "7"
     assert screen(mut s, 100, 30).contains("1 read, 1 script")
     s.open_all = true
@@ -713,7 +713,7 @@ test "a plugin brings a theme, and mistakes in one are named" {
     let _ = enter(mut s, "/themes")
     type_text(mut s, "sea")
     let _ = press(mut s, terminal.KEY_ENTER)
-    assert s.look.colors[3] == 0x00CCFF && s.jobs == [Job.SetTheme("deep-sea")]
+    assert s.look.colors[3] == 0x00CCFF && s.chores == [Chore.ChangeSetting { name: "theme", value: "deep-sea" }]
 }
 
 test "an address pasted for a sign-in is not saved with what was typed" {
@@ -751,4 +751,32 @@ test "/mcp login runs beside the turn, and logout and listing go to the worker" 
     assert s.chores[s.chores.len() - 1] == Chore.McpCommand { argument: "login remote http://127.0.0.1:1/callback?code=1&state=s" }
     let _ = enter(mut s, "/mcp")
     assert s.jobs[s.jobs.len() - 1] == Job.ListServers
+}
+
+test "the effort shown is the one that is sent" {
+    let s = state()
+    s.effort = .Some("medium")
+    // Until the list is there, nothing is known about it.
+    assert screen(mut s, 150, 40).contains("deepseek-chat.medium")
+    let info = gambit.providers.ModelInfo { efforts: ["none", "low", "high", "max"], usual_effort: "high", ..model("deepseek/deepseek-chat", "DeepSeek", true) }
+    let other = gambit.providers.ModelInfo { id: "b/think", ..info.clone() }
+    apply_msg(mut s, .Models { provider: .OpenRouter, models: [info.clone(), other] })
+    assert screen(mut s, 150, 40).contains("deepseek-chat.low") && describe_model(s, info).contains("current, effort low")
+    let _ = enter(mut s, "/model deepseek/deepseek-chat")
+    assert s.picker_items[s.picker_index].id == "low"
+    let _ = press(mut s, terminal.KEY_ESCAPE)
+    // Another model starts with what is usual for it.
+    let _ = enter(mut s, "/model b/think")
+    assert s.picker_items[s.picker_index].id == "high"
+}
+
+test "calls that run at the same time each get their own result" {
+    let blocks: Vec<Block> = []
+    for id in ["1", "2", "3"] {
+        start_call(mut blocks, Call { id: id.clone(), name: "bash", arguments: "{}" })
+    }
+    assert end_call(mut blocks, "1", "first", .Completed).is_some() && end_call(mut blocks, "3", "third", .Failed).is_some()
+    assert blocks.map({ block => if block.call is .Some(call) { "${call.output}${call.status.is_some()}" } else { "" } }) == ["firsttrue", "false", "thirdtrue"]
+    // One that began without a name is the last that runs.
+    assert end_call(mut blocks, "", "second", .Completed).is_some() && end_call(mut blocks, "2", "again", .Completed).is_none()
 }

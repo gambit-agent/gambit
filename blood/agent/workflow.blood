@@ -50,6 +50,24 @@ struct HandOptions {
     effort: Option<str> = .None,
     worktree: Option<bool> = .None,
     schema: Option<std.json.Value> = .None,
+    tools: Option<std.json.Value> = .None,
+    maxTurns: Option<u64> = .None,
+}
+
+/// The names in the option `tools`. Lua has one kind of table, so an empty list comes as an object.
+fn names_in(tools: std.json.Value) -> Option<Vec<str>> {
+    if tools.is_object() && tools.len() == 0 {
+        return .Some([])
+    }
+    if !tools.is_array() {
+        return .None
+    }
+    let out: Vec<str> = []
+    for i in 0..tools.len() {
+        let one = tools.at_view(i) ?? return .None
+        out.push((one.as_str() ?? return .None).clone())
+    }
+    .Some(out)
 }
 
 /// An agent of a workflow.
@@ -98,12 +116,19 @@ layer Crew.OnBoard(board: view Board, number: u64, task: view Task, work: view F
         if wanted.schema is .Some(schema) && !(schema.get_view("type") is .Some(kind) && kind.as_str() == .Some("object")) {
             return .Err("the schema of an answer has to describe an object: { type = \"object\", properties = { ... } }")
         }
+        let only: Option<Vec<str>> = .None
+        if wanted.tools is .Some(tools) {
+            only = .Some(names_in(tools) ?? return .Err("tools has to be a list of names, such as { \"Read\", \"mcp__docs\" }, or {} for none"))
+        }
+        if wanted.maxTurns is .Some(turns) && turns == 0 {
+            return .Err("maxTurns has to be 1 or more")
+        }
         let label = gambit.files.shorten(gambit.files.one_line(wanted.label), MAX_TITLE)
         let args = AgentArgs {
             role: wanted.role.clone(), prompt: prompt.clone(), description: if label.is_empty() { .None } else { .Some(label) },
             isolation: if wanted.worktree ?? false { .Some(.worktree) } else { .None },
         }
-        let (hand, assigned) = prepare_with(plain, roles, [], args, false, task.id, work.width) catch {
+        let (hand, assigned) = prepare_with(plain, roles, [], args, false, task.id, work.width, only, wanted.maxTurns) catch {
             gambit.tools.ToolError { message } => return .Err(message.clone())
         }
         let config = assigned.config.clone()
@@ -228,24 +253,18 @@ fn carry_flow(board: Board, number: u64, task: Task, work: FlowWork) needs {
     let state = std.sync.Mutex.new(FlowState {})
     let plain = AgentConfig { agent_prompt: "", review_prompt: "", system_prompt: "", ..cfg.clone() }
     let roles = gambit.roles.custom(cfg.roles)
-    let cost: std.sync.Mutex<(u64, f64)> = std.sync.Mutex.new((0, 0.0))
+    let bill = std.sync.Mutex.new(Bill {})
     let shared: Option<Board> = .Some(board)
     let id = task.id.clone()
     // Limits of skills are among the bounds already.
     let active: Vec<gambit.tools.Active> = []
     let outcome = provide { Outside.Live(reach), Frontend.Agent(board, number, task, cfg.judge, home, origin_of(task, cfg)) } {
         let (store, name) = ("", "")
-        let outcome = provide { Caller.Tools(cfg, shared, active, offered, move id, cost, move store, move name), Crew.OnBoard(board, number, task, work, plain, roles, state) } { gambit.script.run_flow(work.script, work.args) }
-        // What its agents spent is in the books already. This is for the searches it made itself.
-        let spent = cost.with { mut sum => sum.1 }
-        if spent > 0.0 {
-            spend(cfg, shared, .Search, WORKFLOW, gambit.providers.Usage { cost: spent }, 0)
-        }
-        outcome
+        provide { Caller.Tools(cfg, shared, active, offered, move id, bill, move store, move name), Crew.OnBoard(board, number, task, work, plain, roles, state) } { gambit.script.run_flow(work.script, work.args) }
     }
     let tokens = tokens_of_hands(board, state)
     let ended = std.sync.Mutex.into_inner(move state)
-    let _ = std.sync.Mutex.into_inner(move cost)
+    let _ = std.sync.Mutex.into_inner(move bill)
     // A script that fails leaves nobody at work.
     for hand in ended.hands {
         if !hand.told {
@@ -253,7 +272,7 @@ fn carry_flow(board: Board, number: u64, task: Task, work: FlowWork) needs {
         }
     }
     let (output, error) = flow_answer(outcome, ended, tokens)
-    board.finish(number, if outcome.ok { .Completed } else { .Failed }, output, error, std.sys.Clock.now())
+    board.finish(number, if outcome.ok { .Completed } else { .Failed }, output, cfg.why_failed(error), std.sys.Clock.now())
 }
 
 /// What a workflow came to: the text, and what went wrong.

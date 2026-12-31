@@ -47,7 +47,7 @@ The parser can report a specific code such as `unclosed_delimiter` or fall back 
 | `region_escape_loop_control` | a slice carried out of a loop by `break` or `continue`, or a `break` / `continue` inside a closure or inline closure trying to leave an enclosing loop | carry an owned value, or move the `break` / `continue` out of the closure |
 | `worker_violation` | a thread worker takes or returns something that cannot cross a thread | pass scalars or owned values |
 | `totality_violation` | a `requires`, `ensures` or `where` rule calls a function the compiler cannot show always returns | keep the helper pure and bounded: no recursion, closures, failing or mutating calls, or loops other than `for x in xs` and `for i in a..b` |
-| `contract_violation_static` | a trivially broken unsigned `requires` literal/widening bound, a disjoint unsigned `where` range, or a `mut`/`move` use inside a contract clause | fix the law or the call |
+| `contract_violation_static` | a trivially broken unsigned `requires` literal/widening bound, a disjoint integer `where` range, or a `mut`/`move` use inside a contract clause | fix the law or the call |
 | `loop_arity_mismatch` | `continue(..)` passes a different number of state values than the loop holds | pass every state value, in order |
 | `loop_break_type_mismatch` | `break` values of different types in one loop | make every `break` one type |
 | `for_break_value_without_else` | a `for` yields a value on `break` but has no `else` | add `else`, or bare `break` |

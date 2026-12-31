@@ -1,0 +1,103 @@
+/// The built-in instructions for someone who does not have every tool. A model that reads about a
+/// tool believes that it has it, and an agent sends what it was told with every request.
+namespace gambit.prompt
+
+/// Parts that are only about certain tools, by how their first line starts, with the names of the tools.
+/// One is left out when none of them is there. `mcp__` stands for any tool of a server.
+const PARTS: [(str, str); 14] = [
+    ("**File I/O**", "read viewImage glob grep edit write patchFile"),
+    ("**Shell**", "bash"),
+    ("**Scripts**", "runScript"),
+    ("**Todo list**", "updateTodos"),
+    ("**Web**", "webFetch webSearch"),
+    ("**Agent Skills**", "activateSkill"),
+    ("**Working on several jobs**", "spawnAgent runAgents runForEach"),
+    ("**Delegation**", "spawnAgent runAgents runForEach startTeam sendMessage waitForTasks listTasks readTaskOutput cancelTask"),
+    ("**Memory**", "writeMemory deleteMemory"),
+    ("**MCP (Model Context Protocol)**", "findTools useTool mcp__"),
+    ("## Editing guidelines", "edit write patchFile bash"),
+    // Single lines, not parts with a heading.
+    ("- Servers, their resources and their prompts", "findTools"),
+    ("- Use `edit` for small exact replacements", "edit write patchFile"),
+    ("- Use `spawnAgent` to parallelize", "spawnAgent"),
+]
+
+fn has_any(tools: Vec<str>, wanted: str) -> bool {
+    for name in wanted.split(" ") {
+        if tools.any({ tool => tool == name || (name.ends_with("__") && tool.starts_with(name)) }) {
+            return true
+        }
+    }
+    false
+}
+
+/// How the parts start that say nothing about `tools`.
+fn unwanted(tools: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for (start, wanted) in PARTS {
+        if !has_any(tools, wanted) {
+            out.push(start.clone())
+        }
+    }
+    out
+}
+
+/// Whether a line such as "- `listTasks` / `getTaskStatus` — what they do" is only about other tools.
+fn is_about_others(line: str, tools: Vec<str>) -> bool {
+    if !line.starts_with("- `") {
+        return false
+    }
+    let end = line.find(" — ") ?? return false
+    let at: u64 = 3
+    loop {
+        let close = line.find_from("`", at) ?? return true
+        if close >= end {
+            return true
+        }
+        for tool in tools {
+            if tool.len() == close - at && line[at..close] == tool {
+                return false
+            }
+        }
+        at = (line.find_from("`", close + 1) ?? return true) + 1
+        if at >= end {
+            return true
+        }
+    }
+}
+
+/// `text` without what its built-in instructions say about tools that are not among `tools`. What the
+/// workspace added stays as it is, and so do instructions of its own. A thousand agents can begin at
+/// once, so this looks at every line only once.
+pub fn fit(text: str, tools: Vec<str>) -> str {
+    let own = BUILTIN.trim()
+    if !text.starts_with(own) {
+        return text.clone()
+    }
+    let gone = unwanted(tools)
+    let out = ""
+    let (in_section, in_part, was_empty) = (true, true, false)
+    let at: u64 = 0
+    while at < own.len() {
+        let end = own.find_from("\n", at) ?? own.len()
+        let line = own[at..end]
+        at = end + 1
+        let is_section = line.starts_with("## ")
+        let is_part = line.starts_with("**") && line.ends_with("**")
+        // All that can be left out starts with one of these.
+        let is_wanted = !((is_section || is_part || line.starts_with("- ")) && (gone.any({ start => line.starts_with(start) }) || is_about_others(line, tools)))
+        if is_section {
+            in_section = is_wanted
+            in_part = true
+        } else if is_part {
+            in_part = is_wanted
+        }
+        if !is_wanted || !in_section || !in_part || (line.is_empty() && was_empty) {
+            continue
+        }
+        was_empty = line.is_empty()
+        out.push(line)
+        out.push("\n")
+    }
+    "${out.trim()}${text[own.len()..]}"
+}
