@@ -966,6 +966,8 @@ pub fn run_prompt(
         tell_answer(cfg, "step", plan.model, answer, std.perf.now_ns() - asked)
         let turn = match answer {
             .Ok(turn) => turn,
+            // The answer is there already, so whoever is not reached has nothing to add to it.
+            .Err(_) if was_told => gambit.providers.Turn { message: gambit.providers.assistant_message(.Some("Done."), []), usage: gambit.providers.Usage {}, finish_reason: .None, model: .None, reasoning: "" },
             .Err(problem) => {
                 error = .Some(problem.text())
                 failure = .Provider(problem.clone())
@@ -977,7 +979,9 @@ pub fn run_prompt(
         }
         usage = gambit.providers.usage_add(usage, turn.usage)
         last_cost = turn.usage.cost
-        context_tokens = turn.usage.total_tokens
+        if turn.usage.total_tokens > 0 {
+            context_tokens = turn.usage.total_tokens
+        }
         spend(cfg, board, if cfg.side { .Side } else if cfg.me.is_empty() { .Conversation } else { .Agent }, plan.model, turn.usage, context_tokens, turn.host)
         let said = (turn.message.content ?? "").clone()
         // A stopped stream may hold half a tool call, so only its text is kept.
@@ -985,13 +989,13 @@ pub fn run_prompt(
         let handed = std.mem.take(mut delivered)
         // Not when something else came after the question.
         let was_asked = !messages.is_empty() && messages[messages.len() - 1].content == .Some(MORE)
-        let is_over = ((handed.is_some() && was_asked) || was_told) && calls.is_empty() && is_nothing(said)
+        // Nor when it answers a message that came after the notice.
+        let is_last = was_told && !messages.is_empty() && (messages[messages.len() - 1].content ?? "") == told_text
+        let is_over = ((handed.is_some() && was_asked) || is_last) && calls.is_empty() && is_nothing(said)
         if was_told {
             if is_over {
-                // The notice goes as well, unless something came after it.
-                if (messages[messages.len() - 1].content ?? "") == told_text {
-                    messages.truncate(messages.len() - 1)
-                }
+                // The notice goes as well.
+                messages.truncate(messages.len() - 1)
                 said = if answers.is_empty() { "" } else { answers[answers.len() - 1].clone() }
             } else {
                 Frontend.show(Event.Heard { letter: Letter.Hook { text: told_text.clone() } })

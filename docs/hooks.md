@@ -75,7 +75,7 @@ Format each file after a change:
 | `SessionStart` | Before the first message of a conversation | `startup`, `resume` or `clear` | Add context |
 | `UserPromptSubmit` | You send a message, also while Gambit works | | Hold it back, add context |
 | `PreToolUse` | Before a tool call, ahead of permission prompts. Hooks for `Bash` also hear what is typed into a [running program](guide.md#programs-that-ask-for-something): `command` is then the whole line, and `text` what is new | The tool | Block, ask, allow, change the arguments, add context |
-| `PostToolUse` | After a call that worked, including a command that ended with an error; its result starts with `exit_code`, except in scripts. For a command that goes on in the background it runs once, when it does, and not for what the command prints later | The tool | Replace the result, add context |
+| `PostToolUse` | After a call that worked, including a command that ended with an error; its result starts with `exit_code`, except in scripts. For a command that goes on in the background it runs once, when it does, with a task ID instead, and not for what the command prints later | The tool | Replace the result, add context |
 | `PostToolUseFailure` | After a call that failed. Not for refused calls | The tool | Replace the result, add context |
 | `PreModel` | Before each request to the model | The model | Stop it, choose another model or effort, add context |
 | `PostModel` | After each request, also a failed one | The model | Nothing |

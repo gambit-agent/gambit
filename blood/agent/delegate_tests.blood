@@ -256,12 +256,15 @@ test "commands keep their own clocks, and detach only while still running" {
 }
 
 /// Says that it waits for `build`, and then "Done.", or waits when it is told that the command still runs.
-layer Model.Hasty(seen: view std.sync.Mutex<Vec<str>>, waits: bool): Model {
+layer Model.Hasty(seen: view std.sync.Mutex<Vec<str>>, waits: bool, fails: bool): Model {
     fn step(request: gambit.providers.ChatRequest, shown: bool) -> gambit.providers.Turn fails { gambit.providers.ChatError } {
         let last = (request.messages[request.messages.len() - 1].content ?? "").clone()
         let step = seen.with { mut all =>
             all.push(last.clone())
             all.len()
+        }
+        if step == 2 && fails {
+            fail gambit.providers.ChatError.Http { detail: "the connection is gone" }
         }
         let calls: Vec<gambit.providers.ToolCall> = if step == 2 && waits {
             [gambit.providers.ToolCall { id: "1", kind: "function", function: gambit.providers.FunctionCall { name: "waitForTasks", arguments: "{\"taskIds\":[\"build\"],\"timeoutMs\":1}" } }]
@@ -276,7 +279,7 @@ layer Model.Hasty(seen: view std.sync.Mutex<Vec<str>>, waits: bool): Model {
 
 /// Runs a prompt while `build` runs, which moved to the background by itself or not. Answers with
 /// the text of the run and what the model was told.
-priv fn hasty(cfg: AgentConfig, moved: bool, waits: bool) -> (str, Vec<str>) needs { Frontend, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+priv fn hasty(cfg: AgentConfig, moved: bool, waits: bool, fails: bool = false) -> (str, Vec<str>) needs { Frontend, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
     let seen: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new([])
     let text = ""
     let ran = with_board({ board =>
@@ -284,8 +287,10 @@ priv fn hasty(cfg: AgentConfig, moved: bool, waits: bool) -> (str, Vec<str>) nee
         if moved {
             assert (board.background_shell("build") ?? .None).is_some()
         }
-        provide { Outside.Nothing, Model.Hasty(seen, waits) } {
-            text = run_prompt(cfg, .Some(board), [], "go").text
+        provide { Outside.Nothing, Model.Hasty(seen, waits, fails) } {
+            let outcome = run_prompt(cfg, .Some(board), [], "go")
+            assert outcome.error.is_none()
+            text = outcome.text.clone()
             // Told once, also by a later turn.
             assert seen.with({ mut all => all.len() }) == 1 || board.left_running(cfg).is_empty()
         }
@@ -341,6 +346,9 @@ test "a run that ends is told once of a command it would not hear from" {
             let (text, seen) = hasty(cfg, true, true)
             assert text == "The answer.\n\nIt is built." && seen.len() == 3
         }
+        // The answer was there before the question, so it does not matter that this one failed.
+        let (kept, asked) = hasty(run, true, false, true)
+        assert kept == "The answer." && asked.len() == 2
         // The conversation hears from it later, and what was started in the background is meant to go on.
         assert hasty(lead(), true, false).1.len() == 1 && hasty(run, false, false).1.len() == 1
         // Nothing may cost a run the answer it has.
