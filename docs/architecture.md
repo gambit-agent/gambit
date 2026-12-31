@@ -57,7 +57,7 @@ network.
 | `gambit.memory` | Saved memories, and how the model is told | |
 | `gambit.script` | Scripts of the model that call tools | `lua` |
 | `gambit.skills` | Installed and built-in skills and their instructions | `html` |
-| `gambit.pack` | Puts the built-in skills into the source. Only for working on Gambit | |
+| `gambit.pack` | Puts the built-in skills and the schemas of the tools into the source. Only for working on Gambit | |
 | `gambit.prompt` | System prompt: built-in text, workspace, project docs, environment. `fit` leaves out what is about tools someone does not have | |
 | `gambit.mentions` | `@file` in a message: suggesting and attaching | `walk`, `fuzzy` |
 | `gambit.permissions` | Modes, rules, trust, reading shell commands | `walk` globs |
