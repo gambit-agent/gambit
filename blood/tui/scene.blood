@@ -58,6 +58,8 @@ pub struct Scene {
     clear_for: Option<Area> = .None,
     light: Vec<f32>,
     depth: Vec<f32>,
+    /// The point that is seen at each dot, by its number. Good where there is a depth.
+    seen: Vec<u32>,
     stars: Vec<Star>,
     points: Vec<SurfacePoint>,
     /// Height of the piece, in dots.
@@ -96,6 +98,7 @@ pub fn Scene.new(columns: u64, rows: u64, piece: ChessPiece, is_rough: bool = fa
         clear: Vec.filled<f32>(columns * rows, 0.0),
         light: Vec.filled<f32>(dots, 0.0),
         depth: Vec.filled<f32>(dots, NOTHING),
+        seen: Vec.filled<u32>(dots, 0),
         stars,
         points: if fits && !is_rough { piece_points(piece, 0.8 / size) } else { [] },
         size,
@@ -121,12 +124,12 @@ fn clearance(text: Area, x: u64, y: u64) -> f32 {
     smooth_step(std.f32.sqrt(across * across + down * down) - 0.12)
 }
 
-fn power(base: f32, exponent: u64) -> f32 {
-    let out: f32 = 1.0
-    for _ in 0..exponent {
-        out *= base
-    }
-    out
+/// `base` to the power of 26.
+fn sharpened(base: f32) -> f32 {
+    let two = base * base
+    let four = two * two
+    let eight = four * four
+    eight * eight * eight * two
 }
 
 fn draw_piece(mut s: Scene, seconds: f32) {
@@ -153,9 +156,9 @@ fn draw_piece(mut s: Scene, seconds: f32) {
     // Halfway between the light and the viewer, which is where it shines.
     let half = std.f32.sqrt(lx * lx + ly * ly + (lz + 1.0) * (lz + 1.0))
     let centre_y = height.to_f32() * 0.5
-    for p in s.points {
-        let facing = p.nx * zx + p.ny * zy + p.nz * zz
-        if facing <= 0.0 {
+    for i in 0..s.points.len() {
+        let p = s.points[i]
+        if p.nx * zx + p.ny * zy + p.nz * zz <= 0.0 {
             continue
         }
         let x = std.f32.round(s.centre_x + (p.x * xx + p.y * xy + p.z * xz) * s.size)
@@ -165,15 +168,24 @@ fn draw_piece(mut s: Scene, seconds: f32) {
         }
         let at = y.to_u64() * width + x.to_u64()
         let near = p.x * zx + p.y * zy + p.z * zz
-        if near <= s.depth[at] {
+        if near > s.depth[at] {
+            s.depth[at] = near
+            s.seen[at] = i.to_u32()
+        }
+    }
+    // Most points are behind others, so the light is only worked out for those that are seen.
+    for at in 0..s.depth.len() {
+        if s.depth[at] == NOTHING {
             continue
         }
-        s.depth[at] = near
+        let p = s.points[s.seen[at].to_u64()]
+        let facing = p.nx * zx + p.ny * zy + p.nz * zz
         let nx = p.nx * xx + p.ny * xy + p.nz * xz
         let ny = p.nx * yx + p.ny * yy + p.nz * yz
         let diffuse = std.num.max(0.0, nx * lx + ny * ly + facing * lz)
-        let shine = power(std.num.max(0.0, (nx * lx + ny * ly + facing * (lz + 1.0)) / half), 26)
-        s.light[at] = std.num.min(1.0, 0.05 + diffuse * diffuse * 0.42 + shine * 0.75 + power(1.0 - facing, 3) * 0.16)
+        let shine = sharpened(std.num.max(0.0, (nx * lx + ny * ly + facing * (lz + 1.0)) / half))
+        let edge = 1.0 - facing
+        s.light[at] = std.num.min(1.0, 0.05 + diffuse * diffuse * 0.42 + shine * 0.75 + edge * edge * edge * 0.16)
     }
 }
 
