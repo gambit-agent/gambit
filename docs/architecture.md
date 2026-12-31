@@ -98,12 +98,15 @@ fast, and those that run at the start. These are put next to each other, so that
 of code for the first screen and not 9. All others are made small. The program does the same either way,
 and a plain `blood build gambit.app.main` works as ever.
 
+The helper takes the clang on `PATH`, and on Windows also one that LLVM or Visual Studio has installed
+elsewhere, as Blood does. If it finds none, or you want another one, set `GAMBIT_CLANG` to its path.
+
 A list that is out of date only costs speed: a function it does not name is small. Make it again after
 larger changes, best before a release. `llvm-profdata` has to be as new as the clang that Blood uses.
 
 ```sh
 blood build gambit.tune.main --release -o out/tune-clang
-export GAMBIT_CLANG=clang GAMBIT_DATA_HOME=/tmp/throwaway
+export GAMBIT_DATA_HOME=/tmp/throwaway
 BLOOD_CC=$PWD/out/tune-clang blood build gambit.app.main --release --pgo generate=/tmp/runs -o out/counting
 LLVM_PROFILE_FILE=/tmp/runs/first-%p.profraw out/counting    # in a new folder: only quit
 LLVM_PROFILE_FILE=/tmp/runs/start-%p.profraw out/counting    # in a trusted folder: only quit
