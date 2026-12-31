@@ -43,7 +43,7 @@ In Git Bash on Windows, a prompt that begins with `/` can turn into a path such 
 
 ## Commands that take long
 
-After 2 minutes, or up to 10 when the model asks for that, a command [goes on in the background](guide.md#several-jobs-at-once). The run does not wait for it, unlike for agents: when the model is done, it ends, and the command with it. If a command that the model had wanted to wait for still runs then, the model is told once and can wait for the result, unless the run has less than a minute or no more than one step left, or its money is used up. Commands in the scripts of the model never go on in the background: they end after 10 minutes.
+After 2 minutes, or up to 10 when the model asks for that, a command [goes on in the background](guide.md#several-jobs-at-once). The run does not wait for it, unlike for agents: when the model is done, it ends, and the command with it. If a command that the model had wanted to wait for still runs then, the model is told once and can wait for the result, unless the run has less than a minute or no more than one step left, or its money is used up. Commands in the scripts of the model never go on in the background: they end after 10 minutes, unless the script sets another `timeoutMs`.
 
 ## What a run has cost
 
