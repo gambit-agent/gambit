@@ -265,7 +265,7 @@ At the limit, everything waits before its next request, background agents includ
 
 **Give Gambit an image** with `Ctrl+V`, or drop the file on the terminal. With `-p` it is `--image PATH`. `Ctrl+Y` shows attached images larger.
 
-**Gambit can open images itself** with the tool `viewImage`: "look at `docs/logo.png` and describe it". Outside of your project, such as in `/tmp`, it [asks first](permissions.md#images-outside-of-the-folder), except in Auto. It also sees the images that tools of [MCP servers](mcp.md#results) answer with, such as screenshots. Both need a model that can see images.
+**Gambit can open images itself** with the tool `viewImage`: "look at `docs/logo.png` and describe it". Outside of your project, such as in `/tmp`, it [asks first](permissions.md#images-outside-of-the-folder), except in Auto where commands are free. It also sees the images that tools of [MCP servers](mcp.md#results) answer with, such as screenshots. Both need a model that can see images.
 
 PNG, JPEG, GIF, WebP and BMP work, up to 20 MB each. AVIF cannot be read yet, so convert it first.
 
