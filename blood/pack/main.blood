@@ -1,11 +1,15 @@
 /// Writes `blood/skills/texts.blood` from the files in `.agents/skills`, because a Blood program
-/// cannot take in files when it is built. Run it from the top folder after changing one of them:
+/// cannot take in files when it is built, and the schemas of the tools of `gambit.tools` and
+/// `gambit.agent` into their `schemas.blood`, because made from the types they cost every agent
+/// time and memory. Run it from the top folder after changing a skill or the arguments of a tool:
 ///
 ///     blood run gambit.pack.main
 namespace gambit.pack
 
 const SOURCE: str = ".agents/skills"
 const TARGET: str = "blood/skills/texts.blood"
+const TOOLS_TARGET: str = "blood/tools/schemas.blood"
+const AGENT_TARGET: str = "blood/agent/schemas.blood"
 
 /// One more `#` than any quote in the text is followed by, so that nothing in it ends it.
 fn fence(text: str) -> str {
@@ -33,6 +37,25 @@ fn source_of(folder: str) -> str needs { std.sys.Fs } fails { std.NotFound } {
     out
 }
 
+/// The schemas of a package as source code: one text for each, by what it is kept under.
+fn schemas_source(package: str, schemas: Vec<(str, str)>) -> str {
+    let out = "/// The schemas of the arguments of the tools. Written by `gambit.pack` from the types: change those.\nnamespace ${package}\n\n"
+    out.push("/// The schema of the arguments of a tool, by its name. Empty when none is written down.\n")
+    out.push("fn kept_schema(tool: str) -> str {\n    match tool {\n")
+    let written: Vec<str> = []
+    for (key, schema) in schemas {
+        // Two tools of one type: the second one is found by the first.
+        if written.contains(key) {
+            continue
+        }
+        written.push(key.clone())
+        let marks = fence(schema)
+        out.push("        \"${key}\" => r${marks}\"${schema}\"${marks},\n")
+    }
+    out.push("        _ => \"\",\n    }\n}\n")
+    out
+}
+
 pub fn main() -> u8 {
     provide { std.sys.Host } {
         let text = source_of(SOURCE) catch {
@@ -41,13 +64,20 @@ pub fn main() -> u8 {
                 return 1
             }
         }
-        gambit.files.save(TARGET, text) catch {
-            std.sys.IoError { kind, .. } => {
-                std.sys.Stdio.eprintln("Could not write ${TARGET}: ${std.text.show(kind)}")
-                return 1
+        let files: Vec<(str, str)> = [
+            (TARGET.clone(), text),
+            (TOOLS_TARGET.clone(), schemas_source("gambit.tools", gambit.tools.made_schemas())),
+            (AGENT_TARGET.clone(), schemas_source("gambit.agent", gambit.agent.made_schemas())),
+        ]
+        for (path, content) in files {
+            gambit.files.save(path, content) catch {
+                std.sys.IoError { kind, .. } => {
+                    std.sys.Stdio.eprintln("Could not write ${path}: ${std.text.show(kind)}")
+                    return 1
+                }
             }
+            std.sys.Stdio.eprintln("Wrote ${path}.")
         }
-        std.sys.Stdio.eprintln("Wrote ${TARGET}.")
         0
     }
 }

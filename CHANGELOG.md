@@ -12,6 +12,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **The terminal UI rests when nothing happens.** It only draws what has changed, so a long conversation that is open takes almost no processor time. The picture on the start screen stands still a minute after the last key, and while another window is active.
 - Long answers, scrolling, the viewer of changes and conversations in which many files are changed take much less processor time.
 - `read` gets the first lines of a very large file without reading the rest, and `--continue` finds the last conversation without reading all of them.
+- **Many agents at once take far less of the computer.** A workflow with a thousand agents needs 1.5 seconds of processor time where it needed 5, three thousand need 5.4 seconds instead of 17.7, and a team of ten thousand agents 58 seconds instead of 108, all measured on the same computer. An agent sleeps until its answer is complete and is woken only for what is meant for it, and agents no longer each make again what all of them share: the tools, the built-in skills, the settings and your environment.
+- **Agents take less memory**: a thousand of them 63 MB instead of 84, and three thousand 164 MB instead of 233.
+- The state of a task is saved without waiting for the disk, which was most of what saving cost with many agents. After a power cut the last step of a task can be missing; its file is always whole. Settings, keys, plans and memories are saved as before.
 
 ### Fixed
 - Calls of the tools of an MCP server on your computer took 25 ms longer than they should, and so did questions to language servers.
