@@ -89,15 +89,6 @@ fn prepare_ui(mut ready: gambit.launch.Ready, session: gambit.session.Session, m
 }
 
 /// The date and time in the header. Read once a second.
-fn read_clock(mut s: AppState, now: u64) needs { std.sys.Clock } {
-    if !s.clock.is_empty() && now / 1_000_000_000 == s.now / 1_000_000_000 {
-        return
-    }
-    let (date, time) = local_time(std.sys.Clock.wall())
-    s.clock = date
-    s.time = time
-}
-
 /// A folder as the header shows it: from the home folder when it is inside.
 fn place_text(root: str) -> str needs { std.sys.Env } {
     let .Some(home) = gambit.paths.home_dir() else { return root.clone() }
@@ -214,7 +205,7 @@ fn run_tui(options: Options) -> u8 needs {
         open_connect(mut state, "")
     }
 
-    let run_config = tui.RunConfig { title: "Gambit", tick_ms: 100 }
+    let run_config = tui.RunConfig { title: "Gambit" }
     let caps = apply_choice(with_colors(terminal.caps_from_env(), std.os.target()), ready.image_protocol)
     let (clipboard, mux) = (clipboard_of(caps), caps.mux)
     state.is_remote = caps.remote
@@ -261,6 +252,8 @@ fn run_tui(options: Options) -> u8 needs {
     let outer = gambit.agent.Outer { mcp, lsp }
     let board = gambit.agent.Board { state: state_of_board, queue, changed, trees, tally, news, asks, outer }
     pass_on(mut state, controls, request_sink, answer_sink, chore_sink, lookup_sink, wish_sink, board, side_base, side_request_sink)
+    let pace = Pace.new()
+    let nudges = std.sync.Channel.new<u64>(0)
     // Outlives the scope: a cancelled worker may still use it until the scope has ended.
     let waker = wake.waker()
     let own = gambit.update.Installation.find("")
@@ -288,22 +281,37 @@ fn run_tui(options: Options) -> u8 needs {
                 keep_current(wishes, inbox_sink, waker, own, ready.data_dir)
             }
         }
+        let pacemaker = fork { keep_pace(pace, nudges, inbox_sink, waker) }
         rc = run_screen(sharp, mut rt, mut state, run_config, wake, inbox,
             { mut s, mut v => {
                 read_clock(mut s, v.now())
                 look_at_board(mut s, board)
                 pass_on(mut s, controls, request_sink, answer_sink, chore_sink, lookup_sink, wish_sink, board, side_base, side_request_sink)
                 draw(mut s, mut v)
+                pace.set(nudges, next_frame(s))
             } },
             { mut s, move msg => {
+                // What is said now is said at this time, however long nothing was drawn.
+                let now = std.sys.Clock.now()
+                read_clock(mut s, now)
+                // What the user does is drawn at once.
+                let is_urgent = msg is .Tick | .Click { .. }
                 apply_msg(mut s, move msg)
                 if std.mem.take(mut s.handed_over) is .Some(text) {
                     hand_over(text, mux)
                 }
                 pass_on(mut s, controls, request_sink, answer_sink, chore_sink, lookup_sink, wish_sink, board, side_base, side_request_sink)
-                if is_done_connecting(s) { tui.Action.Quit } else { tui.Action.Redraw }
+                if is_done_connecting(s) {
+                    tui.Action.Quit
+                } else if !is_urgent && drawn_later(s, now) is .Some(time) {
+                    pace.set(nudges, time)
+                    tui.Action.None
+                } else {
+                    tui.Action.Redraw
+                }
             } },
             { mut s, ev, bytes => {
+                read_clock(mut s, std.sys.Clock.now())
                 let action = handle_event(mut s, ev, bytes, std.sys.Clock.now())
                 pass_on(mut s, controls, request_sink, answer_sink, chore_sink, lookup_sink, wish_sink, board, side_base, side_request_sink)
                 if is_done_connecting(s) { tui.Action.Quit } else { action }
@@ -324,6 +332,7 @@ fn run_tui(options: Options) -> u8 needs {
         std.sync.Channel.close(lookups)
         std.sync.Channel.close(wishes)
         std.sync.Channel.close(side_requests)
+        std.sync.Channel.close(nudges)
         std.sync.Channel.close(queue)
         changed.ring()
         std.sync.Channel.close(news)
@@ -341,6 +350,7 @@ fn run_tui(options: Options) -> u8 needs {
         std.tasks.Task.cancel(move watcher)
         std.tasks.Task.cancel(move clerk)
         std.tasks.Task.cancel(move sides)
+        std.tasks.Task.cancel(move pacemaker)
     }
     // The terminal is the user's again, and nobody works any more.
     if take_begun(controls) {
@@ -357,6 +367,7 @@ fn run_tui(options: Options) -> u8 needs {
     let _ = std.sync.Channel.into_vec<Chore>(move lookups)
     let _ = std.sync.Channel.into_vec<Chore>(move wishes)
     let _ = std.sync.Channel.into_vec<SideRequest>(move side_requests)
+    let _ = std.sync.Channel.into_vec<u64>(move nudges)
     let _ = std.sync.Channel.into_vec<u64>(move queue)
     let _ = std.sync.Mutex.into_inner(move state_of_board)
     let _ = std.sync.Mutex.into_inner(move review_state)
