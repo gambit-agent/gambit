@@ -1225,12 +1225,22 @@ fn Board.ask(board: Board, number: u64, move ask: Ask) -> Option<Response> {
     if early is .Some(response) {
         return .Some(response.clone())
     }
+    board.await_answer(number, ticket, stops, seen)
+}
+
+/// Waits for the answer to a call of the agent `number`. `stops_then` was read before the agent was last
+/// seen not to be stopped, and `count_then`, the count of the ticket, before the call was handed in.
+fn Board.await_answer(board: Board, number: u64, ticket: u64, stops_then: u64, count_then: u64) -> Option<Response> {
+    let (stops, seen) = (stops_then, count_then)
     loop {
         // It waits for two things, and both ring for its ticket after they can be seen: `answer`
-        // rings for the ticket alone, and whatever stops the agent or takes it off the board rings
-        // for every number (`stop`, `drop_side`, `add_side`) and calls `note_stop`. The count was
-        // read before both were looked at, so a ring in between ends the wait at once.
-        board.changed.wait_one_since(ticket, seen, LONG_WAIT_NS)
+        // rings for the ticket alone, and whatever stops the agent or takes it off the board calls
+        // `note_stop` and then rings for every number (`stop`, `drop_side`, `add_side`). An answer
+        // comes after `seen` was read. A stop may have come before that, and its ring is counted in
+        // `seen` then: but so it has changed `stops`, and there is no wait.
+        if board.changed.stops() == stops {
+            board.changed.wait_one_since(ticket, seen, LONG_WAIT_NS)
+        }
         seen = board.changed.count_one(ticket)
         let now = board.changed.stops()
         if now != stops {
