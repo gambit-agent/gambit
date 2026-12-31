@@ -465,13 +465,16 @@ fn carry_out(board: Board, number: u64) needs {
     }
     match move work {
         .Agent(assigned) => run_locked(board, number, task, move assigned, std.mem.replace(mut found.commons, Commons { guide: "", variables: [], env: [] })),
-        .Command { workspace, command, .. } => {
+        .Command { workspace, command, data_dir } => {
             // What was started in the background may be a server.
             let is_counted = !task.background && !task.started_by.is_empty()
             if is_counted {
                 board.take_core({ => board.is_stopped(number) }, .Some(number))
             }
             let free_at = std.perf.now_ns() + LONGEST_WAIT_MS * 1_000_000
+            let folder = output_folder(data_dir, task.session)
+            let path = gambit.paths.join(folder, "${task.id}.txt")
+            let log = Capture { fd: .None, pending: std.bytes.Bytes.new() }
             let outcome = if command.tty {
                 try gambit.tools.run_tty_command(
                     workspace,
@@ -488,12 +491,17 @@ fn carry_out(board: Board, number: u64) needs {
                         board.free_core(number)
                     }
                     board.is_stopped(number)
-                }, { bytes => board.add_output(number, bytes) })
+                }, { bytes =>
+                    board.add_output(number, bytes)
+                    log.add(folder, path, bytes)
+                }, true)
             }
+            let notice = Capture.finish(move log, path)
             match outcome {
                 .Ok((text, code)) => {
                     let error = if code == 0 { "" } else { "it exited with code ${code}" }
-                    board.finish(number, if code == 0 { .Completed } else { .Failed }, text, error, std.sys.Clock.now())
+                    let result = if notice.is_empty() { text } else { preview_command(text, notice) }
+                    board.finish(number, if code == 0 { .Completed } else { .Failed }, result, error, std.sys.Clock.now())
                 }
                 .Err(error) => board.finish(number, .Failed, error.message, error.message, std.sys.Clock.now()),
             }

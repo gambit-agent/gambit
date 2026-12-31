@@ -93,7 +93,7 @@ fn PageReader.feed(mut reader: PageReader, chunk: [u8]) {
 }
 
 /// The page of the file at `path`. Fails like `Fs.read_text`.
-fn read_page(path: str, from: u64, until: u64, size: u64 = CHUNK) -> FilePage needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+fn read_page(path: str, from: u64, until: u64, size: u64 = CHUNK, wrap: bool = false) -> FilePage needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
     let fd = std.sys.Fs.open(path, .Read)?
     defer std.sys.Fs.close_quiet(move fd)
     let reader = PageReader.new(from, until)
@@ -105,7 +105,7 @@ fn read_page(path: str, from: u64, until: u64, size: u64 = CHUNK) -> FilePage ne
         at += got
         let whole = if got == 0 { chunk.len() } else { std.bytes.utf8_rewind_incomplete(chunk.view_of(), chunk.len()) }
         std.bytes.validate_utf8(chunk.view_of()[..whole])?
-        reader.feed(chunk.view_of()[..whole])
+        if wrap { reader.feed_log(chunk.view_of()[..whole]) } else { reader.feed(chunk.view_of()[..whole]) }
         if got == 0 {
             break
         }
@@ -125,4 +125,45 @@ fn page_of(text: str, from: u64, until: u64) -> FilePage {
         reader.end_line()
     }
     FilePage { rows: std.mem.take(mut reader.rows), total: reader.line }
+}
+
+/// Saved logs can consist of a single line. Count its continuations as rows, so every byte
+/// can be reached by offset without changing the line numbers of ordinary source files.
+fn PageReader.feed_log(mut reader: PageReader, chunk: [u8]) {
+    let at: u64 = 0
+    while at < chunk.len() {
+        let stop = std.num.min(chunk.len(), at + MAX_LINE_CHARS - reader.length)
+        let end = std.bytes.find_byte(chunk, at, stop, '\n')
+        let next = if end == chunk.len() || chunk[end] == '\n' { end } else { at + std.bytes.utf8_safe_prefix_len(chunk[at..end], end - at) }
+        reader.add(chunk[at..next])
+        reader.is_open = true
+        at = next
+        if at < chunk.len() {
+            if chunk[at] == '\n' { at += 1 }
+            reader.end_line()
+            reader.head.clear()
+            reader.length = 0
+            reader.has_return = false
+        }
+    }
+}
+
+/// Reads a log already checked by the caller. Bound the page even if the requested limit is huge.
+pub fn read_log(path: str, args: ReadArgs) -> str needs { std.sys.Fs } fails { ToolError } {
+    let first = std.num.max(args.offset ?? 1, 1) - 1
+    let count = std.num.clamp(args.limit ?? DEFAULT_READ_LIMIT, 1, DEFAULT_READ_LIMIT)
+    let until = first + std.num.min(count, std.u64.MAX - first)
+    let found = read_page(path, first, until, CHUNK, true) catch {
+        std.sys.IoError { .. } => fail ToolError { message: "Cannot read the saved output." },
+        std.Malformed { .. } => fail ToolError { message: "The saved output is not UTF-8 text." },
+    }
+    let out = ""
+    let next = first
+    for row in found.rows {
+        if out.len() + row.len() > 15_000 { break }
+        out.push("${row}\n")
+        next += 1
+    }
+    if next < found.total { out.push("[Use offset=${next + 1} to continue. Long lines wrap at 2000 bytes.]") }
+    if out.is_empty() { "(End of output)" } else { out }
 }

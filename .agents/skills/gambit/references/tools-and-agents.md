@@ -20,7 +20,7 @@
 | `askUserQuestion` | Ask 1 to 4 questions with choices. In the terminal UI and in editors with forms |
 | `enterPlanMode`, `exitPlanMode` | Begin Plan mode; hand in the plan. In the terminal UI and in editors with forms |
 | `spawnAgent`, `runAgents`, `runForEach`, `sendMessage` | Start agents and write to them |
-| `listTasks`, `getTaskStatus`, `readTaskOutput`, `waitForTasks`, `cancelTask` | Follow up on background work |
+| `listTasks`, `getTaskStatus`, `readTaskOutput`, `waitForTasks`, `cancelTask` | Follow up on background work. A wait lasts 2 minutes by default and at most 10 |
 | `startTeam`, `teamTasks`, `messageTeam` | Teams |
 | `workflow` | Run a script that has many agents work; see below |
 | `schedule` | Get a prompt later, or again and again. Only in the terminal UI |
@@ -128,3 +128,9 @@ return checked
 - `fix` also has the confirmed important problems fixed and checked again. `deep` uses more reviewers. `all` lists minor problems, too.
 - Reviewers go by `AGENTS.md` and `REVIEW.md` of the default branch. Lock files and generated code are left out. More than about 8,000 changed lines are refused with the advice to choose a smaller target.
 - Plan mode allows `/review`, but not `/review fix`. An own command called `review` takes its place.
+
+## Large tool results
+
+The model gets up to 16 KiB for a shell command and shares 48 KiB of text across calls in one step. Large results show the beginning and end. Identical runs of lines can be folded. Use `read` on the full output path with `offset` and `limit`. In a saved log, lines longer than 2,000 bytes wrap into more rows. The preview and path survive `--continue`.
+
+For ordinary commands the file contains stdout and stderr as received. A command can write up to 64 MiB of log. If the log is incomplete, Gambit says so. Interactive terminals keep their own screen history. Scripts still receive their own tool results. The limit applies to what they return to the model.
