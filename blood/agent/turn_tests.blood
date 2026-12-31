@@ -8,7 +8,7 @@ layer Model.Script: Model {
     ) -> gambit.providers.Turn fails { gambit.providers.ChatError } {
         let last = request.messages[request.messages.len() - 1]
         if request.model == "declined" {
-            fail gambit.providers.ChatError.Billed { detail: "declined", usage: gambit.providers.Usage { cost: 0.5, prompt_tokens: 10, completion_tokens: 3 }, host: .None, refused: true }
+            fail gambit.providers.ChatError.Billed { detail: "declined", usage: gambit.providers.Usage { cost: 0.5, prompt_tokens: 10, completion_tokens: 3 }, host: .None, refused: true, beside: gambit.providers.Usage {}, status: .None, wait_ms: .None }
         }
         if request.model == "broken" {
             fail gambit.providers.ChatError.Status { status: 500, detail: "down", wait_ms: .None }
@@ -842,8 +842,8 @@ test "a PreModel hook that switches from a blind model to a seeing one sends sav
     }
 }
 
-/// Refuses pictures of tool results the way `refusal` says, and everything when `always`.
-layer Model.Picky(seen: view std.sync.Mutex<Vec<(u64, u64, u64)>>, refusal: view (u16, str), always: view bool): Model {
+/// Refuses pictures of tool results the way `refusal` says, for `price`, and everything when `always`.
+layer Model.Picky(seen: view std.sync.Mutex<Vec<(u64, u64, u64)>>, refusal: view (u16, str), always: view bool, price: view f64): Model {
     fn step(
         request: gambit.providers.ChatRequest,
         shown: bool,
@@ -851,7 +851,8 @@ layer Model.Picky(seen: view std.sync.Mutex<Vec<(u64, u64, u64)>>, refusal: view
         let counts = picture_counts(request.messages)
         seen.with { mut all => all.push(counts) }
         if counts.1 > 0 {
-            fail gambit.providers.ChatError.Status { status: refusal.0, detail: refusal.1.clone(), wait_ms: .None }
+            let error = gambit.providers.ChatError.Status { status: refusal.0, detail: refusal.1.clone(), wait_ms: .None }
+            fail if price > 0.0 { error.billed(gambit.providers.Usage { prompt_tokens: 10, cost: price }, gambit.providers.Usage {}, .None) } else { error }
         }
         if always {
             fail gambit.providers.ChatError.Status { status: 400, detail: "second", wait_ms: .None }
@@ -892,7 +893,7 @@ test "a model that refuses pictures of tools is asked again without them, and no
         let cfg = AgentConfig { keys: gambit.accounts.Keys { data_dir: "/g" }, ..config("m") }
         let seen: std.sync.Mutex<Vec<(u64, u64, u64)>> = std.sync.Mutex.new([])
         let warnings: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new([])
-        provide { Model.Picky(seen, (400, "no image input"), false), Frontend.Warned(warnings) } {
+        provide { Model.Picky(seen, (400, "no image input"), false, 0.0), Frontend.Warned(warnings) } {
             let first = run_prompt(cfg, .None, with_tool_pictures([4, 4]), "and now?")
             assert first.error.is_none() && first.text == "fine"
             // Nothing of the conversation is lost.
@@ -911,10 +912,27 @@ test "when a request fails without pictures too, the first error counts and noth
         let cfg = AgentConfig { keys: gambit.accounts.Keys { data_dir: "/g" }, ..config("m") }
         let seen: std.sync.Mutex<Vec<(u64, u64, u64)>> = std.sync.Mutex.new([])
         let warnings: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new([])
-        let outcome = provide { Model.Picky(seen, (400, "first"), true), Frontend.Warned(warnings) } { run_prompt(cfg, .None, with_tool_pictures([4]), "and now?") }
+        let outcome = provide { Model.Picky(seen, (400, "first"), true, 0.0), Frontend.Warned(warnings) } { run_prompt(cfg, .None, with_tool_pictures([4]), "and now?") }
         assert outcome.error == .Some("provider answered 400: first") && outcome.messages[2].pictures.len() == 1
         assert std.sync.Mutex.into_inner(move seen) == [(1, 1, 1), (1, 0, 1)]
         assert std.sync.Mutex.into_inner(move warnings).is_empty() && sees_images(cfg)
+    }
+}
+
+test "a try with pictures that was billed is paid for once, and leaves money for another or not" {
+    provide { Outside.Nothing, std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live } {
+        // With enough money, without enough, and when the second try fails too.
+        let cases: Vec<(f64, bool, u64)> = [(1.0, false, 2), (0.5, false, 1), (1.0, true, 2)]
+        for (most, always, tries) in cases {
+            let cfg = AgentConfig { keys: gambit.accounts.Keys { data_dir: "/g" }, max_cost: .Some(most), ..config("m${tries}${always}") }
+            let seen: std.sync.Mutex<Vec<(u64, u64, u64)>> = std.sync.Mutex.new([])
+            let warnings: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new([])
+            let outcome = provide { Model.Picky(seen, (415, "no images"), always, 0.5), Frontend.Warned(warnings) } { run_prompt(cfg, .None, with_tool_pictures([4]), "and now?") }
+            assert outcome.usage.cost == 0.5 && outcome.usage.prompt_tokens == 10
+            assert std.sync.Mutex.into_inner(move seen).len() == tries
+            assert outcome.error.is_none() == (tries == 2 && !always) && outcome.messages[2].pictures.len() == 1
+            let _ = std.sync.Mutex.into_inner(move warnings)
+        }
     }
 }
 
@@ -929,7 +947,7 @@ test "only refusals that can be about pictures are asked again without them" {
             let seen: std.sync.Mutex<Vec<(u64, u64, u64)>> = std.sync.Mutex.new([])
             let warnings: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new([])
             let refusal = (status, detail.clone())
-            let outcome = provide { Model.Picky(seen, refusal, false), Frontend.Warned(warnings) } { run_prompt(cfg, .None, with_tool_pictures([4]), "and now?") }
+            let outcome = provide { Model.Picky(seen, refusal, false, 0.0), Frontend.Warned(warnings) } { run_prompt(cfg, .None, with_tool_pictures([4]), "and now?") }
             assert std.sync.Mutex.into_inner(move seen).len() == times
             assert outcome.error.is_none() == (times == 2) && sees_images(cfg) == (times == 1)
             let _ = std.sync.Mutex.into_inner(move warnings)

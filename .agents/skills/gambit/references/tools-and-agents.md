@@ -20,7 +20,7 @@
 | `askUserQuestion` | Ask 1 to 4 questions with choices. In the terminal UI and in editors with forms |
 | `enterPlanMode`, `exitPlanMode` | Begin Plan mode; hand in the plan. In the terminal UI and in editors with forms |
 | `spawnAgent`, `runAgents`, `runForEach`, `sendMessage` | Start agents and write to them |
-| `listTasks`, `getTaskStatus`, `readTaskOutput`, `waitForTasks`, `cancelTask` | Follow up on background work. A wait lasts 2 minutes by default and at most 10 |
+| `listTasks`, `getTaskStatus`, `readTaskOutput`, `waitForTasks`, `cancelTask` | Follow up on background work. A wait lasts 2 minutes by default and at most 10 minutes |
 | `startTeam`, `teamTasks`, `messageTeam` | Teams |
 | `workflow` | Run a script that has many agents work; see below |
 | `schedule` | Get a prompt later, or again and again. Only in the terminal UI |
@@ -134,3 +134,5 @@ return checked
 The model gets up to 30,000 bytes of what a command prints, and about 100,000 for all commands of one step: the beginning and the end, with repeated blocks shown once. The rest is in a file that the result names, and `read` opens it in parts. It also works after `--continue`, but not in a fork of the conversation.
 
 These files are in the `output` folder of the conversation, up to 64 MB for a command, and are deleted with it. They can contain secrets that a command has printed.
+
+A command in a terminal of its own (`tty: true`) has no such file. The model gets up to 60,000 characters of it.

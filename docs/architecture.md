@@ -127,7 +127,9 @@ conversation, searches in many files, edits, scripts, images, many agents, a pro
    without calling any, or 200 steps are over. Between two steps it reads new messages of the user and
    reports of agents, checks the spending limit, and summarizes older messages when the window is 85%
    full (`gambit.compaction`).
-   With `--max-minutes` the turn appends a few time reminders to the messages. On Linux the environment reports CPU affinity and total memory, reduced by visible cgroup v1 and v2 limits. It is read with the rest of the environment and shared by agents.
+   With `--max-minutes` the model is told a few times how much is left. On Linux the environment in the
+   system prompt has the processors and the memory it may use, also in a container
+   (`blood/prompt/capacity.blood`). That is read once and shared by agents.
 3. Every event is shown and saved at once, so nothing is lost when Gambit is closed.
 
 ## A tool call
@@ -152,9 +154,12 @@ answer first when it is on, and otherwise the user is asked. Then the tool runs,
 `Board` (`blood/agent/board.blood`) has every agent, background command, team, workflow and loop of a
 conversation. A dispatcher starts them, each in a task of its own.
 
-- **Requests** to models are made by the dispatcher over connections that stay open. A task that has
-  to wait for its turn holds no thread, so 1,000 agents in a workflow need little memory. Instructions
-  they share are kept once.
+- **Requests** to models go over connections that stay open, each in a small task apart from the agent
+  that asks. A task that has sent one takes the next, and only without one is the dispatcher called. The
+  agent sleeps until its answer is complete (`gambit.bell`) and holds no thread meanwhile, so 1,000
+  agents in a workflow need little memory. Instructions, tools and settings they share are kept once.
+- **Requests that get stuck** are sent a second time (`blood/agent/wire.blood`). The first answer counts, and
+  what the provider has billed for the other copy is added to the costs.
 - **Limits:** 50 agents in one `runAgents`, 1,000 in one `runForEach`, 1,000 in a workflow, 64 of one of them at work at the same time. A team
   has no limit; how many of it work at the same time follows from the threads there can be. 5 levels
   of agents that start agents.
@@ -165,6 +170,15 @@ conversation. A dispatcher starts them, each in a task of its own.
 - **Reports.** The result of background work goes to the agent that started it while that one works,
   and otherwise to the conversation, exactly once. An idle conversation in the terminal UI starts a
   turn for it.
+- **Commands of agents** share the processors: at most as many run at once as there are threads
+  (`Board.take_core`), and one that takes longer than 10 minutes gives its place to others. Those that an
+  agent starts in the background do not count, because they may be servers. After 2 minutes, or what the
+  model asked for, every command goes on in the background by itself.
+- **Long output** (`blood/agent/output.blood`) goes to a file in the folder of the conversation, and the
+  model gets the beginning and the end. All commands of one step share a limit.
+- **The end of a run.** `gambit -p` and agents get no reports after their last answer. If a command they
+  waited for still runs then, `lost_work` tells the model once, before the Stop hooks. When it has
+  nothing to add, its answer stays as it was, and the question is not kept.
 - **Waiting.** When the user writes while a tool waits for an agent or a command, the wait ends and the
   work goes on in the background.
 - **Worktrees.** With `isolation: "worktree"` an agent works in a git worktree in

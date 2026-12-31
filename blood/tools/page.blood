@@ -161,7 +161,8 @@ const LOG_PAGE: u64 = 30_000
 /// Reads a log already checked by the caller. Bound the page even if the requested limit is huge.
 pub fn read_log(path: str, args: ReadArgs) -> str needs { std.sys.Fs } fails { ToolError } {
     let first = std.num.max(args.offset ?? 1, 1) - 1
-    let count = std.num.clamp(args.limit ?? DEFAULT_READ_LIMIT, 1, DEFAULT_READ_LIMIT)
+    // No more fit into a page, however short they are.
+    let count = std.num.clamp(args.limit ?? DEFAULT_READ_LIMIT, 1, LOG_PAGE / 4)
     let until = first + std.num.min(count, std.u64.MAX - first)
     let found = read_page(path, first, until, CHUNK, true) catch {
         std.sys.IoError { .. } => fail ToolError { message: "Cannot read the saved output." },
@@ -185,17 +186,51 @@ pub fn read_log(path: str, args: ReadArgs) -> str needs { std.sys.Fs } fails { T
 /// Most of a saved log that a script gets at once.
 const PLAIN_LOG: u64 = 4_000_000
 
-/// The lines a script asks for, without their numbers.
+/// The lines a script asks for, as they are in the file: nothing is wrapped or numbered. Bytes that
+/// are no text become `\u{fffd}`.
 pub fn read_log_plain(path: str, args: ReadArgs) -> str needs { std.sys.Fs } fails { ToolError } {
     let first = std.num.max(args.offset ?? 1, 1) - 1
     let until = first + std.num.min(args.limit ?? std.u64.MAX, std.u64.MAX - first)
-    if (args.limit ?? std.u64.MAX) > PLAIN_LOG / MAX_LINE_CHARS && (try std.sys.Fs.stat(path)) is .Ok(stat) && stat.len > PLAIN_LOG {
-        fail ToolError { message: "The saved output is larger than ${PLAIN_LOG / 1_000_000} MB. Read it with offset and a limit of up to ${PLAIN_LOG / MAX_LINE_CHARS} lines." }
+    let found = std.bytes.Bytes.new()
+    let is_whole = try { log_lines(path, first, until, mut found)? } catch { std.sys.IoError { .. } => fail ToolError { message: "Cannot read the saved output." } }
+    // A byte that is no text takes three as `\u{fffd}`.
+    let text = if is_whole { std.text.from_utf8_lossy(found) } else { "" }
+    if !is_whole || text.len() > PLAIN_LOG {
+        fail ToolError { message: "These lines have more than ${PLAIN_LOG / 1_000_000} MB. Read fewer at once, with offset and limit." }
     }
-    let found = read_page(path, first, until, CHUNK, true) catch {
-        std.sys.IoError { .. } => fail ToolError { message: "Cannot read the saved output." },
-        std.Malformed { .. } => fail ToolError { message: "The saved output is not UTF-8 text." },
+    // Whoever names lines gets them without the last line end, as with other files.
+    if args.offset.is_none() && args.limit.is_none() { text } else { (text.strip_suffix("\r\n") ?? text.strip_suffix("\n") ?? text).clone() }
+}
+
+/// Puts the lines from `first` until `until` into `out`. False when they are more than `PLAIN_LOG`.
+fn log_lines(path: str, first: u64, until: u64, mut out: std.bytes.Bytes) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let chunk = std.bytes.Bytes.with_capacity(CHUNK)
+    let at: u64 = 0
+    let line: u64 = 0
+    while line < until {
+        chunk.clear()
+        let got = std.sys.Fs.read_at(fd, at, CHUNK, mut chunk)?
+        if got == 0 {
+            break
+        }
+        at += got
+        let bytes = chunk.view_of()
+        let from: u64 = 0
+        while from < bytes.len() && line < until {
+            let end = std.num.min(std.bytes.find_byte(bytes, from, bytes.len(), '\n') + 1, bytes.len())
+            if line >= first {
+                out.push_bytes(bytes[from..end])
+                if out.len() > PLAIN_LOG {
+                    return false
+                }
+            }
+            if bytes[end - 1] == '\n' {
+                line += 1
+            }
+            from = end
+        }
     }
-    let lines: Vec<str> = found.rows.map { row => row[(row.find(": ") ?? 0) + 2..].clone() }
-    std.text.join(lines, "\n")
+    true
 }

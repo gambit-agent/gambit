@@ -252,8 +252,25 @@ pub enum ChatError {
     InvalidHeader { detail: str },
     /// Asking again would not help: no key, nothing left of a plan, or the model declined.
     Refused { detail: str },
-    /// The model declined, or broke off, after the provider had counted `usage` for the request.
-    Billed { detail: str, usage: Usage, host: Option<str>, refused: bool },
+    /// The model declined, or broke off, after the provider had counted `usage` for the request, and
+    /// `beside` for another copy of it. Apart until they have a price: that can depend on the length.
+    /// `status` and `wait_ms` are those of `Status`, if that is how it ended.
+    Billed { detail: str, usage: Usage, host: Option<str>, refused: bool, beside: Usage, status: Option<u16>, wait_ms: Option<u64> },
+}
+
+/// The status a provider answered with, and how long it wants to be left alone. Also when something
+/// was billed.
+pub fn ChatError.status(error: ChatError) -> Option<(u16, Option<u64>)> {
+    match error {
+        .Status { status, wait_ms, .. } | .Billed { status: .Some(status), wait_ms, .. } => .Some((status, wait_ms)),
+        _ => .None,
+    }
+}
+
+/// The error with what was billed for the request, `usage` for it and `beside` for another copy.
+pub fn ChatError.billed(error: ChatError, usage: Usage, beside: Usage, host: Option<str>) -> ChatError {
+    let (status, wait_ms): (Option<u16>, Option<u64>) = if error.status() is .Some(told) { (.Some(told.0), told.1) } else { (.None, .None) }
+    .Billed { detail: error.text(), usage, host: host.clone(), refused: error is .Refused(_) || error is .Billed { refused: true, .. }, beside, status, wait_ms }
 }
 
 pub fn ChatError.text(error: ChatError) -> str {
@@ -310,7 +327,13 @@ pub struct Turn {
     pub reasoning: str,
     /// The host OpenRouter had answer. Another one than before has nothing cached.
     pub host: Option<str> = .None,
+    /// Counted for another copy of the request. It costs, and says nothing about how full the window is.
+    pub beside: Usage = Usage {},
 }
+
+/// All that was counted for the request. The price is that of `usage`, where whoever knows it puts it
+/// for both.
+pub fn Turn.counted(turn: Turn) -> Usage { Usage { cost: turn.usage.cost, ..usage_add(turn.usage, turn.beside) } }
 
 /// One tool call being assembled.
 @derive(std.Eq, std.Show)

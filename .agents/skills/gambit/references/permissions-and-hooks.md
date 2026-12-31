@@ -9,7 +9,7 @@ The skill `gambit-config` has the file formats.
 | Auto-accept | Everything, except what a rule asks about, or `viewImage` where `read` may not look while commands are limited |
 | Normal | Reading and searching (not `viewImage` where `read` may not look), following up on background work, skills, the todo list, scripts (their calls ask) |
 | Accept-edits | The same, and changes of files, commands that only read, and agents. Other commands ask |
-| Plan | Reading, commands that only read, agents, and writing the plan file. Other commands and changes of files are denied; the rest asks |
+| Plan | Reading (not `viewImage` where `read` may not look), commands that only read, agents, and writing the plan file. Other commands and changes of files are denied; the rest asks |
 
 - At the start: Auto-accept in a trusted folder, otherwise Normal. `gambit -p` starts in Auto-accept, an editor in Normal.
 - `Shift+Tab` goes Auto-accept, Normal, Plan. `/mode <mode>` takes any of them. The mode is not saved.

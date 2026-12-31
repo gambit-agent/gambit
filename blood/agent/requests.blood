@@ -26,7 +26,10 @@ enum Failure {
 /// What a provider said about its limits, if that was it.
 fn Failure.used_up(failure: Failure) -> Option<UsedUp> {
     match failure {
-        .Provider(.Status { status, wait_ms, .. }) => if status == 429 || status == 402 { .Some(UsedUp { wait_ms }) } else { .None },
+        .Provider(error) => {
+            let (status, wait_ms) = error.status() ?? return .None
+            if status == 429 || status == 402 { .Some(UsedUp { wait_ms }) } else { .None }
+        }
         _ => .None,
     }
 }
@@ -34,18 +37,20 @@ fn Failure.used_up(failure: Failure) -> Option<UsedUp> {
 /// The words of Claude Code, as far as it has any.
 fn Failure.word(failure: Failure) -> str {
     match failure {
-        .Provider(error) => match error {
-            .Billed { refused: true, .. } => "refusal",
-            .Status { status, .. } => match status {
+        .Provider(error) => {
+            if error is .Billed { refused: true, .. } {
+                return "refusal"
+            }
+            let (status, _) = error.status() ?? return "unknown"
+            match status {
                 400 | 413 | 422 => "invalid_request",
                 401 | 403 => "authentication_failed",
                 402 => "billing_error",
                 404 => "model_not_found",
                 429 => "rate_limit",
                 _ => if status >= 500 { "server_error" } else { "unknown" },
-            },
-            _ => "unknown",
-        },
+            }
+        }
         .Limit => "limit",
         .Blocked => "blocked",
         .Interrupted => "interrupted",
@@ -93,12 +98,13 @@ fn tell_answer(cfg: AgentConfig, purpose: str, model: str, answer: Result<gambit
     let data: Vec<(str, std.json.Value)> = [("purpose", gambit.hooks.text_value(purpose)), ("model", gambit.hooks.text_value(model)), ("duration_ms", number_value(took_ns / 1_000_000))]
     match answer {
         .Ok(turn) => {
+            let counted = turn.counted()
             let usage = std.json.object()
-            usage.push("input_tokens", number_value(turn.usage.prompt_tokens))
-            usage.push("output_tokens", number_value(turn.usage.completion_tokens))
-            usage.push("cache_read_tokens", number_value(turn.usage.cache_read))
-            usage.push("cache_write_tokens", number_value(turn.usage.cache_write))
-            usage.push("cost_usd", std.json.Value.from_f64(turn.usage.cost))
+            usage.push("input_tokens", number_value(counted.prompt_tokens))
+            usage.push("output_tokens", number_value(counted.completion_tokens))
+            usage.push("cache_read_tokens", number_value(counted.cache_read))
+            usage.push("cache_write_tokens", number_value(counted.cache_write))
+            usage.push("cost_usd", std.json.Value.from_f64(counted.cost))
             data.push(("usage", usage.finish()))
             data.push(("assistant_message", gambit.hooks.text_value(turn.message.content ?? "")))
             data.push(("tool_calls", number_value(turn.message.tool_calls.len())))

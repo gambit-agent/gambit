@@ -128,6 +128,119 @@ test "a request that is stuck is sent again, and the first to answer counts" {
     }
 }
 
+test "what every copy of a request has cost is counted" {
+    provide { std.tasks.PoolTasks } {
+        let counted = gambit.providers.Usage { prompt_tokens: 100, completion_tokens: 10, total_tokens: 110 }
+        let broken: gambit.providers.ChatError = .Billed { detail: "gone", usage: counted, host: .None, refused: false, beside: gambit.providers.Usage {}, status: .None, wait_ms: .None }
+        let answered: Result<gambit.providers.Turn, gambit.providers.ChatError> = .Ok(gambit.providers.Turn { usage: counted, ..a_turn() })
+        let busy: gambit.providers.ChatError = .Status { status: 429, detail: "busy", wait_ms: .Some(5) }
+        // How the two copies end: the other one answers, breaks off without a count, with one, or is
+        // refused. Of two answers one is used.
+        let ends: Vec<(Result<gambit.providers.Turn, gambit.providers.ChatError>, Result<gambit.providers.Turn, gambit.providers.ChatError>, u64)> = [
+            (.Err(broken.clone()), .Ok(a_turn()), 100),
+            (.Err(broken.clone()), .Err(.Http { detail: "lost" }), 100),
+            (.Err(broken.clone()), .Err(broken.clone()), 200),
+            (.Err(broken.clone()), .Err(busy.clone()), 100),
+            (answered.clone(), answered.clone(), 200),
+        ]
+        for (begins, last, both) in ends {
+            for together in [false, true] {
+                // The first answer is taken, and nobody waits for the other.
+                if begins.is_ok() && !together {
+                    continue
+                }
+                let ran = with_board({ board =>
+                    board.state.with { mut state =>
+                        for _ in 0..ENOUGH_WAITS {
+                            note_wait(mut state, "x", 1_000)
+                        }
+                    }
+                    let done = scope {
+                        let sender = fork {
+                            let first = board.queue.recv() ?? 0
+                            let second = board.queue.recv() ?? 0
+                            if together {
+                                board.state.with { mut state =>
+                                    let both_ends: Vec<(u64, Result<gambit.providers.Turn, gambit.providers.ChatError>)> = [(first, begins.clone()), (second, last.clone())]
+                                    for (number, result) in both_ends {
+                                        let at = wire_at(state, number) ?? continue
+                                        state.wires[at].result = .Some(result.clone())
+                                        state.wires[at].has_ended = true
+                                    }
+                                }
+                                board.changed.ring_one(first)
+                            } else {
+                                answer_wire(board, first, begins.clone())
+                                // The first is taken off the board before the second one ends.
+                                while board.state.with({ mut state => wire_at(state, first).is_some() }) {
+                                    board.pause()
+                                }
+                                answer_wire(board, second, last.clone())
+                            }
+                        }
+                        let done = try board.ask_model(an_access(), gambit.providers.ChatRequest { crowd: "x", ..a_request() }, { _ => () }, { => false })
+                        std.tasks.Task.join_ok(move sender)
+                        done
+                    }
+                    match done {
+                        // Beside, because it says nothing about how full the window is.
+                        .Ok(turn) => { assert last.is_ok() && turn.beside == counted && turn.counted().prompt_tokens == both },
+                        // Apart, because the price of a request can depend on how long it is.
+                        .Err(problem) => {
+                            let .Billed { usage, beside, status, wait_ms, .. } = problem else { assert false; return }
+                            assert last.is_err() && usage == counted && usage.prompt_tokens + beside.prompt_tokens == both
+                            // Who gets it still sees that the provider is busy, and for how long.
+                            let is_busy = last == .Err(busy.clone())
+                            assert (status == .Some(429)) == is_busy && (wait_ms == .Some(5)) == is_busy
+                            let failure = Failure.Provider { error: problem.clone() }
+                            assert failure.used_up().is_some() == is_busy && (failure.word() == "rate_limit") == is_busy
+                        },
+                    }
+                })
+                assert ran
+            }
+        }
+    }
+}
+
+test "what is known of the costs stays when a request is stopped or given up" {
+    provide { std.tasks.PoolTasks } {
+        let counted = gambit.providers.Usage { prompt_tokens: 100, completion_tokens: 10, total_tokens: 110 }
+        for is_given_up in [false, true] {
+            let ran = with_board({ board =>
+                board.state.with { mut state =>
+                    for _ in 0..ENOUGH_WAITS {
+                        note_wait(mut state, "x", 1_000)
+                    }
+                }
+                let is_over = std.sync.Mutex.new(false)
+                let done = scope {
+                    let sender = fork {
+                        let first = board.queue.recv() ?? 0
+                        let _ = board.queue.recv() ?? 0
+                        answer_wire(board, first, .Err(.Billed { detail: "gone", usage: counted, host: .None, refused: false, beside: gambit.providers.Usage {}, status: .None, wait_ms: .None }))
+                        while board.state.with({ mut state => wire_at(state, first).is_some() }) {
+                            board.pause()
+                        }
+                        is_over.with { mut value => value = true }
+                    }
+                    // The other copy never says anything.
+                    let done = try board.ask_model_until(an_access(), gambit.providers.ChatRequest { crowd: "x", ..a_request() }, { _ => () }, { => !is_given_up && is_over.with({ mut value => value }) }, { => is_given_up && is_over.with({ mut value => value }) })
+                    std.tasks.Task.join_ok(move sender)
+                    done
+                }
+                let _ = std.sync.Mutex.into_inner(move is_over)
+                match done {
+                    .Ok(turn) => { assert !is_given_up && turn.beside == counted },
+                    .Err(.Billed { usage, .. }) => { assert is_given_up && usage == counted },
+                    .Err(_) => { assert false },
+                }
+            })
+            assert ran
+        }
+    }
+}
+
 test "a request that is given up returns at once and is abandoned" {
     let ran = with_board({ board =>
         let done = try board.ask_model_until(gambit.providers.Access { base_url: "http://127.0.0.1:1", key: "" }, a_request(), { _ => () }, { => false }, { => true })
