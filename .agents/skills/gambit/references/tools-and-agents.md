@@ -10,7 +10,7 @@
 | `edit`, `write`, `patchFile` | Replace exact text, in several places of a file at once; write a whole file; apply a unified diff to one or more files |
 | `bash` | Run a command from the workspace folder. Stops after 10 minutes unless `timeoutMs` says otherwise; `background: true` returns at once. With `tty: true` as well it runs in a terminal of its own, for programs that ask for input |
 | `writeStdin` | Type into such a command, and read what it says. Rules and the mode judge what is typed like a command |
-| `viewImage` | Open an image file and see it. Outside of the workspace and its repository it asks, except in Auto-accept where commands are free. Only for models that can see images |
+| `viewImage` | Open an image file and see it. It asks about an image that `read` may not open, such as one in `/tmp`, except in Auto-accept where commands are free. Only for models that can see images |
 | `runScript` | Run a small Lua script that calls other tools; see below |
 | `updateTodos` | Show the steps of the work |
 | `webFetch` | Load a page as text, without login or JavaScript |
