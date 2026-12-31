@@ -925,16 +925,20 @@ pub fn run_prompt(
             failure = .Blocked
             break
         }
-        if !plan.note.is_empty() {
+        if !plan.note.is_empty() && plan.refused.is_none() {
             // It stays in the conversation: taken out again, it would cost what the provider has cached.
             messages.push(hear_hook(plan.note))
         }
+        // A request that a hook held back is not made, so nothing has to be fitted or paid for it.
+        let is_made = plan.refused.is_none()
         // One window is settled before the messages are fitted and sent, so both agree.
         let estimated = room.overhead + gambit.compaction.count_tokens(messages)
         let size = std.num.max(estimated, room.counted(steps, context_tokens))
         let step_window = room.settle_window(cfg, plan.model, size)
         let before_fit = usage.cost
-        messages = room.fit(cfg, board, plan.model, step_window, std.mem.take(mut messages), estimated, steps, context_tokens, mut usage)
+        if is_made {
+            messages = room.fit(cfg, board, plan.model, step_window, std.mem.take(mut messages), estimated, steps, context_tokens, mut usage)
+        }
         if Frontend.stopped() {
             break
         }
@@ -1055,8 +1059,6 @@ pub fn run_prompt(
         }
         system = std.mem.take(mut request.system)
         restore_tool_pictures(mut messages, move held)
-        // A request that a hook held back was not made: there is nothing to tell of it, or to pay.
-        let is_made = plan.refused.is_none()
         if is_made {
             tell_answer(cfg, "step", plan.model, answer, std.perf.now_ns() - asked)
         }
@@ -1081,13 +1083,14 @@ pub fn run_prompt(
         if board is .Some(shared) {
             shared.note_cache(cfg, true)
         }
-        usage = gambit.providers.usage_add(usage, turn.usage)
-        last_cost = turn.usage.cost
+        let paid = turn.counted()
+        usage = gambit.providers.usage_add(usage, paid)
+        last_cost = paid.cost
         if turn.usage.total_tokens > 0 {
             context_tokens = turn.usage.total_tokens
         }
         if is_made {
-            spend(cfg, board, purpose, plan.model, turn.usage, context_tokens, turn.host)
+            spend(cfg, board, purpose, plan.model, paid, context_tokens, turn.host)
         }
         let said = (turn.message.content ?? "").clone()
         // A stopped stream may hold half a tool call, so only its text is kept.
