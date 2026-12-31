@@ -292,7 +292,9 @@ priv fn hasty(cfg: AgentConfig, moved: bool, waits: bool, fails: bool = false) -
             assert outcome.error.is_none()
             text = outcome.text.clone()
             // Told once, also by a later turn.
-            assert seen.with({ mut all => all.len() }) == 1 || board.left_running(cfg).is_empty()
+            assert !moved || (cfg.me.is_empty() && !cfg.ends_with_turn) || outcome.steps == 1 || board.left_running(cfg).is_empty()
+            // What it was told, and had nothing to say to, is not kept.
+            assert outcome.steps != 2 || !outcome.messages.any { message => (message.content ?? "").contains("You are about to finish") }
         }
     })
     assert ran
@@ -349,6 +351,12 @@ test "a run that ends is told once of a command it would not hear from" {
         // The answer was there before the question, so it does not matter that this one failed.
         let (kept, asked) = hasty(run, true, false, true)
         assert kept == "The answer." && asked.len() == 2
+        // Nor that a hook held it back, or had something to say itself.
+        for told in ["block = 'Enough.'", "context = 'Be brief.'"] {
+            let .Ok(plugin) = gambit.plugins.read("p", "p.lua", "plugin.on('PreModel', function(event) if event.step == 2 then return { ${told} } end end)") else { assert false; return }
+            let (kept, asked) = hasty(AgentConfig { hooks: gambit.hooks.Hooks { plugins: [plugin], data_dir: "/d" }, ..run.clone() }, true, false)
+            assert kept == "The answer." && asked.len() == (if told.starts_with("block") { 1 } else { 2 })
+        }
         // The conversation hears from it later, and what was started in the background is meant to go on.
         assert hasty(lead(), true, false).1.len() == 1 && hasty(run, false, false).1.len() == 1
         // Nothing may cost a run the answer it has.
@@ -397,6 +405,7 @@ test "a server releases its core once, a stopped command stays on the board unti
         board.take_core({ => false }, .Some(2))
         assert board.state.with { mut state => state.commands } == 2
         assert (board.background_shell("a") ?? .None).is_some()
+        assert board.has_moved_itself(1) && !board.has_moved_itself(2)
         assert board.state.with { mut state => state.commands } == 2
         // It runs longer than anybody waits.
         board.free_core(1)

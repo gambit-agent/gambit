@@ -681,8 +681,7 @@ const TIME_TO_ASK_NS: u64 = 60_000_000_000
 
 /// What a run or an agent that is about to end is told about commands it will not hear from. Only a
 /// conversation that goes on by itself gets their results later: that of the terminal UI, and of
-/// editors that take a turn Gambit begins. Nothing when
-/// another step could cost it the answer it has.
+/// editors that take a turn Gambit begins. Nothing when another step could cost it the answer it has.
 fn lost_work(cfg: AgentConfig, board: Option<Board>, spent: f64, steps_left: u64) -> Option<str> needs { std.sys.Fs } {
     let .Some(shared) = board else { return .None }
     if (cfg.me.is_empty() && !cfg.ends_with_turn) || cfg.side || steps_left < 2 || cfg.time_left() < TIME_TO_ASK_NS {
@@ -700,15 +699,29 @@ fn lost_work(cfg: AgentConfig, board: Option<Board>, spent: f64, steps_left: u64
     .Some("[Gambit status notice, not written by the user]\nYou are about to finish, but this still runs, and its result would not reach you any more:\n${std.text.join(lines, "\n")}\nIf you need its result, wait for it now with waitForTasks. If not, such as for a server, answer only: Done. What you have said then stays your answer.")
 }
 
-/// Stands for the answer to `lost_work` when the provider gave none, with what it billed.
-fn nothing_to_add(problem: gambit.providers.ChatError) -> gambit.providers.Turn {
+/// Stands for the answer to `lost_work` when there was none: a hook did not let the question through,
+/// or the provider gave an error, for which it may have billed something.
+fn nothing_to_add(problem: Option<gambit.providers.ChatError>) -> gambit.providers.Turn {
     let usage = gambit.providers.Usage {}
-    if problem is .Billed { usage: paid, .. } {
+    let host: Option<str> = .None
+    if problem is .Some(.Billed { usage: paid, host: named, .. }) {
         usage = paid
+        host = named.clone()
         // It says nothing about how full the window is.
         usage.total_tokens = 0
     }
-    gambit.providers.Turn { message: gambit.providers.assistant_message(.Some("Done."), []), usage, finish_reason: .None, model: .None, reasoning: "" }
+    gambit.providers.Turn { message: gambit.providers.assistant_message(.Some("Done."), []), usage, finish_reason: .None, model: .None, reasoning: "", host }
+}
+
+/// Takes back the last message that says `text`. Hooks may have added something after it.
+fn take_out(mut messages: Vec<gambit.providers.Message>, text: str) {
+    for back in 1..messages.len() + 1 {
+        let at = messages.len() - back
+        if messages[at].role == "user" && (messages[at].content ?? "") == text {
+            let _ = messages.remove(at) catch { std.NotFound { .. } => return }
+            return
+        }
+    }
 }
 
 /// The letters that wait for this turn, as messages.
@@ -843,8 +856,8 @@ pub fn run_prompt(
     let cut_off = false
     let sent_back: u64 = 0
     let late_looks: u64 = 0
-    // After which step the model was told of work it would lose, and how.
-    let told_at: Option<u64> = .None
+    // The last thing the model was told is of work it would lose, and how.
+    let is_told = false
     let told_text = ""
     let (tools, waiting) = offered_tools(cfg, Outside.tools(), board.is_some())
     if !cfg.team.is_empty() {
@@ -900,11 +913,14 @@ pub fn run_prompt(
             break
         }
         steps += 1
-        let _ = read_mail(cfg, board, mut messages)
+        let has_mail = read_mail(cfg, board, mut messages)
+        // The model has answered, and is only asked whether it needs work it would lose. Something new
+        // to read makes it a step like any other.
+        let is_aside = is_told && !has_mail
         // A complete point: every call before here has its result.
         offer_snapshot(cfg, board, messages)
         let plan = plan_request(cfg, "step", steps, usage.cost, { => std.num.max(context_tokens, room.overhead + gambit.compaction.count_tokens(messages)) })
-        if plan.refused is .Some(why) {
+        if plan.refused is .Some(why) && !is_aside {
             error = .Some(why.clone())
             failure = .Blocked
             break
@@ -935,7 +951,7 @@ pub fn run_prompt(
             // Some agents have less time than the run. A question that waits for "Done." stays the last
             // thing said.
             let left = cfg.time_left()
-            if delivered.is_none() && told_at != .Some(steps - 1) && notices.due(left) is .Some(remaining) {
+            if delivered.is_none() && !is_told && notices.due(left) is .Some(remaining) {
                 messages.push(hear_hook(time_notice(remaining, left)))
             }
         }
@@ -1014,10 +1030,10 @@ pub fn run_prompt(
             keep: if cfg.me.is_empty() && !cfg.side && !cfg.hooks.has("PreModel") { cfg.keep_cache } else { .Not },
         }
         let asked = std.perf.now_ns()
-        // Told of work it would lose, the model may have nothing to add. That is not part of the answer.
-        let was_told = told_at == .Some(steps - 1)
-        let is_open = delivered.is_none() && !was_told
-        let answer = try Model.step(request, is_open)
+        // What it says to the question is not part of the answer when it has nothing to add, so it is
+        // shown only when that is known.
+        let is_open = delivered.is_none() && !is_told
+        let answer: Result<gambit.providers.Turn, gambit.providers.ChatError> = if plan.refused.is_some() { .Ok(nothing_to_add(.None)) } else { try Model.step(request, is_open) }
         messages = std.mem.take(mut request.messages)
         let has_refused = false
         if !blind && is_about_pictures(answer) && !Frontend.stopped() {
@@ -1039,9 +1055,13 @@ pub fn run_prompt(
         }
         system = std.mem.take(mut request.system)
         restore_tool_pictures(mut messages, move held)
-        tell_answer(cfg, "step", plan.model, answer, std.perf.now_ns() - asked)
+        // A request that a hook held back was not made: there is nothing to tell of it, or to pay.
+        let is_made = plan.refused.is_none()
+        if is_made {
+            tell_answer(cfg, "step", plan.model, answer, std.perf.now_ns() - asked)
+        }
         // The answer is there already, so whoever is not reached has nothing to add to it.
-        let stand_in: Option<gambit.providers.Turn> = if was_told && answer is .Err(problem) { .Some(nothing_to_add(problem)) } else { .None }
+        let stand_in: Option<gambit.providers.Turn> = if is_aside && answer is .Err(problem) { .Some(nothing_to_add(.Some(problem.clone()))) } else { .None }
         if stand_in is .Some(one) {
             answer = .Ok(one.clone())
         }
@@ -1066,20 +1086,20 @@ pub fn run_prompt(
         if turn.usage.total_tokens > 0 {
             context_tokens = turn.usage.total_tokens
         }
-        spend(cfg, board, purpose, plan.model, turn.usage, context_tokens, turn.host)
+        if is_made {
+            spend(cfg, board, purpose, plan.model, turn.usage, context_tokens, turn.host)
+        }
         let said = (turn.message.content ?? "").clone()
         // A stopped stream may hold half a tool call, so only its text is kept.
         let calls: Vec<gambit.providers.ToolCall> = if Frontend.stopped() { [] } else { turn.message.tool_calls.clone() }
         let handed = std.mem.take(mut delivered)
         // Not when something else came after the question.
         let was_asked = !messages.is_empty() && messages[messages.len() - 1].content == .Some(MORE)
-        // Nor when it answers a message that came after the notice.
-        let is_last = was_told && !messages.is_empty() && (messages[messages.len() - 1].content ?? "") == told_text
-        let is_over = ((handed.is_some() && was_asked) || is_last) && calls.is_empty() && is_nothing(said)
-        if was_told {
+        let is_over = ((handed.is_some() && was_asked) || is_aside) && calls.is_empty() && is_nothing(said)
+        if is_told {
+            is_told = false
             if is_over {
-                // The notice goes as well.
-                messages.truncate(messages.len() - 1)
+                take_out(mut messages, told_text)
                 said = if answers.is_empty() { "" } else { answers[answers.len() - 1].clone() }
             } else {
                 Frontend.show(Event.Heard { letter: Letter.Hook { text: told_text.clone() } })
@@ -1261,7 +1281,7 @@ pub fn run_prompt(
                 }
             }
             if lost_work(cfg, board, usage.cost, cfg.max_steps - std.num.min(steps - first_step, cfg.max_steps)) is .Some(text) {
-                told_at = .Some(steps)
+                is_told = true
                 told_text = text.clone()
                 // Shown and saved only when the model has more to do for it.
                 messages.push(gambit.providers.user_message(text))
@@ -1282,6 +1302,10 @@ pub fn run_prompt(
         if Outside.errors(false) is .Some(found) {
             messages.push(hear(Letter.Problems { text: found }))
         }
+    }
+    if is_told {
+        // It was never answered, and nobody has seen it.
+        take_out(mut messages, told_text)
     }
     if error is .Some(why) {
         tell_failure(cfg, if Frontend.stopped() { .Interrupted } else { failure }, why, answers)
