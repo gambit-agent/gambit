@@ -121,4 +121,4 @@ Commands often leave screenshots and plots in folders such as `/tmp`. `viewImage
 - Only Auto opens the others without asking, and it asks as well where commands are not free. `gambit -p` refuses what it would have to ask about.
 - `deny` and `ask` rules hold everywhere: `/permissions deny Read(~/Pictures/**) everywhere`.
 
-`read`, `glob` and `grep` stay in the folder and its repository.
+`read`, `glob` and `grep` still reach only what is free.
