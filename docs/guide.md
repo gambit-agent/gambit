@@ -339,6 +339,6 @@ Tools read and change files only inside the workspace, except that `viewImage` c
 
 ## Long output of commands
 
-The model gets up to 30,000 bytes of what a command prints, and about 100,000 for all commands of one step: the beginning and the end, with repeated blocks shown once. The rest is in a file that the result names, and `read` opens it in parts. It also works after `--continue`.
+The model gets up to 30,000 bytes of what a command prints, and about 100,000 for all commands of one step: the beginning and the end, with repeated blocks shown once. The rest is in a file that the result names, and `read` opens it in parts. It also works after `--continue`, but not in a fork of the conversation.
 
 These files are in the `output` folder of the conversation, up to 64 MB for a command, and are deleted with it. They can contain secrets that a command has printed.

@@ -26,7 +26,7 @@
 | `schedule` | Get a prompt later, or again and again. Only in the terminal UI |
 | `findTools`, `useTool` | Load and call tools that are only listed by name |
 
-Tools change files only inside the workspace, and nothing in `.git`. Started in a folder of a trusted repository, the file tools also reach the rest of it; only Auto-accept changes files there without asking, and with the sandbox or `--allowed-tools` it is only read. A result is cut after 60,000 characters. Team tools, `workflow`, the tools for managing MCP servers and large sets of server tools are only listed by name. A call goes through hooks, `allowed-tools`, rules and the permission mode, in agents as well.
+Tools change files only inside the workspace, and nothing in `.git`. Started in a folder of a trusted repository, the file tools also reach the rest of it; only Auto-accept changes files there without asking, and with the sandbox or `--allowed-tools` it is only read. A result is cut after 60,000 characters, that of a command as described under "Long output of commands". Team tools, `workflow`, the tools for managing MCP servers and large sets of server tools are only listed by name. A call goes through hooks, `allowed-tools`, rules and the permission mode, in agents as well.
 
 ## Language servers
 
@@ -131,6 +131,6 @@ return checked
 
 ## Long output of commands
 
-The model gets up to 30,000 bytes of what a command prints, and about 100,000 for all commands of one step: the beginning and the end, with repeated blocks shown once. The rest is in a file that the result names, and `read` opens it in parts. It also works after `--continue`.
+The model gets up to 30,000 bytes of what a command prints, and about 100,000 for all commands of one step: the beginning and the end, with repeated blocks shown once. The rest is in a file that the result names, and `read` opens it in parts. It also works after `--continue`, but not in a fork of the conversation.
 
 These files are in the `output` folder of the conversation, up to 64 MB for a command, and are deleted with it. They can contain secrets that a command has printed.

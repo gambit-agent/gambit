@@ -439,8 +439,9 @@ fn clear_call(cfg: AgentConfig, board: Option<Board>, active: Vec<gambit.tools.A
 }
 
 /// Runs the hooks after a call, and adds what they and those before had to say. Also tells whether
-/// they put something else in the place of the result.
-fn close_call(cfg: AgentConfig, ready: ClearedCall, move result: gambit.tools.ToolResult) -> (gambit.tools.ToolResult, ToolStatus, bool) needs { Frontend, Outside, std.sys.Fs, std.sys.Process } {
+/// they put something else in the place of the result. `room` is what a command may put into the
+/// conversation, and 0 for a script, which gets all of it.
+fn close_call(cfg: AgentConfig, ready: ClearedCall, move result: gambit.tools.ToolResult, room: u64 = 0) -> (gambit.tools.ToolResult, ToolStatus, bool) needs { Frontend, Outside, std.sys.Fs, std.sys.Process, std.sys.Random } {
     if !result.ok && Frontend.stopped() {
         return (result, .Cancelled, false)
     }
@@ -452,6 +453,10 @@ fn close_call(cfg: AgentConfig, ready: ClearedCall, move result: gambit.tools.To
         result.text = changed.clone()
         // They may show just what the hook took out.
         result.pictures = []
+    }
+    // Only commands: whoever reads a file has asked for that part of it. What hooks add comes whole.
+    if room > 0 && gambit.tools.canonical_id(ready.call.function.name) == "bash" {
+        result.text = fit_result(cfg, std.mem.take(mut result.text), room)
     }
     let notes = ready.notes.clone()
     notes.append_move(after.context.clone())
@@ -470,7 +475,7 @@ fn close_call(cfg: AgentConfig, ready: ClearedCall, move result: gambit.tools.To
 
 /// Runs one call the model asked for, if it may run, between the hooks for it. `offered` are the
 /// tools there are.
-fn run_call(cfg: AgentConfig, board: Option<Board>, offered: Vec<str>, asked: gambit.providers.ToolCall, mut limits: SkillLimits, model: str, messages: Vec<gambit.providers.Message>, upto: u64) -> (gambit.tools.ToolResult, ToolStatus) needs {
+fn run_call(cfg: AgentConfig, board: Option<Board>, offered: Vec<str>, asked: gambit.providers.ToolCall, mut limits: SkillLimits, model: str, messages: Vec<gambit.providers.Message>, upto: u64, room: u64) -> (gambit.tools.ToolResult, ToolStatus) needs {
     Frontend,
     Outside,
     std.sys.Fs,
@@ -493,7 +498,7 @@ fn run_call(cfg: AgentConfig, board: Option<Board>, offered: Vec<str>, asked: ga
     if result.active is .Some(skill) {
         limits.add(skill)
     }
-    let (told, status, _) = close_call(cfg, ready, result)
+    let (told, status, _) = close_call(cfg, ready, result, room)
     (told, status)
 }
 
@@ -688,7 +693,7 @@ fn lost_work(cfg: AgentConfig, board: Option<Board>, spent: f64, steps_left: u64
         return .None
     }
     let now = std.perf.now_ns()
-    let lines: Vec<str> = shared.left_running(cfg).map { task => "- task ${task.id}, ${if task.started == 0 { "not begun yet" } else { "running for ${(now - std.num.min(task.started, now)) / 1_000_000_000} s" }}: ${task.title}" }
+    let lines: Vec<str> = shared.left_running(cfg).map { task => "- task ${task.id}, ${if task.started == 0 { "not begun yet" } else { "running for ${(now - std.num.min(task.started, now)) / 1_000_000_000} s" }}: ${gambit.files.shorten(task.title, 200)}" }
     if lines.is_empty() {
         return .None
     }
@@ -1091,15 +1096,16 @@ pub fn run_prompt(
                     looked = place + 1
                 }
             }
+            let room = std.num.max(available / std.num.max(commands, 1), 1)
             let (result, status) = if ahead.find_index({ one => one.place == at }) is .Some(i) && board is .Some(shared) {
-                finish_ahead(cfg, shared, ahead[i], messages, last_request_len)
+                finish_ahead(cfg, shared, ahead[i], messages, last_request_len, room)
             } else if real.function.name == FIND_TOOLS {
                 match try gambit.tools.parse_args<FindToolsArgs>(real.function.arguments) {
                     .Ok(args) => (plain_result(find_tools(waiting, args), true), ToolStatus.Completed),
                     .Err(error) => (plain_result(error.message, false), ToolStatus.Failed),
                 }
             } else {
-                run_call(cfg, board, offered, real, mut limits, plan.model, messages, last_request_len)
+                run_call(cfg, board, offered, real, mut limits, plan.model, messages, last_request_len, room)
             }
             let output = result.text.clone()
             // Each piece of work may take as many steps as an agent of its own.
@@ -1121,9 +1127,7 @@ pub fn run_prompt(
                     spend(cfg, board, .Search, real.function.name, extra, context_tokens)
                 }
             }
-            // Only commands: whoever reads a file has asked for that part of it.
             if gambit.tools.canonical_id(real.function.name) == "bash" {
-                output = fit_result(cfg, move output, available / std.num.max(commands, 1))
                 available -= std.num.min(output.len(), available)
                 commands -= std.num.min(commands, 1)
             }
