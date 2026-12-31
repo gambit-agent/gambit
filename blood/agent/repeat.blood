@@ -51,12 +51,12 @@ fn change_loop<T>(mut state: BoardState, number: u64, clock: (i64, i64), edit: |
     if state.entries[i].task.status.is_over() {
         return .None
     }
-    let .Loop { one, config } = state.entries[i].work.clone() else { return .None }
+    let .Some(.Loop { one, config }) = other_work(state, i) else { return .None }
     let changed = one.clone()
     let result = edit(mut changed)
     state.entries[i].task.progress = changed.describe(clock.0, clock.1)
     state.entries[i].task.status = if changed.phase is .Running { .Running } else { .Waiting }
-    state.entries[i].work = .Loop { one: changed, config: config.clone() }
+    set_other(mut state, i, .Loop { one: changed, config: config.clone() })
     .Some(result)
 }
 
@@ -87,7 +87,7 @@ pub fn Board.loops(board: Board, session: str) -> Vec<(Task, gambit.loops.Loop)>
     board.state.with { mut state =>
         let out: Vec<(Task, gambit.loops.Loop)> = []
         for entry in state.entries {
-            if entry.task.session == session && !entry.task.status.is_over() && entry.work is .Loop { one, .. } {
+            if entry.task.session == session && !entry.task.status.is_over() && entry.work is .Other(held) && held.view() is .Loop { one, .. } {
                 out.push((entry.task.clone(), one.clone()))
             }
         }
@@ -275,7 +275,7 @@ pub fn Board.take_due(board: Board, session: str) -> Option<gambit.loops.Run> ne
     let taken: Option<(u64, gambit.loops.Run)> = board.state.with { mut state =>
         let next: Option<(u64, i64)> = .None
         for entry in state.entries {
-            if entry.task.session == session && !entry.task.status.is_over() && !entry.stop && entry.work is .Loop { one, .. } && one.phase is .Due {
+            if entry.task.session == session && !entry.task.status.is_over() && !entry.stop && entry.work is .Other(held) && held.view() is .Loop { one, .. } && one.phase is .Due {
                 let is_earlier = if next is .Some((_, best)) { one.next_at < best } else { true }
                 if is_earlier {
                     next = .Some((entry.number, one.next_at))
@@ -324,7 +324,7 @@ fn look_at_loops(state: BoardState, now: i64) -> Vec<Tick> {
         if entry.task.status.is_over() {
             continue
         }
-        if entry.work is .Loop { one, .. } {
+        if entry.work is .Other(held) && held.view() is .Loop { one, .. } {
             if entry.stop {
                 out.push(.Stop(entry.number))
             } else if one.phase is .Waiting && one.next_at <= now && entry.task.session == state.session {
@@ -423,8 +423,8 @@ fn allow_check(board: Board, number: u64, task: Task, one: gambit.loops.Loop, cf
             return .Err("Permission denied for its check.")
         }
         board.state.with { mut state =>
-            if find_number(state, number) is .Some(i) && state.entries[i].work.clone() is .Loop { one: kept, config } {
-                state.entries[i].work = .Loop { one: gambit.loops.Loop { agreed_check: command.clone(), ..kept.clone() }, config: config.clone() }
+            if find_number(state, number) is .Some(i) && other_work(state, i) is .Some(.Loop { one: kept, config }) {
+                set_other(mut state, i, .Loop { one: gambit.loops.Loop { agreed_check: command.clone(), ..kept.clone() }, config: config.clone() })
             }
         }
     }

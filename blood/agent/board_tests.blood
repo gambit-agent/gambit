@@ -156,8 +156,9 @@ test "what every agent is told is kept once" {
             let config = AgentConfig { agent_prompt: "guide", review_prompt: "review", system_prompt: "main", ..plain.config.clone() }
             board.add(task(id, "", false), Work.Agent(AgentWork { config, ..plain.clone() }))
         }
-        let kept = board.state.with { mut state => state.entries.map { entry => if entry.work is .Agent(agent) { agent.config.agent_prompt.len() + agent.config.system_prompt.len() } else { 9 } } }
-        assert kept == [0, 0]
+        // Both have the same settings, which the board keeps once and without the long texts.
+        let kept = board.state.with { mut state => state.kits.map { kit => kit.config.agent_prompt.len() + kit.config.review_prompt.len() + kit.config.system_prompt.len() } }
+        assert kept == [0]
         let .Some((_, .Agent(found))) = board.work_of(2) else { assert false; return }
         assert found.config.agent_prompt == "guide" && found.config.review_prompt == "review"
     })
@@ -595,7 +596,7 @@ priv fn kit_works() -> Vec<AgentWork> {
     let config = AgentConfig { workspace: gambit.tools.Workspace { root: "/w", readable: ["/skills/of/the/user"] }, model: "m", session: "s", data_dir: "/data", tools: .Some(["read", "grep"]), hooks }
     [
         AgentWork { role: roles[0].clone(), prompt: "one", first: "one", isolated: false, config: AgentConfig { me: "a", ..config.clone() } },
-        AgentWork { role: roles[0].clone(), prompt: "two", first: "two", isolated: false, config: AgentConfig { me: "b", depth: 1, ..config.clone() } },
+        AgentWork { role: roles[0].clone(), prompt: "two", first: "two", isolated: false, config: AgentConfig { me: "b", ..config.clone() } },
         // A folder of its own, another role, other tools: each of them is not what the first two have.
         AgentWork { role: roles[0].clone(), prompt: "three", first: "three", isolated: true, config: AgentConfig { me: "c", workspace: gambit.tools.Workspace { root: "/tree" }, ..config.clone() } },
         AgentWork { role: roles[1].clone(), prompt: "four", first: "four", isolated: false, config: AgentConfig { me: "d", ..config.clone() } },
@@ -612,12 +613,12 @@ test "agents with the same role and settings share them on the board, and each g
             board.add(kit_task(i), Work.Agent(works[i].clone()))
         }
         assert board.state.with { mut state => state.kits.len() == 4 }
-        // On the board an agent has the name of its role, what is its own, and which kit is its.
+        // On the board an agent has what is its own, and which kit is its. A kit is nobody's own.
         let is_lean = board.state.with { mut state =>
             let (.Agent(first), .Agent(second), .Agent(third)) = (state.entries[0].work.clone(), state.entries[1].work.clone(), state.entries[2].work.clone()) else { return false }
-            first.kit != 0 && first.kit == second.kit && third.kit != first.kit && first.role.name == works[0].role.name && first.role.tools.is_empty() && first.config.workspace.root.is_empty() && first.config.tools.is_none() && first.config.hooks == gambit.hooks.Hooks {} && first.config.me == "a" && second.config.depth == 1 && first.config.data_dir == "/data"
+            first.kit == second.kit && third.kit != first.kit && first.me == "a" && second.me == "b" && first.prompt == "one" && first.data_dir == "/data" && state.kits.all({ kit => kit.config.me.is_empty() })
         }
-        assert is_lean
+        assert is_lean && std.mem.size_of<Entry>() < 800
         // Whoever takes work off the board gets it as it was given, and whoever carries it out as well.
         for i in 0..works.len() {
             let .Some((_, .Agent(whole))) = board.work_of(i + 1) else { assert false; return }

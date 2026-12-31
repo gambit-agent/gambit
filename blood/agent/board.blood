@@ -136,9 +136,6 @@ pub struct AgentWork {
     /// Agents of a batch that run at the same time, and the batch's name.
     pub batch: str = "",
     pub width: u64 = 0,
-    /// On the board: which of its `kits` has the role and the settings that were taken out of this
-    /// work, because most agents have the same. 0 when it holds them itself. See `stow`.
-    kit: u64 = 0,
 }
 
 /// A review, or the check of what was fixed after one.
@@ -182,10 +179,40 @@ enum Turnout {
     Wait,
 }
 
+/// Work as an entry holds it. Of agents there are thousands on the board, most of them finished, so
+/// an agent is kept without its role and its settings, which most have alike and the board has once
+/// in `kits`. Other work is kept as it was given, behind a pointer, so that an entry stays small.
+/// `stow` makes it, and `Board.assignment` and `Board.work_of` give the work back whole.
+enum Kept {
+    Agent(KeptAgent),
+    Other(Box<Work>),
+}
+
+/// What is an agent's own of its work.
+struct KeptAgent {
+    /// Which of the board's `kits` has its role and its settings.
+    kit: u64,
+    /// What it is called in its settings, which are the same as those of others apart from that.
+    me: str,
+    prompt: str,
+    first: str,
+    isolated: bool,
+    history: Vec<gambit.providers.Message>,
+    asleep: bool,
+    passing: bool,
+    tree: Option<gambit.roles.Worktree>,
+    batch: str,
+    width: u64,
+    /// From its settings, because the board asks for them often: its team, and where Gambit keeps
+    /// its files.
+    team: str,
+    data_dir: str,
+}
+
 struct Entry {
     number: u64,
     task: Task,
-    work: Work,
+    work: Kept,
     mail: Vec<Letter> = [],
     /// Whether it still reads its mail.
     reads: bool = true,
@@ -782,7 +809,7 @@ fn Board.reopen(board: Board, id: str, prompt: str, background: bool) -> bool {
             let .Agent(old) = state.entries[i].work.clone() else { return .None }
             let cut_off = "[You were stopped before you finished. Your last actions may have taken effect without being recorded above; check before repeating them.]"
             let text = if state.entries[i].task.status is .Completed { prompt.clone() } else { "${cut_off}\n\n${prompt}" }
-            state.entries[i].work = .Agent(AgentWork { prompt: text, ..old })
+            state.entries[i].work = .Agent(KeptAgent { prompt: text, ..old })
         }
         state.entries[i].reads = true
         state.entries[i].stop = false
@@ -901,7 +928,7 @@ fn Board.end_work(board: Board, number: u64, status: TaskStatus, output: str, er
         // A member of a team that ends well leaves nothing to do either: its team has taken note in
         // `leave_team`, and whoever ran it starts the next one.
         let ends_well = status is .Completed && !state.entries[i].stop
-        is_quiet = if state.entries[i].work is .Agent(work) { work.config.team.is_empty() || ends_well } else { false }
+        is_quiet = if state.entries[i].work is .Agent(work) { work.team.is_empty() || ends_well } else { false }
         end_entry(mut state, i, status, output, error, now)
         close_stdin_state(mut state, number)
         let next = next_in_line(state, batch)
@@ -954,7 +981,7 @@ fn end_entry(mut state: BoardState, i: u64, status: TaskStatus, output: str, err
             others.push(entry.task.clone())
         }
     }
-    let text = if state.entries[i].work is .Review(work) && !work.report.is_empty() { work.report.clone() } else { report_of(task, output, others) }
+    let text = if state.entries[i].work is .Other(held) && held.view() is .Review(work) && !work.report.is_empty() { work.report.clone() } else { report_of(task, output, others) }
     let report = Letter.Report { title: task.title.clone(), text, ok: task.error.is_empty() }
     // An agent that is gone cannot use it, but the conversation can.
     if find_entry(state, task.started_by) is .Some(starter) && state.entries[starter].reads {
@@ -1336,9 +1363,9 @@ fn Board.add_output(board: Board, number: u64, bytes: [u8]) {
 /// the user's environment, which their settings hold twice. There may be a thousand of them, so the
 /// board keeps it once. `Board.commons` gives it to an agent that begins, and `work_of` puts it back.
 ///
-/// The role and the larger settings go to `kits`, where agents with the same ones share them: a
-/// thousand agents that have finished would otherwise each keep five kilobytes of them.
-fn stow(mut state: BoardState, move work: Work) -> Work {
+/// The role and the settings go to `kits`, where agents with the same ones share them: a thousand
+/// agents that have finished would otherwise each keep some kilobytes of them, and the room for them.
+fn stow(mut state: BoardState, move work: Work) -> Kept {
     match move work {
         .Agent(agent) => {
             if !agent.config.agent_prompt.is_empty() {
@@ -1353,74 +1380,55 @@ fn stow(mut state: BoardState, move work: Work) -> Work {
             if !env.is_empty() {
                 state.hook_env = env
             }
-            share_kit(mut state, mut agent)
-            .Agent(agent)
+            let AgentWork { role, prompt, first, isolated, config, history, asleep, passing, tree, batch, width } = move agent
+            let me = std.mem.take(mut config.me)
+            let (team, data_dir) = (config.team.clone(), config.data_dir.clone())
+            let kit = kit_for(mut state, move role, move config)
+            .Agent(KeptAgent { kit, me, prompt, first, isolated, history, asleep, passing, tree, batch, width, team, data_dir })
         }
-        other => other,
+        other => .Other(Box.new(other)),
     }
 }
 
 /// So many kinds of settings are kept before the board looks which of them are still in use.
 const KITS_ROOM: u64 = 32
 
-/// A role and the larger settings of agents, as the board keeps them for all that have the same.
+/// A role and settings of agents, as the board keeps them for all that have the same.
 struct Kit {
-    /// What the work of an agent names it by. No other kit ever has it.
+    /// What an agent on the board names it by. No other kit ever has it.
     id: u64,
+    /// Made of what differs most often. Only kits with the same one are compared in full, which
+    /// takes long: with agents in folders of their own there are as many kits as agents.
+    mark: u64,
     role: gambit.roles.Role,
-    workspace: gambit.tools.Workspace,
-    tools: Option<Vec<str>>,
-    roles: Vec<gambit.roles.Shelf>,
-    hooks: gambit.hooks.Hooks,
-    judge: Option<gambit.permissions.Judge>,
-    keys: gambit.accounts.Keys,
+    /// Without `me`, which every agent has for itself.
+    config: AgentConfig,
 }
 
-fn Kit.is_like(one: Kit, other: Kit) -> bool {
-    // The folder first: it is what differs when anything does.
-    one.workspace == other.workspace && one.role == other.role && one.tools == other.tools && one.roles == other.roles && one.hooks == other.hooks && one.judge == other.judge && one.keys == other.keys
-}
-
-/// Takes the role and the larger settings out of an agent's work, and notes in it which kit has them.
-/// Only its name is left of the role: the board asks for nothing else of an agent that does not run.
-fn share_kit(mut state: BoardState, mut agent: AgentWork) {
-    // It has none of its own: this is how the board keeps it already.
-    if agent.kit != 0 {
-        return
-    }
-    let name = agent.role.name.clone()
-    let kit = Kit {
-        id: 0,
-        role: std.mem.replace(mut agent.role, gambit.roles.Role { name, description: "", tools: [] }),
-        workspace: std.mem.replace(mut agent.config.workspace, gambit.tools.Workspace { root: "" }),
-        tools: std.mem.take(mut agent.config.tools),
-        roles: std.mem.take(mut agent.config.roles),
-        hooks: std.mem.replace(mut agent.config.hooks, gambit.hooks.Hooks {}),
-        judge: std.mem.take(mut agent.config.judge),
-        keys: std.mem.replace(mut agent.config.keys, gambit.accounts.Keys {}),
-    }
-    if state.kits.find_index({ one => one.is_like(kit) }) is .Some(at) {
-        agent.kit = state.kits[at].id
-        return
+/// The kit with this role and these settings: one that is there, or a new one.
+fn kit_for(mut state: BoardState, move role: gambit.roles.Role, move config: AgentConfig) -> u64 {
+    let mark = std.hash.fnv1a("${role.name}\n${config.workspace.root}\n${config.model}\n${config.session}\n${config.team}\n${config.batch}\n${config.depth} ${config.max_steps} ${config.ends_at} ${config.answer_by} ${config.window}")
+    if state.kits.find_index({ one => one.mark == mark && one.role == role && one.config == config }) is .Some(at) {
+        return state.kits[at].id
     }
     if state.kits.len() >= state.kits_room {
         drop_unused_kits(mut state)
     }
-    kit.id = state.next_kit
+    let id = state.next_kit
     state.next_kit += 1
-    agent.kit = kit.id
-    state.kits.push(kit)
+    state.kits.push(Kit { id, mark, role, config })
+    id
 }
 
-/// Throws away the kits that no work on the board names any more. Agents that work in a folder of
+/// Throws away the kits that no agent on the board names any more. Agents that work in a folder of
 /// their own each have a kit of their own, and leave it behind when they leave the board.
 ///
-/// Only work on the board names a kit: whatever is handed out has its settings put back first
-/// (`own_kit`), so none that is thrown away here is ever asked for.
+/// Only entries name a kit: whatever is handed out is whole again (`whole`), so none that is
+/// thrown away here is ever asked for.
 fn drop_unused_kits(mut state: BoardState) {
     let used: std.Set<u64> = Set.new()
     for entry in state.entries {
-        if entry.work is .Agent(agent) && agent.kit != 0 {
+        if entry.work is .Agent(agent) {
             let _ = used.insert(agent.kit)
         }
     }
@@ -1428,22 +1436,45 @@ fn drop_unused_kits(mut state: BoardState) {
     state.kits_room = std.num.max(state.kits.len() * 2, KITS_ROOM)
 }
 
-/// Puts back what `share_kit` took out, so that the work is as it was given to the board.
-fn own_kit(state: BoardState, mut agent: AgentWork) {
-    if agent.kit == 0 {
-        return
-    }
-    // It is there: see `drop_unused_kits`.
-    let .Some(at) = state.kits.find_index({ one => one.id == agent.kit }) else { return }
-    agent.role = state.kits[at].role.clone()
-    agent.config.workspace = state.kits[at].workspace.clone()
-    agent.config.tools = state.kits[at].tools.clone()
-    agent.config.roles = state.kits[at].roles.clone()
-    agent.config.hooks = state.kits[at].hooks.clone()
-    agent.config.judge = state.kits[at].judge.clone()
-    agent.config.keys = state.kits[at].keys.clone()
-    agent.kit = 0
+fn kit_at(state: BoardState, id: u64) -> Option<u64> { state.kits.find_index({ one => one.id == id }) }
+
+/// An agent's work as it was given to the board, apart from what `stow` keeps once for all. `.None`
+/// when its kit is gone, which does not happen: see `drop_unused_kits`.
+fn whole(state: BoardState, kept: KeptAgent) -> Option<AgentWork> {
+    let at = kit_at(state, kept.kit) ?? return .None
+    .Some(AgentWork {
+        role: state.kits[at].role.clone(),
+        prompt: kept.prompt.clone(),
+        first: kept.first.clone(),
+        isolated: kept.isolated,
+        config: AgentConfig { me: kept.me.clone(), ..state.kits[at].config.clone() },
+        history: kept.history.clone(),
+        asleep: kept.asleep,
+        passing: kept.passing,
+        tree: kept.tree.clone(),
+        batch: kept.batch.clone(),
+        width: kept.width,
+    })
 }
+
+/// Other work than an agent's at `i`, copied. `.None` for an agent.
+fn other_work(state: BoardState, i: u64) -> Option<Work> { if state.entries[i].work is .Other(held) { .Some(held.get()) } else { .None } }
+
+/// Puts other work than an agent's in the place of what is at `i`.
+fn set_other(mut state: BoardState, i: u64, move work: Work) { state.entries[i].work = .Other(Box.new(work)) }
+
+/// `set_other` that answers with what was there, without a copy. `.None` for an agent, which stays.
+fn swap_other(mut state: BoardState, i: u64, move work: Work) -> Option<Work> {
+    if state.entries[i].work is .Agent(_) {
+        return .None
+    }
+    match move std.mem.replace(mut state.entries[i].work, Kept.Other(Box.new(work))) {
+        .Other(held) => .Some(held.into_inner()),
+        .Agent(_) => .None,
+    }
+}
+
+fn Entry.is_loop(entry: Entry) -> bool { entry.work is .Other(held) && held.view() is .Loop { .. } }
 
 /// What `stow` took out, for an agent that begins.
 struct Commons {
@@ -1484,14 +1515,13 @@ fn Board.assignment(board: Board, number: u64) -> Option<Assigned> {
         if task.kind is .Side {
             return .Some(Assigned { task, work: .None, commons: Commons { guide: "", variables: [], env: [] } })
         }
-        match move state.entries[i].work.clone() {
-            .Agent(agent) => {
-                // With its own settings again: whether its hooks want the environment is in them.
-                own_kit(state, mut agent)
+        match state.entries[i].work {
+            .Agent(kept) => {
+                let agent = whole(state, kept) ?? return .None
                 let commons = commons_for(state, agent)
                 .Some(Assigned { task, work: .Some(Work.Agent(agent)), commons })
             }
-            other => .Some(Assigned { task, work: .Some(other), commons: Commons { guide: "", variables: [], env: [] } }),
+            .Other(held) => .Some(Assigned { task, work: .Some(held.get()), commons: Commons { guide: "", variables: [], env: [] } }),
         }
     }
 }
@@ -1520,14 +1550,14 @@ fn Board.what_is(board: Board, number: u64, now: i64) -> Called {
         if state.entries[i].task.created == 0 {
             state.entries[i].task.created = now
         }
-        if state.entries[i].work is .Loop { .. } { .Loop } else { .Work }
+        if state.entries[i].is_loop() { .Loop } else { .Work }
     }
 }
 
 fn Board.work_is_loop(board: Board, number: u64) -> bool {
     board.state.with { state =>
         match find_number(state, number) {
-            .Some(i) => state.entries[i].work is .Loop { .. },
+            .Some(i) => state.entries[i].is_loop(),
             .None => false,
         }
     }
@@ -1537,16 +1567,16 @@ fn Board.work_is_loop(board: Board, number: u64) -> bool {
 fn Board.work_of(board: Board, number: u64) -> Option<(Task, Work)> {
     board.state.with { mut state =>
         let i = find_number(state, number) ?? return .None
-        let work = match move state.entries[i].work.clone() {
-            .Agent(agent) => {
-                own_kit(state, mut agent)
+        let work = match state.entries[i].work {
+            .Agent(kept) => {
+                let agent = whole(state, kept) ?? return .None
                 agent.config.agent_prompt = state.guide.clone()
                 agent.config.review_prompt = state.review_guide.clone()
                 agent.config.git.variables = state.git_variables.clone()
                 agent.config.hooks.put_env(state.hook_env.clone())
                 Work.Agent(agent)
             }
-            other => other,
+            .Other(held) => held.get(),
         }
         .Some((state.entries[i].task.clone(), work))
     }
@@ -1567,10 +1597,10 @@ fn keep_knowledge(mut state: BoardState, number: u64, move work: AgentWork) {
     for k in 0..state.entries.len() {
         let at = state.entries.len() - 1 - k
         let task = state.entries[at].task
-        if state.entries[at].work is .Agent(old) && !old.history.is_empty() && task.status.is_over() && !home_of(old, task).is_empty() {
+        if state.entries[at].work is .Agent(old) && !old.history.is_empty() && task.status.is_over() && !home_at(old.data_dir, task).is_empty() {
             awake += 1
             if awake > AWAKE {
-                state.entries[at].work = .Agent(AgentWork { history: [], asleep: true, ..old.clone() })
+                state.entries[at].work = .Agent(KeptAgent { history: [], asleep: true, ..old.clone() })
             }
         }
     }

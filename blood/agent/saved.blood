@@ -67,17 +67,21 @@ pub fn task_folder(data_dir: str, session: str, id: str) -> str { gambit.paths.j
 fn lock_path(folder: str) -> str { gambit.paths.join(folder, "lock") }
 
 /// Where an agent is kept. Empty when nothing is.
-fn home_of(work: AgentWork, task: Task) -> str {
-    if work.config.data_dir.is_empty() || task.session.is_empty() { "" } else { task_folder(work.config.data_dir, task.session, task.id) }
+fn home_of(work: AgentWork, task: Task) -> str { home_at(work.config.data_dir, task) }
+
+/// Where a task of an agent is kept, or empty when nothing is.
+fn home_at(data_dir: str, task: Task) -> str {
+    if data_dir.is_empty() || task.session.is_empty() { "" } else { task_folder(data_dir, task.session, task.id) }
 }
 
-fn saved_agent(work: AgentWork) -> SavedAgent {
-    let cfg = work.config
+/// What is written down of an agent, from what an entry has of it and from its kit.
+fn saved_agent(kit: Kit, kept: KeptAgent) -> SavedAgent {
+    let cfg = kit.config
     SavedAgent {
-        role: work.role.clone(),
-        prompt: work.first.clone(),
-        isolated: work.isolated,
-        tree: work.tree.clone(),
+        role: kit.role.clone(),
+        prompt: kept.first.clone(),
+        isolated: kept.isolated,
+        tree: kept.tree.clone(),
         root: cfg.workspace.root.clone(),
         model: cfg.model.clone(),
         effort: cfg.reasoning_effort.clone(),
@@ -86,7 +90,7 @@ fn saved_agent(work: AgentWork) -> SavedAgent {
         max_steps: cfg.max_steps,
         tools: (cfg.tools ?? []).clone(),
         bounds: cfg.bounds.clone(),
-        passing: work.passing,
+        passing: kept.passing,
     }
 }
 
@@ -97,14 +101,17 @@ fn paper_of(state: BoardState, i: u64) -> (str, SavedTask) {
     let end = if task.finished > 0 { task.finished } else { std.perf.now_ns() }
     let ran = if task.started > 0 && end > task.started { end - task.started } else { 0 }
     let saved = SavedTask { task: Task { started: 0, finished: 0, ..task.clone() }, ran_ns: ran, output: entry.output.clone(), agent: .None, repeats: .None, review: .None, flow: .None }
-    let data_dir = match entry.work {
-        .Agent(assigned) => {
-            // Its role, its folder and its tools are written down, and the board keeps them elsewhere.
-            let whole = assigned.clone()
-            own_kit(state, mut whole)
-            saved.agent = .Some(saved_agent(whole))
-            return (home_of(assigned, task), saved)
+    let held = match entry.work {
+        .Agent(kept) => {
+            // Its role, its folder and its tools are in its kit.
+            if kit_at(state, kept.kit) is .Some(at) {
+                saved.agent = .Some(saved_agent(state.kits[at], kept))
+            }
+            return (home_at(kept.data_dir, task), saved)
         }
+        .Other(held) => held,
+    }
+    let data_dir = match held.view() {
         .Workflow(kept) => {
             saved.flow = .Some(SavedFlow { script: kept.script.clone(), args: kept.args.clone() })
             kept.config.data_dir.clone()
@@ -121,8 +128,8 @@ fn paper_of(state: BoardState, i: u64) -> (str, SavedTask) {
         }
         // One that was waited for is in the conversation already.
         .Command { data_dir, .. } => if task.background { data_dir.clone() } else { "" },
-        // A side conversation is not kept.
-        .Side(_) => "",
+        // A side conversation is not kept, and an agent is not kept like this.
+        .Side(_) | .Agent(_) => "",
     }
     (if data_dir.is_empty() { "" } else { task_folder(data_dir, task.session, task.id) }, saved)
 }
