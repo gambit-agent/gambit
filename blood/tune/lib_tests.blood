@@ -1,0 +1,80 @@
+namespace gambit.tune
+
+const HASH: str = "de2f82e560957ca8b3e1e00431b7f6a1"
+
+const NAMED: str = "a note\n*. blood$$std.hot\n.1 blood$$std.early\n*2 blood$$std.both\n!. blood$$std.called\n"
+
+fn module(triple: str) -> str {
+    "target triple = \"${triple}\"\n\ndefine hidden fastcc i64 @blood$$std.hot$$${HASH}(i64 %a) #0 {\n  ret i64 %a\n}\ndefine linkonce_odr hidden void @\"blood$$std.early_0a1b2c3d4e5f60718293$$${HASH}\"(ptr %p) align 64 #0 comdat {\n  ret void\n}\ndefine internal void @blood$$std.both$$${HASH}() #3 {\n  ret void\n}\ndefine hidden void @blood$$std.other$$${HASH}() #0 {\n  call void @blood$$std.hot$$${HASH}(i64 1) #0\n  ret void\n}\n\nattributes #0 = { nounwind \"a\"=\"b\" }\nattributes #3 = { cold }\n"
+}
+
+fn tuned(triple: str) -> str { tune(std.bytes.of_str(module(triple)), read_marks(NAMED)).to_str() ?? "" }
+
+/// What becomes of a line, in a module that has nothing else.
+fn tuned_line(line: str) -> str {
+    let text = tune(std.bytes.of_str("target triple = \"x86_64-unknown-linux-musl\"\n${line}\n}\nattributes #0 = { cold }\n"), read_marks(NAMED)).to_str() ?? ""
+    text.lines()[1].clone()
+}
+
+test "names lose what changes with the code, and nothing else" {
+    assert plain_name(b"blood$std.json.put_raw$f595f9f6105cec8f510eacd4c1ed43b9") == b"blood$std.json.put_raw"
+    assert plain_name(b"blood$std.Vec.push_d20a820f9ed3d75720e2f8$f595f9f6105cec8f510eacd4c1ed43b9") == b"blood$std.Vec.push"
+    assert plain_name(b"blood$std.hash_bytes$f595f9f6105cec8f510eacd4c1ed43b9") == b"blood$std.hash_bytes"
+    assert plain_name(b"main") == b"main"
+}
+
+test "hot functions stay as they are, the others become small" {
+    let ir = tuned("x86_64-unknown-linux-musl")
+    assert ir.contains("@blood$$std.hot$$${HASH}(i64 %a) #0 {")
+    assert ir.contains("@blood$$std.other$$${HASH}() #770 {")
+    assert ir.contains("attributes #0 = { nounwind \"a\"=\"b\" }\n")
+    assert ir.contains("attributes #770 = { minsize optsize nounwind \"a\"=\"b\" }\n")
+    // Nobody uses it.
+    assert !ir.contains("attributes #773")
+    // Calls stay as they are.
+    assert ir.contains("  call void @blood$$std.hot$$${HASH}(i64 1) #0\n")
+}
+
+test "functions of the start go to one place, as each system names it" {
+    let line = "@\"blood$$std.early_0a1b2c3d4e5f60718293$$${HASH}\"(ptr %p) align 64 #770 section"
+    assert tuned("x86_64-unknown-linux-musl").contains("${line} \".text_first\" comdat {")
+    assert tuned("arm64-apple-macosx15.0.0").contains("${line} \"__TEXT,__first,regular,pure_instructions\" comdat {")
+    assert tuned("x86_64-pc-windows-msvc").contains("${line} \".text$$a_first\" comdat {")
+    assert tuned("x86_64-unknown-linux-musl").contains("() #3 section \".text_start\" {")
+}
+
+test "what is only there to be inlined gets no place" {
+    assert tuned_line("define available_externally void @blood$$std.early$$${HASH}() #0 {") == "define available_externally void @blood$$std.early$$${HASH}() #770 {"
+}
+
+test "inlining becomes a wish, but for what is called all the time" {
+    assert tuned_line("define hidden void @blood$$std.called$$${HASH}() alwaysinline #0 {") == "define hidden void @blood$$std.called$$${HASH}() alwaysinline #0 {"
+    assert tuned_line("define hidden void @blood$$std.hot$$${HASH}() alwaysinline #0 {") == "define hidden void @blood$$std.hot$$${HASH}() inlinehint #0 {"
+    assert tuned_line("define internal void @__blood_drop() alwaysinline nounwind #0 comdat {") == "define internal void @__blood_drop() inlinehint nounwind #770 comdat {"
+}
+
+test "what ran is read from the report, whatever version of a function it was" {
+    let report = "Counters:\n  blood$$std.Vec.push_d20a820f9ed3d75720e2f8$$${HASH}:\n    Hash: 0x0a\n    Counters: 2\n    Block counts: [5000, 20]\n  blood$$std.Vec.push_aaaa820f9ed3d75720e2f8$$${HASH}:\n    Counters: 1\n    Block counts: [80]\n  <stdin>;main:\n    Counters: 1\n    Block counts: [1]\n  blood$$std.never$$${HASH}:\n    Counters: 1\n    Block counts: [0]\nInstrumentation level: IR\n"
+    assert read_counts(report) == [Count { name: "blood$$std.Vec.push", steps: 5_100, calls: 5_080 }, Count { name: "main", steps: 1, calls: 1 }]
+}
+
+/// One that is called once.
+priv fn did(name: str, steps: u64) -> Count { Count { name: name.clone(), steps, calls: 1 } }
+
+test "each kind of work marks what most of it goes into" {
+    let marks: Map<str, Mark> = Map.new()
+    note_kind(mut marks, "search", [did("a", 900_000), Count { name: "b", steps: 95_000, calls: 95_000 }, did("c", 5_000), did("d", 10)])
+    // Too little to matter, however large its share is.
+    note_kind(mut marks, "short", [did("e", 3_000)])
+    note_kind(mut marks, "start", [did("a", 7), did("f", 1), did("g", 1)])
+    note_kind(mut marks, "first", [did("a", 7), did("f", 1)])
+    note_kind(mut marks, "start", [did("f", 1)])
+    let list = list_of(marks)
+    assert list == "*1 a\n!. b\n*. c\n.1 f\n.2 g\n"
+    assert list_of(read_marks(list)) == list
+}
+
+test "a function without attributes, and what is no function, stay as they are" {
+    assert tuned_line("define void @main() {") == "define void @main() {"
+    assert tuned_line("declare void @blood$$std.other$$${HASH}() #0") == "declare void @blood$$std.other$$${HASH}() #0"
+}

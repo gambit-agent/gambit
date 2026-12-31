@@ -86,6 +86,33 @@ network.
 | `gambit.update` | `gambit update`, and the update offered in the terminal UI | `http`, `semver`, `cli` derive |
 | `gambit.cli` | `gambit -p` | `cli` derive |
 | `gambit.tui` | Terminal UI | `tui`, `fuzzy`, `diff`, `git` |
+| `gambit.tune` | Has clang make the program small and still fast. Only for building Gambit | |
+
+## The program that is released
+
+`blood build` makes every function as fast as it can be, or with `--opt z` every one as small as it can
+be. The first takes a third more room, and with the second a search takes twice as long. So `make build`
+and the releases go through `gambit.tune`. Blood takes it for clang, and it hands the code on to clang
+with a wish for each function. `blood/tune/functions.txt` names the few where the time goes, which stay
+fast, and those that run at the start. These are put next to each other, so that the system loads 1 MB
+of code for the first screen and not 9. All others are made small. The program does the same either way,
+and a plain `blood build gambit.app.main` works as ever.
+
+A list that is out of date only costs speed: a function it does not name is small. Make it again after
+larger changes, best before a release. `llvm-profdata` has to be as new as the clang that Blood uses.
+
+```sh
+blood build gambit.tune.main --release -o out/tune-clang
+export GAMBIT_CLANG=clang GAMBIT_DATA_HOME=/tmp/throwaway
+BLOOD_CC=$PWD/out/tune-clang blood build gambit.app.main --release --pgo generate=/tmp/runs -o out/counting
+LLVM_PROFILE_FILE=/tmp/runs/first-%p.profraw out/counting    # in a new folder: only quit
+LLVM_PROFILE_FILE=/tmp/runs/start-%p.profraw out/counting    # in a trusted folder: only quit
+LLVM_PROFILE_FILE=/tmp/runs/search-%p.profraw out/counting   # and so on, a name for each kind of work
+out/tune-clang record /tmp/runs
+```
+
+Give each kind of work a run of its own: a long answer while it comes in, scrolling, opening a long
+conversation, searches in many files, edits, scripts, images, many agents, a provider over TLS.
 
 ## A turn
 

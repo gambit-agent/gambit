@@ -18,9 +18,14 @@ check:
 test:
 	blood test
 
+# Stands in for clang: most functions become small, and the hot ones stay fast. See docs/architecture.md.
+# Blood asks a compiler only once who it is, so there is one for each list.
+TUNE = $(CURDIR)/out/tune-$(shell cksum < blood/tune/functions.txt | cut -d ' ' -f 1)-clang
+
 build:
 	mkdir -p out
-	blood build gambit.app.main --release -o out/gambit
+	blood build gambit.tune.main --release -o "$(TUNE)"
+	GAMBIT_CLANG="$${GAMBIT_CLANG:-$${BLOOD_CC:-clang}}" BLOOD_CC="$(TUNE)" blood build gambit.app.main --release -o out/gambit
 
 install: build
 	./out/gambit install
