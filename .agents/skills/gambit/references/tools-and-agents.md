@@ -8,7 +8,7 @@
 | `glob`, `grep` | Find files by name; search in them with a regular expression |
 | `lsp` | Ask a language server for definitions, uses, types, symbols and problems. Only when one is installed that is of use in the project |
 | `edit`, `write`, `patchFile` | Replace exact text, in several places of a file at once; write a whole file; apply a unified diff to one or more files |
-| `bash` | Run a command from the workspace folder. Stops after 10 minutes unless `timeoutMs` says otherwise; `background: true` returns at once. With `tty: true` as well it runs in a terminal of its own, for programs that ask for input |
+| `bash` | Run a command from the workspace folder. Waits 2 minutes by default (`timeoutMs`, at most 10 minutes), then gives a task ID and keeps running. With `background: true` it returns at once and a positive timeout stops the command. With `tty: true` as well it runs in a terminal of its own, for programs that ask for input |
 | `writeStdin` | Type into such a command, and read what it says. Rules and the mode judge what is typed like a command |
 | `viewImage` | Open an image file and see it. It asks about an image that `read` may not open, such as one in `/tmp`, except in Auto-accept where commands are free. Only for models that can see images |
 | `runScript` | Run a small Lua script that calls other tools; see below |

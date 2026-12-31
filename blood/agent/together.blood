@@ -8,7 +8,7 @@ namespace gambit.agent
 /// What was begun for a call.
 enum Begun {
     /// A command on the board, and its text.
-    Command { id: str, text: str },
+    Command { shell: Shell },
     Agent { id: str },
     Errand { number: u64 },
     /// It may not run, or did not get to work.
@@ -49,7 +49,7 @@ fn manner_of(call: gambit.providers.ToolCall) -> Manner {
             let args = gambit.tools.parse_args<SpawnAgentArgs>(call.function.arguments) catch { gambit.tools.ToolError { .. } => return .Alone }
             if args.background ?? false { .Alone } else { .Together }
         }
-        "read" | "glob" | "grep" => .InTurn,
+        "read" | "glob" | "grep" | "viewImage" => .InTurn,
         _ => if can_run_beside(name) { .Together } else { .Alone },
     }
 }
@@ -78,10 +78,10 @@ fn begin_call(cfg: AgentConfig, board: Board, active: Vec<gambit.tools.Active>, 
     let begun: Begun = try {
         match gambit.tools.canonical_id(ready.call.function.name) {
             "bash" => {
-                let (id, text) = start_shell(cfg, board, gambit.tools.parse_args<gambit.tools.BashArgs>(arguments)?)?
+                let shell = start_shell(cfg, board, gambit.tools.parse_args<gambit.tools.BashArgs>(arguments)?)?
                 // Its end is not to be reported: this step waits for it.
-                board.await_task(id, true)
-                .Command { id, text }
+                board.await_task(shell.id, true)
+                .Command(shell)
             }
             "spawnAgent" => {
                 let args = gambit.tools.parse_args<SpawnAgentArgs>(arguments)?
@@ -102,7 +102,7 @@ fn begin_call(cfg: AgentConfig, board: Board, active: Vec<gambit.tools.Active>, 
 fn finish_ahead(cfg: AgentConfig, board: Board, one: Ahead, messages: Vec<gambit.providers.Message>, upto: u64) -> (gambit.tools.ToolResult, ToolStatus) needs { Frontend, Outside, std.sys.Fs, std.sys.Process } {
     let result = match one.begun {
         .Over { result, status } => return (result.clone(), status),
-        .Command { id, text } => text_result(try shell_answer(cfg, board, id, text, messages, upto, .Already)),
+        .Command(shell) => text_result(try shell_answer(cfg, board, shell, messages, upto, .Already)),
         .Agent { id } => text_result(try agent_answer(cfg, board, id, finished_heading(id), .Already)),
         .Errand { number } => board.await_errand(cfg, number, { => offer_snapshot_prefix(cfg, .Some(board), messages, upto) }).whole(),
     }

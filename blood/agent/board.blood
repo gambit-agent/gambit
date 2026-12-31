@@ -220,8 +220,10 @@ struct Entry {
     output: str = "",
     /// How many wait for it.
     awaited: u64 = 0,
-    /// Its place in its batch is taken, though it may not run yet.
+    /// Its place in its batch is taken, or a command holds a core.
     has_room: bool = false,
+    /// A command that waits for a core.
+    queued: bool = false,
     /// How far it is written down while it waits for a place.
     paper: Paper = .Blank,
     /// When its cost was written down last.
@@ -252,6 +254,9 @@ pub struct BoardState {
     model_host: Option<str> = .None,
     /// Keys and logins, for requests beside the main one.
     keys: gambit.accounts.Keys = gambit.accounts.Keys {},
+    /// Commands that went on by themselves after their wait, until `Board.left_running` has told whoever
+    /// started them. A list of its own: thousands of agents end without having any.
+    moved: Vec<u64> = [],
     /// Work that was cut off when Gambit was closed, and the model does not know of yet.
     cut_off: Vec<u64> = [],
     /// `write_waiting` runs.
@@ -688,17 +693,42 @@ pub fn Board.take(board: Board, id: str) -> Vec<Letter> {
     }
 }
 
-pub fn Board.has_mail(board: Board, id: str) -> bool {
+/// Why a wait ended. Do not copy the report just to tell.
+@derive(Copy)
+enum NewsFrom {
+    User,
+    Starter,
+    Report,
+    Mate,
+    Hook,
+    Problems,
+}
+
+fn first_news(mail: Vec<Letter>) -> Option<NewsFrom> {
+    if mail.is_empty() {
+        return .None
+    }
+    .Some(match mail[0] {
+        .User(_) => .User,
+        .Starter(_) => .Starter,
+        .Report { .. } => .Report,
+        .Mate(_) => .Mate,
+        .Hook(_) => .Hook,
+        .Problems(_) => .Problems,
+    })
+}
+
+fn Board.news_from(board: Board, id: str) -> Option<NewsFrom> {
     board.state.with { mut state =>
         if id.is_empty() {
-            return !state.mail.is_empty()
+            return first_news(state.mail)
         }
-        match find_entry(state, id) {
-            .Some(i) => !state.entries[i].mail.is_empty(),
-            .None => false,
-        }
+        let i = find_entry(state, id) ?? return .None
+        first_news(state.entries[i].mail)
     }
 }
+
+pub fn Board.has_mail(board: Board, id: str) -> bool { board.news_from(id).is_some() }
 
 /// Says that an agent is about to finish. False when it still has letters to read: a letter is
 /// either read or refused, never taken and then lost.
@@ -764,6 +794,67 @@ fn Board.detach(board: Board, id: str) -> bool {
         }
         state.entries[i].task.background = true
         true
+    }
+}
+
+/// How much of `wait` is left for the command `id`, which counts from when it runs: before that it
+/// may stand in the queue for a core.
+fn Board.wait_left(board: Board, id: str, wait: u64) -> u64 {
+    board.state.with { mut state =>
+        let i = find_entry(state, id) ?? return 0
+        let started = state.entries[i].task.started
+        if state.entries[i].queued || started == 0 {
+            return wait
+        }
+        let gone = std.perf.now_ns() - std.num.min(started, std.perf.now_ns())
+        wait - std.num.min(wait, gone)
+    }
+}
+
+/// Check for a stop or completion and take the last lines in the same lock as the move.
+fn Board.background_shell(board: Board, id: str) -> Option<str> fails { gambit.tools.ToolError } {
+    let output: Option<str> = board.state.with { mut state =>
+        let i = find_entry(state, id) ?? return .None
+        if state.entries[i].task.status.is_over() {
+            return .None
+        }
+        if state.entries[i].stop {
+            return .None
+        }
+        state.entries[i].task.background = true
+        state.moved.push(state.entries[i].number)
+        let text = state.entries[i].output
+        .Some(if text.len() > MAX_REPORT { "[last output]\n${text[text.floor_char_boundary(text.len() - MAX_REPORT)..]}" } else { text.clone() })
+    }
+    if output.is_none() && board.task(id) is .Some(task) && !task.status.is_over() {
+        fail gambit.tools.ToolError { message: "[command stopped]" }
+    }
+    output
+}
+
+/// Whether there are commands somebody may have to be told about; see `left_running`.
+fn Board.has_moved(board: Board) -> bool { board.state.with { mut state => !state.moved.is_empty() } }
+
+/// Commands of `cfg` that went on by themselves after their wait and still run, each of them once.
+/// Whoever is about to end would miss their results without knowing.
+fn Board.left_running(board: Board, cfg: AgentConfig) -> Vec<Task> {
+    board.state.with { mut state =>
+        let out: Vec<Task> = []
+        let others: Vec<u64> = []
+        for number in std.mem.take(mut state.moved) {
+            let i = find_number(state, number) ?? continue
+            let task = state.entries[i].task
+            if task.status.is_over() {
+                continue
+            }
+            if task.session == cfg.session && task.started_by == cfg.me {
+                out.push(task.clone())
+            } else {
+                others.push(number)
+            }
+        }
+        state.moved = others
+        out
     }
 }
 
@@ -952,7 +1043,20 @@ fn Board.end_work(board: Board, number: u64, status: TaskStatus, output: str, er
     }
 }
 
+/// Gives back the core of a command, once.
+fn release_command(mut state: BoardState, i: u64) {
+    if state.entries[i].task.kind is .Command && state.entries[i].has_room {
+        state.entries[i].has_room = false
+        state.commands -= 1
+    }
+}
+
 fn end_entry(mut state: BoardState, i: u64, status: TaskStatus, output: str, error: str, now: u64) {
+    release_command(mut state, i)
+    if !state.moved.is_empty() {
+        let number = state.entries[i].number
+        state.moved.retain { one => one != number }
+    }
     let was_stopped = state.entries[i].stop
     let task = Task {
         status: if was_stopped { .Cancelled } else { status },
