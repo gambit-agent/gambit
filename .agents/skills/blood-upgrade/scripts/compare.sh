@@ -9,7 +9,7 @@ use "$(pin < workspace.blood)"
 kit="${GAMBIT_KIT:-$HOME/.cache/gambit-tasks/kit}"
 is_windows && [ -f "$kit/accept/all.sh" ] && [ -f "$kit/perf/bench.py" ] || fail "not compared: the kit is not on this computer"
 [ -d "$WORK/blood" ] || fail "run prepare.sh first"
-out="$WORK/compare"; db="$(native "$WORK/db")"; mkdir -p "$out/old" out
+out="$WORK/compare"; db="$(native "$STORES")"; mkdir -p "$out/old" out
 
 old_version="$(gh release view -R $GAMBIT_REPO --json tagName --jq .tagName)" || fail "could not read Gambit's releases"
 (
