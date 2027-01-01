@@ -43,18 +43,16 @@ echo "== version, packages and rewrite"
 git ls-files -z | tar cf "$WORK/before.tar" --null -T -
 # Blood's rewrite does not run on Windows, and `blood pkg update` takes a minute there instead of seconds. So WSL
 # does both, on a copy, and hands back a patch and the lock file.
-if is_windows; then
-  wsl_run rewrite.sh "$old" "$new" "$(in_wsl "$WORK")" > "$WORK/logs/rewrite.log" 2>&1 &
-else
-  bash "$HERE/rewrite.sh" "$old" "$new" "$WORK" > "$WORK/logs/rewrite.log" 2>&1 &
-fi
-rewrite=$!
+# Nothing here changes before that worked, so that this can be run again.
+rewrite() {
+  if is_windows; then wsl_run rewrite.sh "$old" "$new" "$(in_wsl "$WORK")"; else bash "$HERE/rewrite.sh" "$old" "$new" "$WORK"; fi
+}
+rewrite > "$WORK/logs/rewrite.log" 2>&1 || { tail -20 "$WORK/logs/rewrite.log"; fail "the packages or the rewrite failed"; }
 for file in workspace.blood .github/workflows/build.yml AGENTS.md CONTRIBUTING.md INSTALL.md README.md setup.sh setup.ps1; do
   # Also as it stands in a pattern: 0\.0\.31.
   sed -i "s/${old//./\\.}/$new/g; s/${old//./\\\\\\.}/${new//./\\\\.}/g" "$file"
 done
 sed -i "s/version ${old//./\\.}\./version $new./" docs/blood-project-plan.md
-wait $rewrite || { tail -20 "$WORK/logs/rewrite.log"; fail "the rewrite failed"; }
 cp "$WORK/package.lock" package.lock
 if grep -n "v${old//./\\.}\"" package.lock; then fail "package.lock still has Blood $old"; fi
 tail -4 "$WORK/logs/rewrite.log"

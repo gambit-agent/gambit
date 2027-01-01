@@ -11,5 +11,6 @@ if [ "$(printf '%s\n%s\n' "$old" "$new" | sort -V | tail -1)" = "$old" ]; then e
 branch="chore/blood-$new"
 pr="$(gh pr list -R $GAMBIT_REPO --head "$branch" --state all --json number,state --jq '.[0] | select(.) | "#\(.number) \(.state)"')" || fail "could not read the pull requests"
 if [ -n "$pr" ]; then echo "begun: Blood $new has pull request $pr"; exit 1; fi
-if git show-ref -q "refs/heads/$branch" || [ -n "$(git ls-remote --heads origin "$branch")" ]; then echo "begun: Blood $new has the branch $branch"; exit 1; fi
+there="$(git ls-remote --heads origin "$branch")" || fail "could not read the branches"
+if [ -n "$there" ] || git show-ref -q "refs/heads/$branch"; then echo "begun: Blood $new has the branch $branch"; exit 1; fi
 echo "new: $new (Gambit is on $old)"
