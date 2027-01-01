@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **Servers that only have an IPv6 address can be reached**: providers, MCP servers and pages. IPv4 still comes first where there is both. Rules can name such addresses, as in `WebFetch([::1]:3000)`. See [docs/permissions.md](docs/permissions.md#rules).
+
+### Changed
+- Gambit is built with Blood 0.0.29.
+- A web page whose tags are nested more than 512 deep is refused. Before, a page made for it could keep Gambit busy for a long time.
+
 ## [0.33.0] — 2026-12-31
 
 ### Changed

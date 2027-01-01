@@ -203,17 +203,27 @@ See [Next](#next).
 - `mcp.oauth` builds the requests of a sign-in and checks challenges and the redirect. The answers of
   authorization servers are read by Gambit: the package refuses a whole document for a `null` or for a
   number in quotes, and metadata of a server that is only named by the start of its address. For the
-  same reason `protected_resource_metadata_candidates` (0.0.28) is not used: it pairs each address with
+  same reason `protected_resource_metadata_candidates` is not used: it pairs each address with
   the one exact name its metadata may have.
 - `image.crop` is not used for sixel images: it needs an `Image` of its own, a copy of every pixel for
   each part that is shown.
-- `crypto` signs requests to Amazon Bedrock. Which implementation does it is chosen once, in
-  `gambit.app`, like the one for TLS. Checksums of what is no secret stay with `std.crypto`.
-- `tls.awslc` and `crypto.awslc` (0.0.28) put AWS-LC behind the same services, but are not used yet. They
-  have no archive for musl, and a package without one for the target stops the build, also when
-  its code is not reached. Gambit's programs for Linux are linked with musl. Once there is an archive,
-  it is a change of `gambit.app` alone. To try them on Windows, the `tar` of the system has to come
-  before the one of Git on the path.
+- `s3.sigv4` (0.0.29) signs requests to Amazon Bedrock, which is no S3, but wants the same. It is given the
+  path as it is sent, with `PathEncoding.Single`. `.Double` would need it decoded, and the slash in the
+  name of an inference profile would then end a part of the path.
+- `crypto` does the keyed part of that. Which implementation does it is chosen once, in `gambit.app`,
+  like the one for TLS. Checksums of what is no secret stay with `std.crypto`.
+- `tls.awslc` and `crypto.awslc` put AWS-LC behind the same services, but are not used yet. They have no
+  archive for musl (looked at again with 0.0.29), and a package without one for the target stops the
+  build, also when its code is not reached. Gambit's programs for Linux are linked with musl. Once
+  there is an archive, it is a change of `gambit.app` and the `caps` of the two packages, which need
+  `.Random`. To try them on Windows, the `tar` of the system has to come before the one of Git on the
+  path.
+- `html.parse` (0.0.29) reads web pages, and `gambit.web` decides what their tags mean for the text.
+  `Tree.text_content` is not used: it has no Markdown, and keeps scripts and menus.
+- `http` connects to IPv6 addresses since 0.0.29, in the order the system gives them. Gambit puts those of
+  IPv4 first (`gambit.providers.Ipv4First`): on Windows, `localhost` is `::1` before `127.0.0.1`, and a
+  port nobody listens on there costs two seconds for each connection to Ollama or LM Studio. It can go
+  when `http` tries addresses side by side.
 - Addresses are read by `std.url` and `http.parse_url`. What is signed for Amazon Bedrock is what
   `http.parse_url` says, as the client sends its `Host` by that.
 - `semver` reads and orders versions for `gambit update`. What it allows behind a plus is refused.
