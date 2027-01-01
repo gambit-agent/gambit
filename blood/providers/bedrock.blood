@@ -319,7 +319,7 @@ fn bedrock_request(access: Access, request: ChatRequest, model: ModelName) -> ht
     if (access.key.is_empty() || !access.aws_region.is_empty()) && region_problem(access.aws_region) is .Some(why) {
         fail ChatError.Refused { detail: why.clone() }
     }
-    let encoded = encode_aws(model.name)
+    let encoded = std.enc.percent_encode(model.name, .Component)
     let url = "${without_slash(access.base_url)}/model/${encoded}/converse-stream"
     let body = bedrock_body(request, model)
     let request_out = with_header(http.ClientRequest.post(url), "User-Agent", "gambit")?
@@ -330,9 +330,8 @@ fn bedrock_request(access: Access, request: ChatRequest, model: ModelName) -> ht
         if access.access_key.is_empty() || access.secret_key.is_empty() {
             fail ChatError.Refused { detail: "Bedrock is not connected. Set AWS_BEARER_TOKEN_BEDROCK, or AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY, or a profile in ~/.aws/credentials." }
         }
-        let date = amz_date(std.sys.Clock.wall())
         let signed = request_out
-        for (name, value) in sigv4_headers("POST", url, body, access, BEDROCK_SERVICE, date)? {
+        for (name, value) in sigv4_headers("POST", url, body, access, BEDROCK_SERVICE, std.sys.Clock.wall())? {
             signed = with_header(signed, name, value)?
         }
         signed
@@ -604,7 +603,7 @@ struct BedrockProfileList {
     next_token: Option<str> = .None,
 }
 
-fn bedrock_get(url: str, access: Access, date: str) -> (u16, str) needs {
+fn bedrock_get(url: str, access: Access) -> (u16, str) needs {
     crypto.Crypto,
     http.Tls,
     std.sys.Net,
@@ -621,7 +620,7 @@ fn bedrock_get(url: str, access: Access, date: str) -> (u16, str) needs {
             fail ChatError.Refused { detail: "Bedrock is not connected. Set AWS_BEARER_TOKEN_BEDROCK, or AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY, or a profile in ~/.aws/credentials." }
         }
         let signed = request
-        for (name, value) in sigv4_headers("GET", url, "", access, BEDROCK_SERVICE, date)? {
+        for (name, value) in sigv4_headers("GET", url, "", access, BEDROCK_SERVICE, std.sys.Clock.wall())? {
             signed = with_header(signed, name, value)?
         }
         signed
@@ -657,8 +656,7 @@ fn bedrock_list_models(access: Access) -> Vec<ModelInfo> needs {
     } else {
         without_slash(access.control_url)
     }
-    let date = amz_date(std.sys.Clock.wall())
-    let (status, text) = bedrock_get("${base}/foundation-models?byOutputModality=TEXT", access, date)?
+    let (status, text) = bedrock_get("${base}/foundation-models?byOutputModality=TEXT", access)?
     if status < 200 || status >= 300 {
         fail ChatError.Status { status, detail: read_error(text).0, wait_ms: .None }
     }
@@ -682,7 +680,7 @@ fn bedrock_list_models(access: Access) -> Vec<ModelInfo> needs {
     }
     // Inference profiles are what most models need to be called. A failure here leaves the
     // foundation models.
-    let profiles = (try bedrock_get("${base}/inference-profiles?maxResults=1000", access, date)).ok() ?? (0u16, "")
+    let profiles = (try bedrock_get("${base}/inference-profiles?maxResults=1000", access)).ok() ?? (0u16, "")
     if profiles.0 >= 200 && profiles.0 < 300 {
         let page = std.json.decode<BedrockProfileList>(profiles.1) ?? BedrockProfileList {}
         for profile in page.summaries {
