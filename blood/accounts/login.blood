@@ -349,6 +349,22 @@ fn save_codex(path: str, file: std.json.Value, login: Credential) needs { std.sy
     std.sys.Fs.write_atomic(path, "${text}\n") ?? ()
 }
 
+fn Keys.codex_token(keys: Keys) -> Option<str> {
+    let given = keys.variable("OPENAI_CODEX_ACCESS_TOKEN")
+    if given.is_some() { given } else { keys.variable("CODEX_ACCESS_TOKEN") }
+}
+
+fn Keys.codex_file(keys: Keys) -> str { keys.variable("CODEX_AUTH_FILE") ?? gambit.paths.join(gambit.paths.join(keys.home, ".codex"), "auth.json") }
+
+/// Whether the `codex` program is signed in. Asks nobody, so its login may have run out.
+pub fn Keys.has_codex(keys: Keys) -> bool needs { std.sys.Fs } {
+    if keys.codex_token().is_some() {
+        return true
+    }
+    let .Ok((_, login)) = try read_codex(keys.codex_file()) else { return false }
+    filled(login.accessToken).is_some() || filled(login.refreshToken).is_some()
+}
+
 fn Keys.codex_access(keys: Keys) -> gambit.providers.Access needs {
     http.Tls,
     std.sys.Net,
@@ -357,14 +373,10 @@ fn Keys.codex_access(keys: Keys) -> gambit.providers.Access needs {
     http.HostLookup,
     std.sys.Fs,
 } fails { gambit.providers.ChatError } {
-    let given = keys.variable("OPENAI_CODEX_ACCESS_TOKEN")
-    if given.is_none() {
-        given = keys.variable("CODEX_ACCESS_TOKEN")
-    }
-    if given is .Some(token) {
+    if keys.codex_token() is .Some(token) {
         return login_access(Credential { accessToken: .Some(token) })
     }
-    let path = keys.variable("CODEX_AUTH_FILE") ?? gambit.paths.join(gambit.paths.join(keys.home, ".codex"), "auth.json")
+    let path = keys.codex_file()
     let (_, known) = read_codex(path)?
     if is_good(known, wall_ms()) {
         return login_access(known)

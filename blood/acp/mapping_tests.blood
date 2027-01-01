@@ -68,16 +68,34 @@ test "long output is cut between letters" {
 }
 
 test "the settings always hold the chosen model" {
-    let known: Vec<gambit.providers.ModelInfo> = [gambit.providers.ModelInfo { id: "a/one", name: "One" }]
+    let known: Vec<gambit.providers.ModelInfo> = [gambit.providers.ModelInfo { id: "a/one", name: "One" }, gambit.providers.ModelInfo { id: "anthropic:claude-x", name: "Claude" }]
     let none = options_of(Setup { models: known.clone() })
-    assert none[0].currentValue == NO_MODEL && none[0].options.len() == 2
+    // A routed model also offers the fastest host; another provider does not.
+    assert none[0].currentValue == NO_MODEL && none[0].options.map({ choice => choice.value.clone() }) == [NO_MODEL, "a/one", "a/one:nitro", "anthropic:claude-x"]
+    assert none[0].options[2].name == "One (nitro)" && none[0].options[2].description == .Some("a/one:nitro")
     let other = options_of(Setup { model: "b/two", models: known.clone(), mode: .Plan, effort: .Some("high") })
     assert other[0].options[0].value == "b/two" && other[1].currentValue == "plan" && other[2].currentValue == "high"
-    assert options_of(Setup { model: "a/one", models: known })[0].options.len() == 1
+    assert options_of(Setup { model: "a/one", models: known.clone() })[0].options.map({ choice => choice.value.clone() }) == ["a/one", "a/one:nitro", "anthropic:claude-x"]
+    assert options_of(Setup { model: "a/one:nitro", models: known })[0].currentValue == "a/one:nitro"
     // Every value of a selector is one it offers.
     for option in other {
         assert option.options.any { choice => choice.value == option.currentValue }
     }
+}
+
+/// A model of which nothing is known but its id and name.
+priv fn model_of(id: str, name: str) -> gambit.providers.ModelInfo { gambit.providers.ModelInfo { id: id.clone(), name: name.clone() } }
+
+test "the models of other providers are offered first, then OpenRouter's as its list ranks them" {
+    let models: Vec<gambit.providers.ModelInfo> = [
+        model_of("a/first", "A First"), model_of("a/second", "A Second"), model_of("a/later", "A Later"),
+        model_of("b/only", "B Only"), model_of("c/one", "C One"), model_of("unlisted/z", "Z"),
+        model_of("chatgpt:gpt-5.5", "GPT-5.5"), model_of("codex/gpt-5.5", "Codex GPT-5.5"),
+    ]
+    let ordered = offered_models(models).map({ one => one.id.clone() })
+    // Other providers keep their order; then OpenRouter's in the order its list came.
+    assert ordered == ["chatgpt:gpt-5.5", "codex/gpt-5.5", "a/first", "a/second", "a/later", "b/only", "c/one", "unlisted/z"]
+    assert offered_models([]).is_empty()
 }
 
 test "the efforts of a model come from its own list when it has one" {
