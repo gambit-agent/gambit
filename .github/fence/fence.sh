@@ -22,8 +22,9 @@ case "$1" in
     for port_of_names in udp tcp; do
       sudo iptables -I OUTPUT -p "$port_of_names" --dport 53 -m owner --uid-owner "$name" -j REJECT
     done
-    # What was installed or downloaded before, such as Blood and its packages. Not with cp: that brings along the
-    # access lists of GitHub's machines, and Blood takes no folder that has some.
+    # Every new folder in /home gets an access list on GitHub's machines, and Blood takes no cache that has one.
+    sudo setfacl -R -b -k "$home"
+    # What was installed or downloaded before, such as Blood and its packages.
     for folder in .blood .cache .bun .local; do
       [ ! -d "$HOME/$folder" ] || sudo tar -C "$HOME" -cf - "$folder" | sudo -u "$name" tar -C "$home" -xpf -
     done
