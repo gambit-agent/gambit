@@ -1,0 +1,206 @@
+name: Docs
+
+# After each change of Gambit on main, Claude checks whether guides, built-in skills, examples, changelog and
+# pictures still fit, as .agents/skills/update-docs says, and corrects them in one pull request that stays open
+# until it is merged. The website takes the guides from a release, see gambit-agent/gambit-docs.
+# Needs the secret CLAUDE_CODE_OAUTH_TOKEN (`claude setup-token`). Without it, nothing happens.
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'blood/**'
+      - '!blood/**/*_tests.blood'
+      - '!blood/skills/texts.blood'
+      - 'install*'
+      - 'scripts/pictures/**'
+      - '.github/workflows/review.yml'
+  workflow_dispatch:
+    inputs:
+      from:
+        description: 'Check everything since this commit or tag, instead of since the last time'
+        default: ''
+
+permissions: {}
+
+# One after the other. Of those that wait, only the newest runs, and it looks at everything since the last one.
+concurrency:
+  group: docs
+  cancel-in-progress: false
+
+env:
+  BRANCH: docs/update
+
+jobs:
+  write:
+    if: github.repository_owner == 'gambit-agent'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    # Claude runs commands here, so there is nothing to write with.
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      changed: ${{ steps.result.outputs.changed }}
+      base: ${{ steps.range.outputs.base }}
+    env:
+      HAS_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN != '' }}
+    steps:
+      - name: Explain what is missing
+        if: env.HAS_TOKEN != 'true'
+        run: echo "::notice title=Docs::Not checked, because the secret CLAUDE_CODE_OAUTH_TOKEN is not set."
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: env.HAS_TOKEN == 'true'
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: What was checked last
+        if: env.HAS_TOKEN == 'true'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .docs-checked
+          key: docs-checked-${{ github.sha }}
+          restore-keys: docs-checked-
+
+      - name: Find the range
+        id: range
+        if: env.HAS_TOKEN == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FROM: ${{ inputs.from }}
+        run: |
+          from="$FROM"
+          if [ -z "$from" ] && [ -f .docs-checked ]; then from="$(cat .docs-checked)"; fi
+          rm -f .docs-checked
+          git merge-base --is-ancestor "${from:-none}" HEAD 2> /dev/null || from="$(git describe --tags --abbrev=0 --match 'v*')"
+          from="$(git rev-parse "$from^{commit}")"
+          echo "from=$from" >> "$GITHUB_OUTPUT"
+          echo "Checking $from..$GITHUB_SHA"
+          git log --oneline "$from..$GITHUB_SHA"
+          # The pull request that is open goes on, with whatever people have changed in it.
+          base="$GITHUB_SHA"
+          if [ -n "$(gh pr list -R "$GITHUB_REPOSITORY" --head "$BRANCH" --state open --json number --jq '.[].number')" ]; then
+            git fetch -q origin "$BRANCH"
+            git -c user.name=docs -c user.email=docs@localhost merge -q --no-edit FETCH_HEAD || { echo "::error title=Docs::$BRANCH does not merge with main. Merge or close its pull request."; exit 1; }
+            base="$(git rev-parse FETCH_HEAD)"
+          fi
+          echo "base=$base" >> "$GITHUB_OUTPUT"
+          git rev-parse HEAD > "$RUNNER_TEMP/start"
+
+      - name: Install what is needed
+        if: env.HAS_TOKEN == 'true'
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -yq clang python3-pil fonts-dejavu-core > /dev/null
+          version=$(sed -n 's/^ *toolchain: "\([0-9.]*\)".*/\1/p' workspace.blood)
+          curl -fsSL --retry 5 -o "$RUNNER_TEMP/install-blood.sh" "https://raw.githubusercontent.com/anomalyco/blood/v$version/tools/install/install.sh"
+          sh "$RUNNER_TEMP/install-blood.sh" --version "$version"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          npm install -g --silent @anthropic-ai/claude-code@2.1.358
+
+      - name: Build Gambit
+        if: env.HAS_TOKEN == 'true'
+        run: |
+          mkdir -p out
+          blood pkg fetch
+          blood build gambit.app.main -o out/gambit
+
+      - name: Check and correct the docs
+        if: env.HAS_TOKEN == 'true'
+        timeout-minutes: 40
+        env:
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          MODEL: ${{ vars.DOCS_MODEL || 'claude-opus-5-6' }}
+          FROM: ${{ steps.range.outputs.from }}
+        run: |
+          claude -p "Follow .agents/skills/update-docs/SKILL.md for the commits $FROM..$GITHUB_SHA. Gambit is built: out/gambit. Write the description into $RUNNER_TEMP/description.md." \
+            --model "$MODEL" --dangerously-skip-permissions --disallowedTools WebFetch WebSearch --no-session-persistence
+
+      - name: Look at the result
+        id: result
+        if: env.HAS_TOKEN == 'true'
+        env:
+          TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+        run: |
+          git add -A
+          if git diff --cached --quiet "$(cat "$RUNNER_TEMP/start")"; then
+            echo "Everything fits. Nothing had to change." | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          allowed='^(README|INSTALL|CONTRIBUTING|CHANGELOG|DESIGN|AGENTS)\.md$|^docs/|^\.agents/skills/gambit(-config)?/|^scripts/pictures/(scenes|model)\.py$|^blood/skills/texts\.blood$'
+          other="$(git diff --cached --name-only "$(cat "$RUNNER_TEMP/start")" | grep -vE "$allowed" || true)"
+          if [ -n "$other" ]; then echo "::error title=Docs::Files were changed that are none of its business: $other"; exit 1; fi
+          # What is built into the program has to be what the skills say.
+          blood run gambit.pack.main
+          git add -A
+          blood check
+          blood test gambit.skills gambit.pack
+          git diff --cached --binary "$(cat "$RUNNER_TEMP/start")" > "$RUNNER_TEMP/docs.patch"
+          [ -s "$RUNNER_TEMP/description.md" ] || echo "The docs did not fit the program any more." > "$RUNNER_TEMP/description.md"
+          if grep -qF "$TOKEN" "$RUNNER_TEMP/docs.patch" "$RUNNER_TEMP/description.md"; then echo "::error title=Docs::The token is in the result."; exit 1; fi
+          cat "$RUNNER_TEMP/description.md" >> "$GITHUB_STEP_SUMMARY"
+          echo "changed=true" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: steps.result.outputs.changed == 'true'
+        with:
+          name: docs
+          path: |
+            ${{ runner.temp }}/docs.patch
+            ${{ runner.temp }}/description.md
+          retention-days: 14
+
+      - name: Remember what was checked
+        if: env.HAS_TOKEN == 'true'
+        run: echo "$GITHUB_SHA" > .docs-checked
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: env.HAS_TOKEN == 'true'
+        with:
+          path: .docs-checked
+          key: docs-checked-${{ github.sha }}-${{ github.run_id }}
+
+  propose:
+    # Apart from the other job: this one may write, so it runs nothing of what was written.
+    needs: write
+    if: needs.write.outputs.changed == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      pull-requests: write
+      actions: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: docs
+          path: ${{ runner.temp }}
+      - name: Open or update the pull request
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASE: ${{ needs.write.outputs.base }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git fetch -q origin "$BASE"
+          git checkout -q -b "$BRANCH" "$BASE"
+          # As in the other job, which wrote its patch on top of this.
+          git merge -q --no-edit "$GITHUB_SHA"
+          git apply --index "$RUNNER_TEMP/docs.patch"
+          git commit -qm "docs: what Gambit does now" -m "Checked up to $GITHUB_SHA." -m "Co-Authored-By: Claude <noreply@anthropic.com>"
+          number="$(gh pr list --head "$BRANCH" --state open --json number --jq '.[].number')"
+          if [ -n "$number" ]; then
+            # Fails when somebody has pushed in the meantime. The next run takes that along.
+            git push -q origin "$BRANCH"
+            gh pr comment "$number" --body-file "$RUNNER_TEMP/description.md"
+          else
+            # Without a pull request, the branch is left over from one that was merged or closed.
+            git push -q --force origin "$BRANCH"
+            { cat "$RUNNER_TEMP/description.md"; printf '\n\n---\nWritten by [the workflow "Docs"](%s). Merge it before the next release: the skills in it are built into the program.\n' "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"; } > body.md
+            gh pr create --head "$BRANCH" --base main --title "docs: what Gambit does now" --body-file body.md
+          fi
+          # GitHub starts no checks for what a workflow pushes.
+          gh workflow run ci.yml --ref "$BRANCH"

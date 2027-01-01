@@ -9,6 +9,10 @@ on:
       version:
         description: 'Version, such as 0.27.0, or 0.27.0-blood.1 for a pre-release'
         required: true
+      without-docs:
+        description: 'Release although a correction of the docs is open'
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -18,8 +22,29 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  docs:
+    # The built-in skills are part of the program, so a correction that waits would come one release late.
+    name: Docs
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      pull-requests: read
+      actions: read
+    steps:
+      - name: Is a correction waiting?
+        if: ${{ !inputs.without-docs }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          open="$(gh pr list --head docs/update --state open --json url --jq '.[].url')"
+          if [ -n "$open" ]; then echo "::error title=Docs::Merge $open first, or run this again with without-docs."; exit 1; fi
+          running="$(gh run list --workflow docs.yml --branch main --limit 5 --json status,url --jq '[.[] | select(.status != "completed")][0].url // empty')"
+          if [ -n "$running" ]; then echo "::error title=Docs::The docs are being checked: $running. Wait for it, or run this again with without-docs."; exit 1; fi
+
   build:
     name: Build
+    needs: docs
     uses: ./.github/workflows/build.yml
     with:
       version: ${{ inputs.version }}
