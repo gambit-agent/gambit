@@ -22,6 +22,10 @@ case "$1" in
     for port_of_names in udp tcp; do
       sudo iptables -I OUTPUT -p "$port_of_names" --dport 53 -m owner --uid-owner "$name" -j REJECT
     done
+    # The services of the system that look up names, or do other things, for whoever asks.
+    for socket in /run/systemd/resolve/io.systemd.Resolve* /run/dbus/system_bus_socket; do
+      [ ! -S "$socket" ] || sudo setfacl -m "u:$name:---" "$socket"
+    done
     # Every new folder in /home gets an access list on GitHub's machines, and Blood takes no cache that has one.
     sudo setfacl -R -b -k "$home"
     # What was installed or downloaded before, such as Blood and its packages.
@@ -36,6 +40,9 @@ case "$1" in
     sudo chmod g+rwx,+t "$GITHUB_WORKSPACE"
     sudo -u "$name" -H git config --global --add safe.directory '*'
     if sudo -u "$name" -H curl -s --max-time 5 -o /dev/null https://api.github.com; then echo "The fence has a hole." >&2; exit 1; fi
+    if sudo -u "$name" -H getent hosts example.com > /dev/null || sudo -u "$name" -H resolvectl query example.com > /dev/null 2>&1; then
+      echo "The fence has a hole: names." >&2; exit 1
+    fi
     if sudo -u "$name" -H sudo -n true 2> /dev/null; then echo "The fence has a hole: sudo." >&2; exit 1; fi
     TOKEN="$TOKEN" nohup python3 "$here/proxy.py" "$port" > "$RUNNER_TEMP/proxy.log" 2>&1 &
     sleep 1
