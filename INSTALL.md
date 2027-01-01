@@ -120,7 +120,7 @@ Supported release targets:
 
 ## Install From Source
 
-This needs [Blood](https://github.com/anomalyco/blood) 0.0.29.
+This needs [Blood](https://github.com/anomalyco/blood) 0.0.30 and the Clang it asks for: 16 or newer on Linux x64 and Windows, 18 on Linux arm64, and on a Mac Apple Clang 17 (`clang --version`).
 
 ```bash
 git clone https://github.com/gambit-agent/gambit.git

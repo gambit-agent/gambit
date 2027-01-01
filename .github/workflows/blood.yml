@@ -1,0 +1,79 @@
+name: New Blood
+
+# Looks for a new version of Blood every hour. When there is one, it calls the scheduled task "New Blood" in
+# the maintainer's T3 Code, where an agent moves Gambit to it and opens a pull request. What the agent does is
+# in .agents/skills/blood-upgrade. The address is the secret BLOOD_WEBHOOK; without it this only looks.
+on:
+  schedule:
+    - cron: '23 * * * *'
+  workflow_dispatch:
+    inputs:
+      again:
+        description: 'Call the agent also when it was called for this version before'
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  pull-requests: read
+
+concurrency:
+  group: new-blood
+
+jobs:
+  look:
+    if: github.repository_owner == 'gambit-agent' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Look for a new version
+        id: look
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          code=0
+          found="$(bash .agents/skills/blood-upgrade/scripts/latest.sh)" || code=$?
+          echo "$found" | tee -a "$GITHUB_STEP_SUMMARY"
+          [ "$code" -le 1 ] || exit "$code"
+          if [ "$code" = 0 ]; then
+            version="$(sed -n 's/^new: \([0-9.]*\) .*/\1/p' <<< "$found")"
+            [ -n "$version" ]
+            echo "version=$version" >> "$GITHUB_OUTPUT"
+          fi
+
+      # The agent makes a branch, which the script sees. Until then, and while the computer of the agent is off,
+      # this remembers that it was called.
+      - name: Was the agent called for it?
+        id: called
+        if: steps.look.outputs.version != ''
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: called-for-blood
+          key: called-for-blood-${{ steps.look.outputs.version }}
+
+      - name: Call the agent
+        id: call
+        if: steps.look.outputs.version != '' && (steps.called.outputs.cache-hit != 'true' || inputs.again)
+        env:
+          WEBHOOK: ${{ secrets.BLOOD_WEBHOOK }}
+          VERSION: ${{ steps.look.outputs.version }}
+        run: |
+          if [ -z "$WEBHOOK" ]; then
+            echo "::warning::Blood $VERSION is out, but the secret BLOOD_WEBHOOK is not set, so nobody was called."
+            exit 0
+          fi
+          # The address is a secret: curl must not print it.
+          curl -fsS --retry 5 --max-time 30 -o /dev/null -H 'Content-Type: application/json' \
+            --data "{\"version\":\"$VERSION\"}" "$WEBHOOK" 2> /dev/null || { echo "The webhook did not take it." >&2; exit 1; }
+          echo "$VERSION" > called-for-blood
+          echo "done=true" >> "$GITHUB_OUTPUT"
+          echo "The agent was called for Blood $VERSION." >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Remember it
+        if: steps.call.outputs.done == 'true' && steps.called.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: called-for-blood
+          key: called-for-blood-${{ steps.look.outputs.version }}

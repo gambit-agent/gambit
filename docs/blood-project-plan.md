@@ -1,7 +1,7 @@
 # Gambit in Blood: plan and parity checklist
 
 Goal: feature parity with the TypeScript version, then remove it, so that about 99% of the
-repository is well-organized [Blood](https://github.com/anomalyco/blood), version 0.0.29. The
+repository is well-organized [Blood](https://github.com/anomalyco/blood), version 0.0.30. The
 TypeScript version was removed on 2026-12-28, when branch `blood/rewrite` was merged into `main`. Its
 last state is commit `1fbb91b`. History and reasons are in [`blood-migration.md`](blood-migration.md).
 
@@ -213,7 +213,7 @@ See [Next](#next).
 - `crypto` does the keyed part of that. Which implementation does it is chosen once, in `gambit.app`,
   like the one for TLS. Checksums of what is no secret stay with `std.crypto`.
 - `tls.awslc` and `crypto.awslc` put AWS-LC behind the same services, but are not used yet. They have no
-  archive for musl (looked at again with 0.0.29), and a package without one for the target stops the
+  archive for musl (looked at again with 0.0.30), and a package without one for the target stops the
   build, also when its code is not reached. Gambit's programs for Linux are linked with musl. Once
   there is an archive, it is a change of `gambit.app` and the `caps` of the two packages, which need
   `.Random`. To try them on Windows, the `tar` of the system has to come before the one of Git on the

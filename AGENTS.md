@@ -1,6 +1,6 @@
 # Repository Guidelines
 
-Gambit is a coding agent for the terminal, written in Blood 0.0.29 (https://github.com/anomalyco/blood). Read Blood's skill in `.agents/skills/blood` before you write code in it: the language is young and changes.
+Gambit is a coding agent for the terminal, written in Blood 0.0.30 (https://github.com/anomalyco/blood). Read Blood's skill in `.agents/skills/blood` before you write code in it: the language is young and changes.
 
 ## Project Structure
 
@@ -8,8 +8,9 @@ Gambit is a coding agent for the terminal, written in Blood 0.0.29 (https://gith
 - `workspace.blood` and `package.lock` hold the workspace and its dependencies.
 - `.agents/skills/gambit` and `gambit-config` are built into the program and describe it to users.
 - `.agents/skills/blood` is a copy of the skill in Blood's repository, for work on Gambit. It is not built into the program: update it from there, do not edit it here.
+- `.agents/skills/blood-upgrade` moves Gambit to a new version of Blood, with scripts for what needs no thought. `.github/workflows/blood.yml` looks for one every hour and calls an agent for it.
 - `docs/` has the guides; [`docs/architecture.md`](docs/architecture.md) lists the packages and shows how a turn runs. `docs/blood-project-plan.md` has what is missing, and why packages were or were not used.
-- `install`, `install.ps1` and `.github/workflows/` are for releases.
+- `install` and `install.ps1` are for releases, `.github/workflows/` for those and for CI.
 
 The program starts in `blood/app/main.blood`. Runtime data (conversations, memory, plans, usage, config) lives in `~/.gambit/`, or in `GAMBIT_DATA_HOME`. `.gambit/` in a project holds customization only and is gitignored; committed skills live in `.agents/skills/`.
 
