@@ -4,7 +4,7 @@ Thank you for considering a contribution! Gambit is written in [Blood](https://g
 
 ## Setup
 
-You need Git, Bash (Git Bash on Windows) and Blood 0.0.29.
+You need Git, Bash (Git Bash on Windows), Blood 0.0.30 and the Clang it asks for, see [INSTALL.md](INSTALL.md#install-from-source).
 
 ```bash
 git clone https://github.com/gambit-agent/gambit.git
