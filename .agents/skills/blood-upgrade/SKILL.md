@@ -39,8 +39,8 @@ A release with no change that concerns Gambit is an upgrade of the version and n
 
 - Fix what broke. Add a test for a change in behaviour.
 - `bash $S/gate.sh web tui` runs the tests of these packages only. Run it without names before every push.
-- When a test fails, run it by itself a few times, and with the old Blood under the same load, before you call it flaky. Known: two terminal tests fail about once in 100 runs on Windows ("Ctrl+C ends a program in a terminal", "a background child that ignores SIGHUP ends with the main command").
-- `bash $S/compare.sh` compares the release build with the last published Gambit: features, size, speed, memory. Read the differences. Tests did not notice that 0.0.29 made each connection to `localhost` two seconds slower on Windows, so when the network, files, processes or the terminal changed in Blood, also try the real program there, with `GAMBIT_DATA_HOME` set to a throwaway folder.
+- When a test fails, run it by itself a few times, and with the old Blood under the same load, before you call it flaky. `BLOOD_NO_VERDICT_CACHE=1` makes Blood run a test again that has passed; `~/.cache/gambit-blood/X/compare/main` is `main` with the old Blood. Known: two terminal tests fail about once in 100 runs on Windows, with Blood 0.0.28 to 0.0.30 alike ("Ctrl+C ends a program in a terminal", "a background child that ignores SIGHUP ends with the main command").
+- `bash $S/compare.sh` compares the release build with the last published Gambit: features, size, speed, memory. Run nothing else meanwhile. Read the differences: which of several agents is first is chance, and so are a few percent of memory. Tests did not notice that 0.0.29 made each connection to `localhost` two seconds slower on Windows, so when the network, files, processes or the terminal changed in Blood, also try the real program there, with `GAMBIT_DATA_HOME` set to a throwaway folder.
 
 ## 6. Write it down
 
