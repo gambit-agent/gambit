@@ -7,8 +7,6 @@ const FOOTER_ROWS: u64 = 2
 /// Most and fewest columns of the title in the header. Less than that says nothing.
 const TITLE_COLUMNS: u64 = 40
 const LEAST_TITLE: u64 = 4
-/// Most rows the composer grows to.
-const COMPOSER_ROWS: u64 = 8
 const MENU_ROWS: u64 = 12
 
 const LOGO: [str; 2] = ["█▀▀ ▄▀█ █▀▄▀█ █▄▄ █ ▀█▀", "█▄█ █▀█ █ ▀ █ █▄█ █  █ "]
@@ -242,7 +240,7 @@ fn strip_rows(s: AppState, with_sidebar: bool, cols: u64) -> Vec<Row> {
     out
 }
 
-fn draw_composer(mut s: AppState, mut v: tui.View<Msg>, menu: Vec<Row>, lines: u64) {
+fn draw_composer(mut s: AppState, mut v: tui.View<Msg>, menu: Vec<Row>, draft: DraftRows, lines: u64) {
     let theme = s.look.clone()
     let offer = open_offer(s)
     let hint = if showing_side(s) { "Ask beside the conversation · Esc closes · Ctrl+T takes the answer" } else if s.zoom.is_some() { "Message this agent" } else if s.busy { "Add something for the next step" } else if !offer.is_empty() { offer.clone() } else { "Ask anything or @ tag files" }
@@ -256,12 +254,18 @@ fn draw_composer(mut s: AppState, mut v: tui.View<Msg>, menu: Vec<Row>, lines: u
         }
         v.row(tui.Box { width: .Fill, height: .fixed(lines.to_u16()), padding: .x(1) }) { mut v =>
             draw_pieces(mut v, theme, [Piece { text: "› ", ink: .Accent, bold: true }])
-            tui.text_input_themed(mut v, "prompt", mut s.input, hint, tui.TextInputOptions {
+            let is_placeholder = s.input.is_empty()
+            v.input_box("prompt", if is_placeholder { hint } else { draft.shown() }, tui.InputOptions {
                 width: .Fill,
                 height: .fixed(lines.to_u16()),
                 foreground: color(theme, .User),
                 background: ground,
                 placeholder_color: color(theme, .Status),
+                cursor_col: draft.col.to_u32(),
+                cursor_row: draft.row.to_u32(),
+                scroll_y: s.draft_top.to_u32(),
+                multiline: true,
+                is_placeholder,
             })
         }
         if !offer.is_empty() {
@@ -410,13 +414,19 @@ fn draw_screen(mut s: AppState, mut v: tui.View<Msg>) {
     }
     refresh_mention(mut s)
     let menu = menu_rows(s)
-    let lines = std.num.min(s.input.line_count(), COMPOSER_ROWS)
     let leaving = exit_pending(s)
     let welcome = s.blocks.is_empty() && s.zoom.is_none()
     let with_sidebar = has_sidebar(s, width)
     let strip = strip_rows(s, with_sidebar, cols)
+    let strip_count = strip.len()
     let behind = !s.follow && !welcome
-    let fixed = HEADER_ROWS + FOOTER_ROWS + 2 + lines + menu.len() + strip.len() + (if open_offer(s).is_empty() { 0 } else { 1 }) + (if leaving { 1 } else { 0 }) + (if behind { 1 } else { 0 })
+    let around = HEADER_ROWS + FOOTER_ROWS + 2 + menu.len() + strip.len() + (if open_offer(s).is_empty() { 0 } else { 1 }) + (if leaving { 1 } else { 0 }) + (if behind { 1 } else { 0 })
+    // The message leaves most of the screen, and at least a row, to the conversation.
+    let free = if height > around + 1 { height - around - 1 } else { 1 }
+    let most = std.num.clamp(std.num.min(height / 3, free), 1, COMPOSER_ROWS)
+    // The border of the composer, the space inside of it and the `› ` take six columns.
+    let (draft, lines) = place_draft(mut s, if cols > 6 { cols - 6 } else { 1 }, most, v.width_method)
+    let fixed = around + lines
     let body = if height > fixed { height - fixed } else { 1 }
 
     v.col(tui.Box { width: .Fill, height: .Fill, padding: .x(1), background: color(theme, .Background) }) { mut v =>
@@ -458,7 +468,11 @@ fn draw_screen(mut s: AppState, mut v: tui.View<Msg>) {
         for row in strip {
             draw_row(mut v, theme, row)
         }
-        draw_composer(mut s, mut v, menu, lines)
+        let top = HEADER_ROWS + body + (if behind { 1 } else { 0 }) + (if leaving { 1 } else { 0 }) + strip_count
+        s.composer_top = top
+        s.composer_end = top + 2 + menu.len() + lines + (if open_offer(s).is_empty() { 0 } else { 1 })
+        draw_composer(mut s, mut v, menu, draft, lines)
+        draw_hidden(s, mut v, cols)
         let (left, right) = status_pieces(s, frame)
         v.row(tui.Box { width: .Fill, height: .fixed(FOOTER_ROWS.to_u16()), padding: tui.Insets { top: 1, right: 1, left: 1 } }) { mut v =>
             draw_pieces(mut v, theme, left)

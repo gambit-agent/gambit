@@ -1,0 +1,185 @@
+namespace gambit.tui
+
+/// What is on the screen, and the cell of the cursor. Without one the test fails.
+priv fn cursor_view(mut app: tui.TestApp<Msg>, mut s: AppState) -> (Vec<str>, u64, u64) {
+    let _ = app.draw({ mut v => draw(mut s, mut v) })
+    assert app.rt.grid.cursor_visible
+    (app.text().split("\n"), app.rt.grid.cursor_col, app.rt.grid.cursor_row)
+}
+
+/// What is in the first `cols` columns of a line.
+priv fn left_of(line: str, cols: u64) -> str {
+    let (at, col): (u64, u64) = (0, 0)
+    while at < line.len() && col < cols {
+        let next = std.text.next_grapheme(line, at)
+        col += std.text.str_width(line[at..next])
+        at = next
+    }
+    line[0..at].clone()
+}
+
+/// The rows of the message, without the border and what is left of them.
+priv fn message_rows(lines: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    let is_inside = false
+    for line in lines {
+        if line.contains("╰") {
+            is_inside = false
+        }
+        if is_inside {
+            out.push(line.replace("│", "").replace("›", " ").trim().clone())
+        }
+        if line.contains("╭") {
+            is_inside = true
+        }
+    }
+    out
+}
+
+test "a long message goes on in the next row" {
+    let s = state()
+    let app = tui.TestApp.new<Msg>(40, 24)
+    type_text(mut s, "please look at the parser and tell me why it is slow with long lines")
+    let (lines, col, row) = cursor_view(mut app, mut s)
+    assert message_rows(lines) == ["please look at the parser and", "tell me why it is slow with", "long lines"]
+    assert lines[row].contains("long lines") && col == 15
+    // What is sent has no newlines that the user did not type.
+    let _ = press(mut s, terminal.KEY_ENTER)
+    assert last(s).text == "please look at the parser and tell me why it is slow with long lines"
+}
+
+test "the cursor is always on the screen, right behind what was typed" {
+    for (cols, rows) in [(40u16, 24u16), (23, 12), (12, 9)] {
+        let s = state()
+        let app = tui.TestApp.new<Msg>(cols, rows)
+        let text = "a few words, https://example.com/a/very/long/address/without/any/space 日本語の長い文章を書く\n\nthen   spaces, and the rest of it goes on for a while so that it has to scroll"
+        for key in text.chars() {
+            if key == '\n' {
+                let _ = s.input.insert("\n")
+            } else {
+                let _ = press(mut s, key)
+            }
+            let (lines, col, row) = cursor_view(mut app, mut s)
+            assert row < rows.to_u64() && col < cols.to_u64()
+            if key > ' ' && key < 127 {
+                let cell = std.text.from_scalar(key)
+                assert left_of(lines[row], col).ends_with(cell)
+            }
+        }
+    }
+}
+
+test "arrows move by rows of the screen before they bring earlier messages" {
+    let s = state()
+    let app = tui.TestApp.new<Msg>(40, 24)
+    let _ = enter(mut s, "earlier")
+    // 31 columns: the second row is short, and the third is one word with no end.
+    let text = "aaaa bbbb cccc dddd eeee ffff g\nxy\n${"z".repeat(70)}"
+    s.input.set_text(text.clone())
+    let (_, _, bottom) = cursor_view(mut app, mut s)
+    let _ = press(mut s, terminal.KEY_LEFT)
+    // From column 7 of `zzzzzzzz` up through the long rows, the short one and back.
+    let _ = press(mut s, terminal.KEY_UP)
+    assert s.input.caret() == 35 + 31 + 7
+    let _ = press(mut s, terminal.KEY_UP)
+    assert s.input.caret() == 35 + 7
+    let _ = press(mut s, terminal.KEY_UP)
+    assert s.input.caret() == 34
+    let _ = press(mut s, terminal.KEY_UP)
+    assert s.input.caret() == 7
+    for _ in 0..3 {
+        let _ = press(mut s, terminal.KEY_DOWN)
+    }
+    assert s.input.caret() == 35 + 31 + 7 && s.input.text() == text
+    let (_, _, row) = cursor_view(mut app, mut s)
+    assert row + 1 == bottom
+    for _ in 0..3 {
+        let _ = press(mut s, terminal.KEY_UP)
+    }
+    assert s.input.text() == text
+    let _ = press(mut s, terminal.KEY_UP)
+    assert s.input.text() == "earlier"
+    let _ = press(mut s, terminal.KEY_DOWN)
+    assert s.input.text() == text
+}
+
+test "the end of a row inside a word does not stop the arrows" {
+    let s = state()
+    let app = tui.TestApp.new<Msg>(40, 24)
+    s.input.set_text("${"z".repeat(31)}yyy\n${"x".repeat(31)}")
+    let _ = cursor_view(mut app, mut s)
+    // Column 31 is behind the last one of the first row, which is where the second begins.
+    for at in [34u64, 30] {
+        let _ = press(mut s, terminal.KEY_UP)
+        assert s.input.caret() == at
+    }
+}
+
+test "a message with many rows scrolls with the cursor" {
+    let s = state()
+    let app = tui.TestApp.new<Msg>(40, 24)
+    for i in 0..20 {
+        let _ = s.input.insert("${if i > 0 { "\n" } else { "" }}row ${i}")
+    }
+    let (lines, _, _) = cursor_view(mut app, mut s)
+    let shown = message_rows(lines)
+    assert shown.len() == 8 && shown[0] == "row 12" && shown[7] == "row 19"
+    for _ in 0..12 {
+        let _ = press(mut s, terminal.KEY_UP)
+    }
+    let (above, _, row) = cursor_view(mut app, mut s)
+    assert message_rows(above)[0] == "row 7" && above[row].contains("row 7")
+}
+
+test "a long key or search stays at its end" {
+    for command in ["/themes", "/connect openrouter"] {
+        let s = state()
+        let app = tui.TestApp.new<Msg>(60, 30)
+        let _ = enter(mut s, command)
+        apply_msg(mut s, .Providers(provider_rows("")))
+        paste(mut s, "${"q".repeat(80)}END")
+        let (lines, col, row) = cursor_view(mut app, mut s)
+        assert left_of(lines[row], col).ends_with("qEND")
+    }
+}
+
+/// The screen after one notch of the wheel over a row.
+priv fn wheel_at(mut app: tui.TestApp<Msg>, mut s: AppState, kind: u8, row: u64) -> str {
+    let _ = handle_mouse(mut s, kind, 0, 10, row)
+    let _ = app.draw({ mut v => draw(mut s, mut v) })
+    app.text()
+}
+
+test "the wheel over the composer scrolls the message, and a key goes back to the cursor" {
+    let s = state()
+    let app = tui.TestApp.new<Msg>(40, 24)
+    let _ = enter(mut s, "earlier")
+    for i in 0..20 {
+        let _ = s.input.insert("${if i > 0 { "\n" } else { "" }}row ${i}")
+    }
+    let (lines, _, row) = cursor_view(mut app, mut s)
+    assert lines[row + 1].trim().ends_with("─ ↑ 12 more ─╯")
+    let caret = s.input.caret()
+    let above = wheel_at(mut app, mut s, terminal.MOUSE_SCROLL_UP, row)
+    assert message_rows(above.split("\n"))[0] == "row 9" && above.contains("↑ 9 · ↓ 3 more")
+    // The cursor is out of sight, and where it was.
+    assert !app.rt.grid.cursor_visible && s.input.caret() == caret
+    for _ in 0..5 {
+        let _ = wheel_at(mut app, mut s, terminal.MOUSE_SCROLL_UP, row)
+    }
+    let first = app.text()
+    assert message_rows(first.split("\n"))[0] == "row 0" && first.contains(" ↓ 12 more ")
+    // Over the conversation the wheel is for that.
+    let _ = wheel_at(mut app, mut s, terminal.MOUSE_SCROLL_DOWN, 4)
+    assert s.draft_top == 0
+    type_text(mut s, "!")
+    let (after, _, at) = cursor_view(mut app, mut s)
+    assert at == row && after[at].contains("row 19!")
+}
+
+test "a message that is all in sight has no mark, and leaves the wheel to the conversation" {
+    let s = state()
+    s.input.set_text("one\ntwo")
+    let text = screen(mut s, 40, 24)
+    assert !text.contains(" more ") && !scroll_draft(mut s, s.composer_top + 1, 3, false)
+}

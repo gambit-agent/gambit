@@ -1,0 +1,156 @@
+/// The message being written, broken into rows. Blood's input knows only the lines of the text: it
+/// would put a long one out of sight to the right.
+namespace gambit.tui
+
+/// Most rows of the message on the screen. More than that scroll.
+const COMPOSER_ROWS: u64 = 8
+
+/// The rows of a message and the cell of its cursor.
+struct DraftRows {
+    text: str,
+    rows: Vec<ui.tokens.TextLine>,
+    method: ui.tokens.WidthMethod,
+    col: u64 = 0,
+    row: u64 = 0,
+}
+
+/// Breaks `text` between words, with at most `cols` columns and one more for a cursor behind the
+/// last of them. With no columns only newlines break.
+fn lay_draft(text: str, caret: u64, cols: u64, method: ui.tokens.WidthMethod) -> DraftRows {
+    let draft = DraftRows { text: text.clone(), rows: [], method }
+    let at: u64 = 0
+    while at <= text.len() {
+        let line = ui.tokens.next_wrapped_line_with(text, cols, mut at, method)
+        if line.start <= caret {
+            draft.row = draft.rows.len()
+        }
+        draft.rows.push(line)
+    }
+    let line = draft.rows[draft.row]
+    draft.col = ui.tokens.str_width_range_with(text, line.start, std.num.max(line.start, caret), method, 0)
+    // Spaces at which a row broke are not shown, and the cursor can be among them.
+    if cols > 0 {
+        draft.col = std.num.min(draft.col, cols)
+    }
+    draft
+}
+
+/// The text with a newline after each row.
+fn DraftRows.shown(draft: DraftRows) -> str {
+    let out = std.text.with_capacity(draft.text.len() + draft.rows.len())
+    for i in 0..draft.rows.len() {
+        if i > 0 {
+            out.push("\n")
+        }
+        out.push(draft.text[draft.rows[i].start..draft.rows[i].end])
+    }
+    out
+}
+
+/// The place in the text at column `goal` of a row, or at its end.
+fn DraftRows.offset_at(draft: DraftRows, row: u64, goal: u64) -> u64 {
+    let line = draft.rows[row]
+    // Where a row ends inside a word, its end is already the start of the next row.
+    let runs_on = row + 1 < draft.rows.len() && draft.rows[row + 1].start == line.end
+    let (at, col): (u64, u64) = (line.start, 0)
+    while at < line.end {
+        let next = std.num.min(std.text.next_grapheme(draft.text, at), line.end)
+        col += ui.tokens.cluster_width_with(draft.text, at, next, draft.method)
+        if col > goal || runs_on && next == line.end {
+            break
+        }
+        at = next
+    }
+    at
+}
+
+/// Moves the cursor of the message by one row of the screen. Answers `false` when there is none.
+fn move_in_draft(mut s: AppState, down: bool) -> bool {
+    let caret = s.input.caret()
+    let draft = lay_draft(s.input.text(), caret, s.draft_cols, s.draft_method)
+    if if down { draft.row + 1 >= draft.rows.len() } else { draft.row == 0 } {
+        return false
+    }
+    // Rows that are shorter do not change the column for those after them.
+    let goal = if s.draft_goal is .Some((at, col)) && at == caret { col } else { draft.col }
+    let target = draft.offset_at(if down { draft.row + 1 } else { draft.row - 1 }, goal)
+    // The input takes no position, only keys.
+    while if down { s.input.caret() < target } else { s.input.caret() > target } {
+        let before = s.input.caret()
+        let _ = s.input.handle_key(tui.KeyEvent { code: if down { terminal.KEY_RIGHT } else { terminal.KEY_LEFT } })
+        if s.input.caret() == before {
+            break
+        }
+    }
+    s.draft_goal = .Some((s.input.caret(), goal))
+    true
+}
+
+/// Lays the message out for a composer with `cols` columns of text, and scrolls it to the cursor
+/// unless the wheel has moved it. Answers with the rows to show of it, too.
+fn place_draft(mut s: AppState, cols: u64, most: u64, method: ui.tokens.WidthMethod) -> (DraftRows, u64) {
+    // The last column is for the cursor.
+    s.draft_cols = if cols > 1 { cols - 1 } else { 1 }
+    s.draft_method = method
+    let draft = lay_draft(s.input.text(), s.input.caret(), s.draft_cols, method)
+    let shown = std.num.min(draft.rows.len(), most)
+    s.draft_last = draft.rows.len() - shown
+    if s.draft_held != .Some((s.input.caret(), s.input.rev())) {
+        s.draft_held = .None
+        let first = if draft.row + 1 > shown { draft.row + 1 - shown } else { 0 }
+        s.draft_top = std.num.clamp(s.draft_top, first, draft.row)
+    }
+    s.draft_top = std.num.min(s.draft_top, s.draft_last)
+    (draft, shown)
+}
+
+/// Scrolls the message when the mouse is over the composer and not all of it is in sight.
+fn scroll_draft(mut s: AppState, row: u64, count: u64, down: bool) -> bool {
+    if s.draft_last == 0 || row < s.composer_top || row >= s.composer_end || s.connect.is_some() {
+        return false
+    }
+    s.draft_top = if down { std.num.min(s.draft_top + count, s.draft_last) } else { s.draft_top - std.num.min(count, s.draft_top) }
+    s.draft_held = .Some((s.input.caret(), s.input.rev()))
+    true
+}
+
+/// How many rows of the message are out of sight, such as `↑ 2 · ↓ 4 more`.
+fn hidden_text(s: AppState) -> str {
+    let (above, below) = (s.draft_top, s.draft_last - s.draft_top)
+    if above > 0 && below > 0 {
+        "↑ ${above} · ↓ ${below} more"
+    } else if above > 0 {
+        "↑ ${above} more"
+    } else if below > 0 {
+        "↓ ${below} more"
+    } else {
+        ""
+    }
+}
+
+/// Writes `hidden_text` into the lower border of the composer, which is as wide as `cols`.
+fn draw_hidden(s: AppState, mut v: tui.View<Msg>, cols: u64) {
+    let text = hidden_text(s)
+    let wide = gambit.markdown.width_of(text) + 2
+    if text.is_empty() || wide + 4 > cols || s.composer_end == 0 {
+        return
+    }
+    let ground = color(s.look, .Background)
+    v.overlay("hidden-rows", tui.Overlay {
+        width: .fixed(wide.to_u16()),
+        height: .fixed(1),
+        anchor: .TopRight,
+        // One column of space beside the composer, and two of the border stay.
+        offset_x: 3,
+        offset_y: (s.composer_end - 1).to_i16(),
+        background: ground,
+        // The composer keeps the keyboard.
+        backdrop: false,
+        trap_focus: false,
+    }) { mut v =>
+        draw_pieces(mut v, s.look, [Piece { text: " ${text} ", ink: .Status }])
+    }
+}
+
+/// Columns of the one-line field in a window, which has four columns of space on both sides.
+fn field_cols(popup: u64) -> u16 { (if popup > 8 { popup - 8 } else { 1 }).to_u16() }

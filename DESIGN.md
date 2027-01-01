@@ -240,6 +240,7 @@ The input box. The primary interaction surface — must feel tactile and invitin
 - **Prompt:** `› ` in BOLD Blossom. The signature marker — instantly recognizable as "type here."
 - **Background:** Ink (`#131313`). Same as canvas, but the rounded border creates separation.
 - **Textarea:** User Foreground (`#FFFFFF`) text. Placeholder in Ash. Cursor color in Blossom.
+- **Long messages:** Break between words and grow to eight rows, then scroll. The lower border says on the right in Ash how many rows are out of sight: `↑ 2 · ↓ 4 more`.
 - **States:** Focused background stays Ink (no color shift on focus — the cursor and border already signal focus). Slash completion and file mention overlays appear inline above the textarea when triggered.
 
 ### Update Notice
