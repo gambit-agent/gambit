@@ -102,8 +102,11 @@ def signature(cells, scene):
     """The same for two screens that only differ in what differs every time."""
     said = []
     for row in cells:
+        # The id of a conversation that has no digit looks like a word. It stands between dots, or before one.
+        ids = {at for found in re.finditer("(?<=· )[a-f]{6}(?= ·)|\\b[a-f]{8}(?= · )", "".join(char or " " for char, _ in row)) for at in range(*found.span())}
         parts, before = [], None
-        for char, style in row:
+        for at, (char, style) in enumerate(row):
+            char = "0" if at in ids else char
             # Stars, the chess piece that turns, and whatever shows that something is going on.
             if 0x2800 <= ord(char or " ") <= 0x28FF or scene.get("sky") and char in ".·•∙*+":
                 char = " "
@@ -118,12 +121,6 @@ def signature(cells, scene):
             text = re.sub(r"\b(?=[0-9a-f]*\d)[0-9a-f]{6,8}\b", "0", text)
             text = re.sub(r"\b(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\b", "#", re.sub(r"\b[AP]M\b", "#", text))
             part[1] = re.sub(r"\s+", " ", re.sub(r"[\d.,]*\d[kM]?", "0", text))
-        # The id of a conversation that has no digit looks like a word. It stands between dots, or before one.
-        words = [part for part in parts if part[1].strip()]
-        for before, word, after in zip([None, *words], words, [*words[1:], None]):
-            dots = [near is not None and near[1].strip() == "·" for near in (before, after)]
-            if re.fullmatch("[a-f]{6}", word[1]) and all(dots) or re.fullmatch("[a-f]{8}", word[1]) and dots[1]:
-                word[1] = "0"
         said.append([part for part in parts if part[1].strip() or part[0][1] is not None])
     return hashlib.sha256(json.dumps(said).encode()).hexdigest()[:32]
 
