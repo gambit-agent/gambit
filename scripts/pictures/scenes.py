@@ -73,7 +73,7 @@ SCENES = {
     "settings": dict(size=(139, 44), steps=["/settings\r", "@Look for updates", 0.6, "\x1b[B", 0.5], config={"updateCheck": True, "spendingLimit": 5, "agentModels": {"reviewer": {"model": "anthropic/claude-opus-5.6", "effort": "high"}, "explorer": {"model": "anthropic/claude-haiku-5.5", "effort": "low"}}}, crop="panel"),
     "commands": dict(size=(139, 41), steps=["/", "@Show commands", 0.5], sky=True),
     "long-message": dict(size=(100, 30), steps=LONG + [1] + ["\x1b[A"] * 10 + ["\x1b[B"] * 3 + [0.5], sky=True),
-    "side": dict(size=(139, 24), steps=["Give members a 10% discount, slowly\r", "@npm test", 2, "/side why do we round to whole cents?\r", "@by a cent or two", 1]),
+    "side": dict(size=(139, 24), steps=["Give members a 10% discount, slowly\r", "@1 command", 2, "/side why do we round to whole cents?\r", "@by a cent or two", 1]),
     "recap": dict(size=(139, 37), steps=[MEMBERS, DONE, 1, "/recap\r", "@Nothing is committed", 1]),
     "context": dict(size=(139, 90), steps=[MEMBERS, DONE, 1, "/context\r", "@Sizes are estimates", 1], crop=("Context ", "Free"), cols=99),
     "cost": dict(size=(139, 45), steps=[MEMBERS, DONE, 1, "/cost\r", "@No spending limit", 1], crop=("This conversation", "No spending limit"), below=1, cols=99),

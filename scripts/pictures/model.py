@@ -117,10 +117,19 @@ def answer(messages, body):
         return run([READ_CART, Call("grep", pattern="total", path="test"), Call("read", path="AGENTS.md"), todos(1), DISCOUNT, todos(2), TEST_IT, todos(3), Call("bash", command="npm test"), todos(4)],
                    "Members now pay **10% less**. The discount is in `total` in `src/cart.js`, so the cart and the checkout both use it.\n\n- The result is rounded to whole cents, as `AGENTS.md` asks: 9.99 becomes 8.99.\n- A new test covers the rounding. Both tests pass.")
     if "debugger" in asked:
-        task = next((found[1] for m in results if (found := re.search(r"([0-9a-f]{8}-[0-9a-f-]{27})", text(m)))), "")
-        typed = lambda what, ms: Call("writeStdin", taskId=task, text=what, waitMs=ms)
-        return run([Call("bash", command="node inspect test/cart.test.js", background=True, tty=True), typed("", 3000), typed("sb('src/cart.js', 5)\n", 3000), typed("cont\n", 4000), typed("exec sum\n", 3000)],
-                   "`sum` is **1998** when the loop is done: two books at 999 cents each. The test expects exactly that, so the addition is right.")
+        end = "`sum` is **1998** when the loop is done: two books at 999 cents each. The test expects exactly that, so the addition is right."
+        said = [text(m) for m in results]
+        task = next((found[1] for one in said if (found := re.search(r"([0-9a-f]{8}-[0-9a-f-]{27})", one))), "")
+        typed = lambda what: Call("writeStdin", taskId=task, text=what, waitMs=5000)
+        if not said:
+            return Call("bash", command="node inspect test/cart.test.js", background=True, tty=True)
+        # How long the debugger takes to start depends on the computer.
+        ready = next((at for at, one in enumerate(said) if "debug>" in one), None)
+        if ready is None:
+            return typed("")
+        steps = ["sb('src/cart.js', 5)\n", "cont\n", "exec sum\n"]
+        done = len(said) - ready - 1
+        return typed(steps[done]) if done < len(steps) else end
     if "Plan how" in asked:
         path = re.search(r"(/[^\"`\s\\]*?plans/[^\"`\s\\]*?\.md)", body)
         return run([Call("write", path=path[1] if path else "plan.md", content=PLAN), Call("exitPlanMode")], "Good. I start with the table.")
