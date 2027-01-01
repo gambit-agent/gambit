@@ -91,4 +91,5 @@ BY_HAND = {
     "mcp-login": "a page in the browser",
     "update": "a release that is newer than the newest one",
     "review": "agents that look for a problem and check it, which takes several models",
+    "demo": "the recording at the top of the README, demo.webp",
 }

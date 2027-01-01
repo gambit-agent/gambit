@@ -8,7 +8,7 @@ Gambit is a coding agent for the terminal, written in Blood 0.0.30 (https://gith
 - `workspace.blood` and `package.lock` hold the workspace and its dependencies.
 - `.agents/skills/gambit` and `gambit-config` are built into the program and describe it to users.
 - `.agents/skills/blood` is a copy of the skill in Blood's repository, for work on Gambit. It is not built into the program: update it from there, do not edit it here.
-- `.agents/skills/blood-upgrade` moves Gambit to a new version of Blood, with scripts for what needs no thought. `.github/workflows/blood.yml` looks for one every hour and calls an agent for it.
+- `.agents/skills/blood-upgrade` moves Gambit to a new version of Blood, with scripts for what needs no thought. `.github/workflows/blood.yml` looks for one and calls an agent for it.
 - `.agents/skills/update-docs` keeps guides, built-in skills, changelog and pictures up to date. `.github/workflows/docs.yml` runs it after each change on `main` and opens a pull request, `docs/update`. Merge that before a release.
 - `scripts/pictures` takes the pictures in `docs/images`; only those in `BY_HAND` are taken by hand.
 - `docs/` has the guides; [`docs/architecture.md`](docs/architecture.md) lists the packages and shows how a turn runs. `docs/blood-project-plan.md` has what is missing, and why packages were or were not used.
