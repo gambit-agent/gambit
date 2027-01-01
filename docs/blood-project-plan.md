@@ -1,7 +1,7 @@
 # Gambit in Blood: plan and parity checklist
 
 Goal: feature parity with the TypeScript version, then remove it, so that about 99% of the
-repository is well-organized [Blood](https://github.com/anomalyco/blood), version 0.0.28. The
+repository is well-organized [Blood](https://github.com/anomalyco/blood), version 0.0.29. The
 TypeScript version was removed on 2026-12-28, when branch `blood/rewrite` was merged into `main`. Its
 last state is commit `1fbb91b`. History and reasons are in [`blood-migration.md`](blood-migration.md).
 
