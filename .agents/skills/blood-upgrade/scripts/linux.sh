@@ -5,6 +5,7 @@
 checkout="$1" version="$2"; shift 2
 export base="$HOME/.cache/gambit-blood/$version"
 export BLOOD_TOOLCHAIN=local PATH="$HOME/.blood/toolchains/v$version:$PATH"
+blood --version | grep -qF "blood $version " || fail "Linux was not tested: Blood $version is not installed in WSL (blood toolchain install $version)"
 rm -rf "$base/src"; mkdir -p "$base/src"
 cd "$checkout"; tar cf - --exclude=.git --exclude=./out . | tar xf - -C "$base/src"; cd "$base/src"
 
