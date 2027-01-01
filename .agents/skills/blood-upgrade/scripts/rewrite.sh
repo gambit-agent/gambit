@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # rewrite.sh OLD NEW WORK: updates the packages of WORK/before.tar and runs `blood rewrite` on it.
 # Leaves WORK/package.lock and WORK/rewrite.patch.
-# Only Linux and macOS can do it. Called by prepare.sh.
+# Does not run on Windows. Called by prepare.sh.
 set -euo pipefail
 old="$1" new="$2" work="$3"
 blood="$work/blood/blood"

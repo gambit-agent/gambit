@@ -43,7 +43,9 @@ features old/gambit-windows-x64.exe old &
 features new.exe new &
 features old/gambit-windows-x64.exe again &
 wait
-[ -n "$(ls "$out/features-new")" ] || fail "the features did not run: see $WORK/logs/compare-features-new.log"
+for run in old new again; do
+  [ "$(ls "$out/features-$run" | wc -l)" -ge 40 ] || fail "not all features ran: see $WORK/logs/compare-features-$run.log"
+done
 echo "-- $old_version against itself: what differs by chance"
 bash "$kit/accept/cmp.sh" "$out/features-old" "$out/features-again"
 echo "-- $old_version against this checkout: read what is not above with diff"

@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# linux.sh CHECKOUT WORK VERSION GROUP...: the tests on Linux, on a copy of the checkout. Called by gate.sh in WSL.
+# linux.sh CHECKOUT VERSION GROUP...: the tests on Linux, on a copy of the checkout. Called by gate.sh in WSL.
+# The copy, stores and logs are in ~/.cache/gambit-blood/VERSION of WSL, whose own disk is much faster.
 . "$(dirname "$0")/lib.sh"
-checkout="$1"; export work="$2" version="$3"; shift 3
+checkout="$1" version="$2"; shift 2
 export base="$HOME/.cache/gambit-blood/$version"
 export BLOOD_TOOLCHAIN=local PATH="$HOME/.blood/toolchains/v$version:$PATH"
 rm -rf "$base/src"; mkdir -p "$base/src"

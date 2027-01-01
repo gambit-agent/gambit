@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# gate.sh [PACKAGE...]: check, lint, build and all tests, on this system and on Linux in WSL, side by side.
+# gate.sh [PACKAGE...]: check, lint, build and all tests on this system, and on Windows also all tests on Linux in WSL, side by side.
 # With packages (`gate.sh web tui`) only their tests. About two minutes. Logs: ~/.cache/gambit-blood/<version>/logs.
 # Exit 0 only when everything passed everywhere.
 . "$(dirname "$0")/lib.sh"
@@ -18,7 +18,7 @@ for group in "$G1" "$G2" "$G3"; do
   run "test-$i" blood --db "$db/test-$i" test $(targets "$group") &
 done
 if is_windows; then
-  run linux wsl_run linux.sh "$(in_wsl "$PWD")" "$(in_wsl "$WORK")" "$(pin < workspace.blood)" "$G1" "$G2" "$G3" &
+  run linux wsl_run linux.sh "$(in_wsl "$PWD")" "$(pin < workspace.blood)" "$G1" "$G2" "$G3" &
 fi
 wait
 
