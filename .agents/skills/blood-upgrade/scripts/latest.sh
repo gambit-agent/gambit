@@ -6,7 +6,7 @@ git fetch -q origin main || fail "could not fetch origin"
 old="$(git show origin/main:workspace.blood | pin)"
 new="$(gh release view -R $BLOOD_REPO --json tagName --jq .tagName)" || fail "could not read Blood's releases"
 new="${new#v}"
-[[ "$old" =~ ^[0-9]+(\.[0-9]+)+$ && "$new" =~ ^[0-9]+(\.[0-9]+)+$ ]] || fail "no versions: Gambit '$old', Blood '$new'"
+is_version "$old" && is_version "$new" || fail "no versions: Gambit '$old', Blood '$new'"
 if [ "$(printf '%s\n%s\n' "$old" "$new" | sort -V | tail -1)" = "$old" ]; then echo "current: Gambit is on Blood $old"; exit 1; fi
 branch="chore/blood-$new"
 pr="$(gh pr list -R $GAMBIT_REPO --head "$branch" --state all --json number,state --jq '.[0] | select(.) | "#\(.number) \(.state)"')" || fail "could not read the pull requests"

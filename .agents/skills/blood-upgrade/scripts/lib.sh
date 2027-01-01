@@ -17,9 +17,11 @@ pin() { sed -n 's/^ *toolchain: "\([^"]*\)".*/\1/p'; }
 # use VERSION: Blood of that version first in PATH, whatever is installed.
 use() {
   WORK="$HOME/.cache/gambit-blood/$1"
-  export BLOOD_TOOLCHAIN=local PATH="$WORK/blood/bin:$PATH"
+  export BLOOD_TOOLCHAIN=local PATH="$WORK/blood/bin:$WORK/blood:$PATH"
   mkdir -p "$WORK/logs" "$WORK/db"
 }
+
+is_version() { [[ "$1" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; }
 
 # The packages with tests, in three groups that take about as long as each other.
 groups() {

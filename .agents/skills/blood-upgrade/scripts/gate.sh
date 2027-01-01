@@ -4,7 +4,7 @@
 # Exit 0 only when everything passed everywhere.
 . "$(dirname "$0")/lib.sh"
 use "$(pin < workspace.blood)"
-[ -x "$WORK/blood/bin/blood" ] || fail "run prepare.sh first"
+[ -d "$WORK/blood" ] || fail "run prepare.sh first"
 if [ $# -gt 0 ]; then G1="$*"; G2=""; G3=""; else groups; fi
 rm -f "$WORK"/logs/gate-*
 db="$(native "$WORK/db")"; out="$(native "$WORK")/gambit$(is_windows && echo .exe)"

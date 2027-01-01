@@ -4,7 +4,8 @@
 # Only Linux and macOS can do it. Called by prepare.sh.
 set -euo pipefail
 old="$1" new="$2" work="$3"
-blood="$work/blood/bin/blood"
+blood="$work/blood/blood"
+# In WSL that is the one for Windows.
 if ! [ -x "$blood" ] || [ -n "${WSL_DISTRO_NAME:-}" ]; then
   installer="$HOME/.blood/bin/blood"
   [ -x "$installer" ] || { echo "Blood is not installed here: see .agents/skills/blood" >&2; exit 1; }
