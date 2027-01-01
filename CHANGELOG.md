@@ -7,10 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **Editors such as T3 Code can pick OpenRouter's fastest host**: for each OpenRouter model the model selector also offers `<model> (nitro)`, which sends it to the host with the most tokens per second and can cost more. Models of Codex are offered where its program is signed in. Models of the other providers come first, then those of OpenRouter that are used most, as its [model page](https://openrouter.ai/models?order=most-popular) sorts them. That helps in editors that keep only the first 256. See [docs/acp.md](docs/acp.md#settings-of-a-session).
+
+### Changed
+- The list of models in the terminal has those of OpenRouter in the same order, the most used first. Before, they were sorted by name.
+
 ## [0.34.0] — 2026-12-31
 
 ### Added
-- **Editors such as T3 Code can pick OpenRouter's fastest host**: for each OpenRouter model the model selector also offers `<model> (nitro)`, which sends it to the host with the most tokens per second and can cost more. Models of the other connected providers, Codex included, come first, then OpenRouter's most popular first, as its [model page](https://openrouter.ai/models?order=most-popular) sorts them, so that an editor that keeps only the first 256 models still shows every connected provider and the models people use most. See [docs/acp.md](docs/acp.md#settings-of-a-session).
 - **Web pages and MCP servers that only have an IPv6 address can be reached**, and so can the lists of models of such providers. Where there is both, IPv4 still comes first. Rules can name such addresses, as in `WebFetch([::1]:3000)`. See [docs/permissions.md](docs/permissions.md#rules).
 
 ### Changed
