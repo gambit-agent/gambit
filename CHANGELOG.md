@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **Editors such as T3 Code can pick OpenRouter's fastest host**: for each OpenRouter model the model selector also offers `<model> (nitro)`, which sends it to the host with the most tokens per second and can cost more. Models of the other connected providers, Codex included, come first, then OpenRouter's best by its [usage rankings](https://openrouter.ai/rankings), the best of every author and then the second of every author, so that an editor that keeps only the first 256 models still shows every author and provider. See [docs/acp.md](docs/acp.md#settings-of-a-session).
+
 ## [0.33.0] — 2026-12-31
 
 ### Changed

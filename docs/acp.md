@@ -111,7 +111,7 @@ address into the conversation and waits. Cancel the prompt to stop the wait.
 
 ## Settings of a session
 
-- **Model** (`model`): the models of all connected providers. Known ones are there at once, the current
+- **Model** (`model`): the models of all connected providers, Codex included where its program is signed in. Models of the other providers come first, then OpenRouter's: the best of every author, then the second of every author, by OpenRouter's [usage rankings](https://openrouter.ai/rankings) of the last week, and the rest after them. Each OpenRouter model has a second entry, `<id>:nitro`, for the host with the most tokens per second, which can cost more. So an editor that keeps only the first 256 models, as T3 Code does, still offers every author's best ones and every connected provider. Known ones are there at once, the current
   lists follow when the providers have answered. The choice is kept for later sessions,
   except in T3 Code.
 - **Permission mode** (`permission-mode`): Normal, Accept edits, Auto-accept or Plan. A session starts in
