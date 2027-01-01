@@ -30,8 +30,14 @@ pub fn Address.href(address: Address) -> str {
     whole[0..end].clone()
 }
 
+/// One spelling for each host. An IPv6 address that stands for one of IPv4 is written as that, so that a
+/// rule about it holds.
 fn plain_host(host: str) -> str {
     let name = host.lower()
+    if name.starts_with("[") {
+        let .Some(.V6 { hi, lo }) = http.parse_ip(name.replace("[", "").replace("]", "")) else { return name }
+        return if hi == 0 && lo >> 32 == 0xFFFF { "${lo >> 24 & 0xFF}.${lo >> 16 & 0xFF}.${lo >> 8 & 0xFF}.${lo & 0xFF}" } else { name }
+    }
     if name.ends_with(".") {
         name = name[0..name.len() - 1].clone()
     }
@@ -49,7 +55,7 @@ pub fn Address.site(address: Address) -> str {
     if port == usual_port(address.url.scheme) { host } else { "${host}:${port}" }
 }
 
-/// `docs.python.org`, `*.python.org` or `localhost:3000`, also as `domain:docs.python.org`.
+/// `docs.python.org`, `*.python.org`, `localhost:3000` or `[::1]:3000`, also as `domain:docs.python.org`.
 @derive(std.Eq, std.Show)
 struct SitePattern {
     below_only: bool,
@@ -66,8 +72,17 @@ fn parse_pattern(text: str) -> Option<SitePattern> {
     if below_only {
         rest = rest[2..].clone()
     }
-    let at = rest.find(":") ?? rest.len()
-    let host = plain_host(rest[0..at])
+    // The colons of an IPv6 address are inside its brackets.
+    let close: u64 = if rest.starts_with("[") && !below_only { (rest.find("]") ?? return .None) + 1 } else { 0 }
+    let at = rest.find_from(":", close) ?? rest.len()
+    let host = if close == 0 {
+        plain_host(rest[0..at])
+    } else if at == close {
+        // Read as an address is, which shortens it in the same way.
+        plain_host((std.url.parse("http://${rest[0..close]}") ?? return .None).host)
+    } else {
+        return .None
+    }
     let port: Option<u16> = .None
     if at < rest.len() {
         let number = std.num.parse_u64(rest[at + 1..]) ?? return .None
@@ -77,7 +92,7 @@ fn parse_pattern(text: str) -> Option<SitePattern> {
         port = .Some(number.to_u16())
     }
     for c in ["/", "*", "?", "#", "@", "[", "]", " ", "\t", "\n"] {
-        if host.contains(c) {
+        if close == 0 && host.contains(c) {
             return .None
         }
     }

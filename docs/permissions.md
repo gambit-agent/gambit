@@ -46,7 +46,7 @@ A change counts from the next call on, also while Gambit works.
 | `mcp__github`, `mcp__github__create_issue` | A server, or one of its tools |
 | `plugin__jira`, `plugin__jira__find` | A plugin, or one of its tools |
 | `Agent`, `Agent(reviewer)` | Starting agents, or that one |
-| `WebFetch(docs.python.org)` | Loading pages of that site. `*.python.org` stands for the sites below it; deny and ask rules include those anyway. |
+| `WebFetch(docs.python.org)` | Loading pages of that site. `*.python.org` stands for the sites below it; deny and ask rules include those anyway. Addresses work, too, also with a port: `localhost:3000`, `[::1]:3000`. |
 | `WebSearch` | Searching the web |
 
 - **Allow is strict.** It covers a single simple command. `Bash(git add:*)` does not allow `git add . && rm x`, pipes or redirects.

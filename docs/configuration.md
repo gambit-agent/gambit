@@ -189,7 +189,7 @@ They also count in a `.env` file in the folder where Gambit starts, except for t
 | `OPENROUTER_API_KEY`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `ZAI_API_KEY` | Keys |
 | `OPENROUTER_BASE_URL` ¹ | Another address for OpenRouter. It has to be `https://`, unless it is on this computer |
 | `LMSTUDIO_BASE_URL` ¹ | Address of LM Studio (`http://localhost:1234/v1`) |
-| `OLLAMA_HOST` ¹ | Address of Ollama: `localhost:11434`, `http://host:11434`, `https://host`. Without a port it is 11434, or the usual one with `https://` |
+| `OLLAMA_HOST` ¹ | Address of Ollama: `localhost:11434`, `http://host:11434`, `http://[::1]:11434`, `https://host`. Without a port it is 11434, or the usual one with `https://` |
 | `GAMBIT_LMSTUDIO_CONTEXT_LENGTH`, `GAMBIT_OLLAMA_CONTEXT_LENGTH` | Window of the models there, in tokens |
 | `GAMBIT_CUSTOM_BASE_URL` ¹, `GAMBIT_CUSTOM_API_KEY` ¹ | Address and key of a [custom provider](#custom-provider); the key may be left out |
 | `GAMBIT_CUSTOM_ALLOW_HTTP` ¹ | `true` lets the custom address go without encryption, away from this computer |

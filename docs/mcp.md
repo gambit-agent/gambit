@@ -179,6 +179,7 @@ Gambit is a client for revision **2026-07-28** of the specification and also wor
 
 ## Not supported
 
+- Parameters as headers (`x-mcp-header`). Gambit sends them only in the message, so a server that insists on the headers `Mcp-Param-…` refuses the call.
 - Elicitation, sampling and roots. Tools that need them fail with the server's error, such as `-32021`.
 - The older transport HTTP with SSE. Such servers need an upgrade to `streamable-http`.
 - The Events extension, MCP Apps and embedded UI, completions and logging levels.

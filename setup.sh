@@ -7,7 +7,7 @@ set -euo pipefail
 cd "$(dirname "$0")"
 
 if ! command -v blood >/dev/null 2>&1; then
-  echo "Error: Blood 0.0.28 is required. Install it from https://github.com/anomalyco/blood, then run setup.sh again." >&2
+  echo "Error: Blood 0.0.29 is required. Install it from https://github.com/anomalyco/blood, then run setup.sh again." >&2
   exit 1
 fi
 

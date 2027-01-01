@@ -1,8 +1,7 @@
 /// A web page as text with light Markdown, without what is not content.
 ///
-/// Blood's `html` package decodes the characters. Its packages have no parser for the HTML found in
-/// the wild, so the tags are read here: tags that are never closed, closed twice or in the wrong
-/// order are all normal.
+/// Blood's `html` package reads the tags, also when they are never closed, closed twice or in the wrong
+/// order. What each of them means for the text is decided here.
 namespace gambit.web
 
 /// What a page says.
@@ -15,10 +14,18 @@ struct Plain {
 /// Less than this is not what the page is about, but for example an empty frame.
 const MIN_CONTENT: u64 = 200
 
-const VOID_TAGS: [str; 14] = ["area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"]
+/// Bounds what the tree of a page can take, to about 150 MB however it is written. The specification of
+/// HTML takes 90 MB for the part that is loaded: 320,000 nodes, more than the package allows by itself.
+/// Browsers nest no deeper, either.
+const LIMITS: html.ParseOptions = html.ParseOptions { max_nodes: 400_000, max_attrs: 200_000, max_depth: 512 }
+
+/// A page can make more text than it is long: by lists in lists, or by short links below a long address.
+/// What is written again around code and links counts again.
+const MAX_WRITTEN: u64 = 4 * MAX_BYTES
+/// Deeper lists are not indented further.
+const MAX_INDENT: u64 = 8
+
 const HIDDEN_TAGS: [str; 12] = ["head", "script", "style", "noscript", "template", "svg", "math", "iframe", "nav", "select", "dialog", "textarea"]
-/// Their content is text whatever it looks like.
-const RAW_TAGS: [str; 6] = ["script", "style", "title", "textarea", "noscript", "iframe"]
 const WIDE_BLOCKS: [str; 11] = ["p", "table", "blockquote", "dl", "figure", "section", "article", "header", "footer", "main", "aside"]
 const BLOCKS: [str; 12] = ["ul", "ol", "div", "dt", "dd", "figcaption", "summary", "address", "fieldset", "form", "caption", "details"]
 
@@ -31,6 +38,12 @@ struct Writer {
     space: bool = false,
     /// Right after a marker such as `- `, where neither a space nor a new line belongs.
     at_start: bool = true,
+    written: u64 = 0,
+}
+
+fn Writer.add(mut w: Writer, text: str) {
+    w.written += text.len()
+    w.parts.push(text.clone())
 }
 
 /// Separates what comes next by at least this many line breaks.
@@ -39,9 +52,9 @@ fn Writer.part_by(mut w: Writer, newlines: u64) { w.newlines = std.num.max(w.new
 /// Writes the space in front of the next piece. Answers with where that piece starts.
 fn Writer.open(mut w: Writer) -> u64 {
     if !w.at_start && w.newlines > 0 {
-        w.parts.push("\n".repeat(w.newlines))
+        w.add("\n".repeat(w.newlines))
     } else if !w.at_start && w.space {
-        w.parts.push(" ")
+        w.add(" ")
     }
     w.newlines = 0
     w.space = false
@@ -50,7 +63,7 @@ fn Writer.open(mut w: Writer) -> u64 {
 
 fn Writer.write(mut w: Writer, text: str) {
     let _ = w.open()
-    w.parts.push(text.clone())
+    w.add(text)
     w.at_start = false
 }
 
@@ -61,7 +74,7 @@ fn Writer.mark(mut w: Writer, text: str, newlines: u64) -> u64 {
     }
     w.newlines = newlines
     let start = w.open()
-    w.parts.push(text.clone())
+    w.add(text)
     w.at_start = true
     start
 }
@@ -95,11 +108,6 @@ fn Writer.take(mut w: Writer, start: u64) -> str {
 /// What the end of an element does.
 enum Ending {
     Nothing,
-    /// It and all in it was left out.
-    Hidden,
-    /// The part of the page that was asked for ends.
-    Wanted,
-    Title,
     Block { newlines: u64 },
     List,
     Heading { start: u64 },
@@ -107,11 +115,6 @@ enum Ending {
     Code { start: u64 },
     Preformatted { start: u64 },
     Link { start: u64, href: str },
-}
-
-struct Element {
-    tag: str,
-    ending: Ending,
 }
 
 @derive(Copy)
@@ -122,37 +125,24 @@ struct List {
 
 struct Reader {
     base: std.url.Url,
-    /// Only what is in elements of this name counts. Empty for all.
-    only: str = "",
     writer: Writer = Writer {},
-    title: str = "",
-    in_title: bool = false,
-    hidden: u64 = 0,
-    wanted: u64 = 0,
     preformatted: u64 = 0,
     lists: Vec<List> = [],
     /// Cells of the open table rows.
     rows: Vec<u64> = [],
-    open: Vec<Element> = [],
 }
 
-fn Reader.is_shown(r: Reader) -> bool { r.hidden == 0 && (r.only.is_empty() || r.wanted > 0) }
-
-fn attribute(attributes: Vec<(str, str)>, name: str) -> str {
-    for (known, value) in attributes {
-        if known == name {
-            return html.decode_entities_in(value, .Attribute).trim().clone()
-        }
-    }
-    ""
+/// What is left to do, the next thing last.
+enum Step {
+    Enter { id: u64 },
+    Leave { ending: Ending },
 }
 
-fn Reader.end(mut r: Reader, element: Element) {
-    match element.ending {
+fn attribute(tree: html.Tree, id: u64, name: str) -> str { (tree.attr(id, name) ?? "").trim().clone() }
+
+fn Reader.end(mut r: Reader, ending: Ending) {
+    match ending {
         .Nothing => (),
-        .Hidden => r.hidden -= 1,
-        .Wanted => r.wanted -= 1,
-        .Title => r.in_title = false,
         .Block(newlines) => r.writer.part_by(newlines),
         .List => {
             r.lists.truncate(r.lists.len() - 1)
@@ -163,7 +153,7 @@ fn Reader.end(mut r: Reader, element: Element) {
             if text.replace("#", "").trim().is_empty() {
                 r.writer.at_start = r.writer.parts.is_empty()
             } else {
-                r.writer.parts.push(text)
+                r.writer.add(text)
                 r.writer.at_start = false
             }
             r.writer.part_by(2)
@@ -175,11 +165,12 @@ fn Reader.end(mut r: Reader, element: Element) {
         .Preformatted(start) => {
             r.preformatted -= 1
             let code = r.writer.take(start).trim_end().clone()
-            while code.starts_with("\n") {
-                code = code[1..].clone()
+            let first: u64 = 0
+            while first < code.len() && code.byte(first) == '\n' {
+                first += 1
             }
-            if !code.is_empty() {
-                r.writer.write("```\n${code}\n```")
+            if first < code.len() {
+                r.writer.write("```\n${code[first..]}\n```")
             }
             r.writer.part_by(2)
         }
@@ -207,80 +198,11 @@ fn absolute(base: std.url.Url, href: str) -> str {
     if url.scheme == "http" || url.scheme == "https" { url.href() } else { "" }
 }
 
-/// Whether the start of `next` ends an open `tag` that was not closed.
-fn is_closed_by(tag: str, next: str) -> bool {
-    match tag {
-        "p" => next != "p" && (one_of(next, WIDE_BLOCKS) || one_of(next, BLOCKS) || next == "pre" || next == "hr" || next == "li" || is_heading(next)) || next == "p",
-        "li" => next == "li",
-        "dt" | "dd" => next == "dt" || next == "dd",
-        "td" | "th" => next == "td" || next == "th" || next == "tr",
-        "tr" => next == "tr",
-        "option" => next == "option",
-        _ => false,
-    }
-}
-
-/// Elements that keep an open one before them apart from what is in them.
-fn is_wall(tag: str) -> bool { one_of(tag, ["ul", "ol", "dl", "table", "div", "section", "article", "main", "blockquote", "body", "html"]) }
-
 fn is_heading(tag: str) -> bool { tag.len() == 2 && tag.byte(0) == 'h' && tag.byte(1) >= '1' && tag.byte(1) <= '6' }
 
-/// Ends what the page forgot to close before `next`.
-fn Reader.close_forgotten(mut r: Reader, next: str) {
-    let at = r.open.len()
-    while at > 0 {
-        at -= 1
-        let tag = r.open[at].tag.clone()
-        if is_closed_by(tag, next) {
-            r.close_from(at)
-            // A row ends its cells and itself.
-            continue
-        }
-        if is_wall(tag) {
-            return
-        }
-    }
-}
-
-fn Reader.close_from(mut r: Reader, at: u64) {
-    while r.open.len() > at {
-        let element = r.open.pop() ?? return
-        r.end(element)
-    }
-}
-
-fn Reader.end_tag(mut r: Reader, tag: str) {
-    for i in 0..r.open.len() {
-        let at = r.open.len() - 1 - i
-        if r.open[at].tag == tag {
-            return r.close_from(at)
-        }
-    }
-}
-
-fn Reader.void_tag(mut r: Reader, tag: str, attributes: Vec<(str, str)>) {
-    if !r.is_shown() {
-        return
-    }
-    match tag {
-        "br" => if r.preformatted > 0 { r.writer.parts.push("\n") } else { r.writer.part_by(1) },
-        "hr" => {
-            r.writer.part_by(2)
-            r.writer.write("---")
-            r.writer.part_by(2)
-        }
-        "img" => {
-            let text = one_line(attribute(attributes, "alt"))
-            if !text.is_empty() {
-                r.writer.words("[image: ${text}]")
-            }
-        }
-        _ => (),
-    }
-}
-
 /// What an element that is shown begins, and what its end will do.
-fn Reader.begin(mut r: Reader, tag: str, attributes: Vec<(str, str)>) -> Ending {
+fn Reader.begin(mut r: Reader, tree: html.Tree, id: u64) -> Ending {
+    let tag = tree.nodes()[id].tag.clone()
     if one_of(tag, WIDE_BLOCKS) || one_of(tag, BLOCKS) {
         let newlines: u64 = if r.preformatted > 0 || one_of(tag, BLOCKS) { 1 } else { 2 }
         r.writer.part_by(newlines)
@@ -294,6 +216,23 @@ fn Reader.begin(mut r: Reader, tag: str, attributes: Vec<(str, str)>) -> Ending 
         return .Heading(r.writer.mark("${"#".repeat((tag.byte(1) - '0').to_u64())} ", 2))
     }
     match tag {
+        "br" => {
+            if r.preformatted > 0 { r.writer.add("\n") } else { r.writer.part_by(1) }
+            .Nothing
+        }
+        "hr" => {
+            r.writer.part_by(2)
+            r.writer.write("---")
+            r.writer.part_by(2)
+            .Nothing
+        }
+        "img" => {
+            let text = one_line(attribute(tree, id, "alt"))
+            if !text.is_empty() {
+                r.writer.words("[image: ${text}]")
+            }
+            .Nothing
+        }
         "li" => {
             let depth = r.lists.len()
             let marker = "- "
@@ -308,7 +247,7 @@ fn Reader.begin(mut r: Reader, tag: str, attributes: Vec<(str, str)>) -> Ending 
                     marker = "${r.lists[depth - 1].count}. "
                 }
             }
-            let _ = r.writer.mark("${"  ".repeat(if depth > 0 { depth - 1 } else { 0 })}${marker}", newlines)
+            let _ = r.writer.mark("${"  ".repeat(std.num.min(if depth > 0 { depth - 1 } else { 0 }, MAX_INDENT))}${marker}", newlines)
             .Block(1)
         }
         "tr" => {
@@ -322,7 +261,7 @@ fn Reader.begin(mut r: Reader, tag: str, attributes: Vec<(str, str)>) -> Ending 
                 if r.rows[at] > 0 {
                     r.writer.newlines = 0
                     r.writer.space = false
-                    r.writer.parts.push(" | ")
+                    r.writer.add(" | ")
                     r.writer.at_start = true
                 }
                 r.rows[at] += 1
@@ -336,152 +275,98 @@ fn Reader.begin(mut r: Reader, tag: str, attributes: Vec<(str, str)>) -> Ending 
             .Preformatted(start)
         }
         "code" => if r.preformatted > 0 { .Nothing } else { .Code(r.writer.open()) },
-        "a" => if r.preformatted > 0 { .Nothing } else { .Link { start: r.writer.open(), href: attribute(attributes, "href") } },
+        "a" => if r.preformatted > 0 { .Nothing } else { .Link { start: r.writer.open(), href: attribute(tree, id, "href") } },
         _ => .Nothing,
     }
 }
 
-fn Reader.start_tag(mut r: Reader, tag: str, attributes: Vec<(str, str)>) {
-    r.close_forgotten(tag)
-    if one_of(tag, VOID_TAGS) {
-        return r.void_tag(tag, attributes)
-    }
-    let ending: Ending = if tag == "title" && r.title.is_empty() && !r.open.any({ element => element.tag == "svg" }) {
-        r.in_title = true
-        .Title
-    } else if one_of(tag, HIDDEN_TAGS) || attribute(attributes, "aria-hidden") == "true" {
-        r.hidden += 1
-        .Hidden
-    } else if !r.only.is_empty() && (tag == r.only || (r.only == "main" && attribute(attributes, "role") == "main")) {
-        r.wanted += 1
-        .Wanted
-    } else if r.is_shown() {
-        r.begin(tag, attributes)
-    } else {
-        .Nothing
-    }
-    r.open.push(Element { tag: tag.clone(), ending })
-}
+/// Without characters that only say where a line may break.
+fn plain_text(decoded: str) -> str { decoded.replace("\u{a0}", " ").replace("\u{ad}", "") }
 
-fn Reader.take_text(mut r: Reader, raw: str) {
-    if raw.is_empty() || (!r.in_title && !r.is_shown()) {
+fn Reader.take_text(mut r: Reader, decoded: str) {
+    if decoded.is_empty() {
         return
     }
-    let text = html.decode_entities(raw).replace("\u{a0}", " ").replace("\u{ad}", "")
-    if r.in_title {
-        r.title.push(text)
-    } else if r.preformatted > 0 {
+    let text = plain_text(decoded)
+    if r.preformatted > 0 {
         r.writer.write(text.replace("\r\n", "\n"))
     } else {
         r.writer.words(text)
     }
 }
 
-fn is_name_byte(b: u8) -> bool { !std.text.is_ascii_space(b) && b != '/' && b != '>' && b != '=' }
-
-/// Reads a tag from after its bracket. Answers with its name, its attributes and where it ends.
-fn read_tag(source: str, from: u64) -> (str, Vec<(str, str)>, u64) {
-    let size = source.len()
-    let at = from
-    while at < size && is_name_byte(source.byte(at)) {
-        at += 1
-    }
-    let tag = source[from..at].lower()
-    let attributes: Vec<(str, str)> = []
-    while at < size && source.byte(at) != '>' {
-        if !is_name_byte(source.byte(at)) {
-            at += 1
-            continue
-        }
-        let start = at
-        while at < size && is_name_byte(source.byte(at)) {
-            at += 1
-        }
-        let name = source[start..at].lower()
-        while at < size && std.text.is_ascii_space(source.byte(at)) {
-            at += 1
-        }
-        if at >= size || source.byte(at) != '=' {
-            attributes.push((name, ""))
-            continue
-        }
-        at += 1
-        while at < size && std.text.is_ascii_space(source.byte(at)) {
-            at += 1
-        }
-        if at >= size {
-            break
-        }
-        let quote = source.byte(at)
-        let is_quoted = quote == '"' || quote == '\''
-        if is_quoted {
-            at += 1
-        }
-        let begin = at
-        while at < size && (if is_quoted { source.byte(at) != quote } else { source.byte(at) != '>' && !std.text.is_ascii_space(source.byte(at)) }) {
-            at += 1
-        }
-        attributes.push((name, source[begin..at].clone()))
-        if is_quoted && at < size {
-            at += 1
-        }
-    }
-    (tag, attributes, std.num.min(at + 1, size))
+fn is_hidden(tree: html.Tree, id: u64) -> bool {
+    one_of(tree.nodes()[id].tag, HIDDEN_TAGS) || attribute(tree, id, "aria-hidden") == "true"
 }
 
-/// Where `</tag` stands next, or the end.
-fn find_end(source: str, from: u64, tag: str) -> u64 {
-    let at = from
-    while at + 2 + tag.len() <= source.len() {
-        if source.byte(at) == '<' && source.byte(at + 1) == '/' && source.is_char_boundary(at + 2 + tag.len()) && source[at + 2..at + 2 + tag.len()].lower() == tag {
-            return at
-        }
-        at += 1
+/// Puts the children of `id` on top, the first of them last.
+fn push_children(mut steps: Vec<Step>, tree: html.Tree, id: u64) {
+    let children = tree.children(id)
+    for i in 0..children.len() {
+        steps.push(.Enter(children[children.len() - 1 - i]))
     }
-    source.len()
 }
 
-fn find_from(source: str, from: u64, what: str) -> u64 {
-    let rest = source[from..].clone()
-    if (try rest.find(what)) is .Ok(at) { from + at + what.len() } else { source.len() }
+/// Writes what is in the element `root`, which itself begins and ends nothing. Stops when it is too much.
+fn Reader.read(mut r: Reader, tree: html.Tree, root: u64) {
+    let steps: Vec<Step> = []
+    push_children(mut steps, tree, root)
+    while r.writer.written <= MAX_WRITTEN && (try steps.pop()) is .Ok(step) {
+        match step {
+            .Leave(ending) => r.end(ending),
+            .Enter(id) => if tree.nodes()[id].kind == html.Node.Kind.Text {
+                r.take_text(tree.nodes()[id].text)
+            } else if !is_hidden(tree, id) && tree.nodes()[id].tag != "title" {
+                steps.push(.Leave(r.begin(tree, id)))
+                push_children(mut steps, tree, id)
+            },
+        }
+    }
 }
 
-fn Reader.read(mut r: Reader, source: str) {
-    let size = source.len()
-    let at: u64 = 0
-    while at < size {
-        let start = at
-        while at < size && source.byte(at) != '<' {
-            at += 1
-        }
-        if at > start {
-            r.take_text(source[start..at].clone())
-        }
-        if at + 1 >= size {
-            return
-        }
-        let next = source.byte(at + 1)
-        if std.text.is_ascii_alpha(next) {
-            let (tag, attributes, end) = read_tag(source, at + 1)
-            r.start_tag(tag, attributes)
-            at = end
-            if one_of(tag, RAW_TAGS) {
-                let stop = find_end(source, at, tag)
-                r.take_text(source[at..stop].clone())
-                at = stop
+/// Visits elements in the order of the page. What is in one counts only when `enter` says so.
+fn visit(tree: html.Tree, enter: |u64| -> bool) {
+    let steps: Vec<u64> = [0]
+    while (try steps.pop()) is .Ok(id) {
+        if enter(id) {
+            let children = tree.children(id)
+            for i in 0..children.len() {
+                steps.push(children[children.len() - 1 - i])
             }
-        } else if next == '/' && at + 2 < size && std.text.is_ascii_alpha(source.byte(at + 2)) {
-            let (tag, _, end) = read_tag(source, at + 2)
-            r.end_tag(tag)
-            at = end
-        } else if next == '!' || next == '?' || next == '/' {
-            let is_comment = at + 4 <= size && source.byte(at + 2) == '-' && source.byte(at + 3) == '-'
-            at = if is_comment { find_from(source, at + 4, "-->") } else { find_from(source, at + 1, ">") }
-        } else {
-            r.take_text("<")
-            at += 1
         }
     }
+}
+
+fn title_of(tree: html.Tree) -> str {
+    let title = ""
+    visit(tree, { id =>
+        if title.is_empty() && tree.nodes()[id].tag == "title" {
+            title = one_line(plain_text(tree.nodes()[id].text))
+        }
+        // Pictures and pages inside this one have titles of their own.
+        title.is_empty() && !one_of(tree.nodes()[id].tag, ["svg", "iframe", "noscript"])
+    })
+    title
+}
+
+/// The elements with the content, when the page says where it is: its main part, or its only article.
+fn content_of(tree: html.Tree) -> Vec<u64> {
+    let mains: Vec<u64> = []
+    let articles: Vec<u64> = []
+    visit(tree, { id =>
+        if is_hidden(tree, id) {
+            return false
+        }
+        let tag = tree.nodes()[id].tag.clone()
+        let is_main = tag == "main" || attribute(tree, id, "role") == "main"
+        if is_main {
+            mains.push(id)
+        } else if tag == "article" {
+            articles.push(id)
+        }
+        !is_main
+    })
+    if !mains.is_empty() { mains } else if articles.len() == 1 { articles } else { [] }
 }
 
 /// Without spaces at the ends of lines and with at most one empty line in a row.
@@ -499,36 +384,28 @@ fn tidy(text: str) -> str {
     std.text.join(out, "\n").trim_end().clone()
 }
 
-fn convert(source: str, base: std.url.Url, only: str) -> Plain {
-    let r = Reader { base: base.clone(), only: only.clone() }
-    r.read(source)
-    r.close_from(0)
-    Plain { title: one_line(r.title), text: tidy(std.text.join(r.writer.parts, "")) }
+/// The text of these elements, or `.None` when it is too much.
+fn convert(tree: html.Tree, base: std.url.Url, roots: Vec<u64>) -> Option<str> {
+    let r = Reader { base: base.clone() }
+    for root in roots {
+        r.read(tree, root)
+        r.writer.part_by(2)
+    }
+    if r.writer.written > MAX_WRITTEN { .None } else { .Some(tidy(std.text.join(r.writer.parts, ""))) }
 }
 
-fn count_of(text: str, part: str) -> u64 {
-    let count: u64 = 0
-    for _ in text.split(part) {
-        count += 1
-    }
-    count - 1
-}
+fn unreadable(base: std.url.Url) -> WebError { failed("${base.href()} could not be read: it has too many tags, they are nested too deeply, or they make too much text.") }
 
 /// The text of a page. When it says where its content is, the rest is left out.
-fn html_to_text(source: str, base: std.url.Url) -> Plain {
-    let lower = source.lower()
-    let only = if lower.contains("<main") || lower.contains("role=\"main\"") || lower.contains("role=main") {
-        "main"
-    } else if count_of(lower, "<article") == 1 {
-        "article"
-    } else {
-        ""
-    }
-    if !only.is_empty() {
-        let content = convert(source, base, only)
-        if content.text.len() >= MIN_CONTENT {
-            return content
+fn html_to_text(source: str, base: std.url.Url) -> Plain fails { WebError } {
+    let tree = html.parse(source, LIMITS) catch { _ => fail unreadable(base) }
+    let title = title_of(tree)
+    let content = content_of(tree)
+    if !content.is_empty() {
+        let text = convert(tree, base, content) ?? fail unreadable(base)
+        if text.len() >= MIN_CONTENT {
+            return Plain { title, text }
         }
     }
-    convert(source, base, "")
+    Plain { title, text: convert(tree, base, [0]) ?? fail unreadable(base) }
 }

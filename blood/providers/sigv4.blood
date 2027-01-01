@@ -1,166 +1,43 @@
-/// AWS Signature Version 4.
-///
-/// Callers give the date, so the published test vectors can be checked
-/// without a clock or a network.
+/// AWS Signature Version 4, which lets a request into Amazon Bedrock. `s3.sigv4` signs; here it is
+/// told what the HTTP client will send.
 namespace gambit.providers
 
-/// Percent-encodes every byte except `A-Z a-z 0-9 - . _ ~`.
-priv fn encode_aws(text: str) -> str {
-    let out = ""
-    std.enc.push_percent(mut out, text, .Component)
-    out
-}
-
-/// A path as SigV4 counts it: dot segments resolved, repeated slashes gone, then encoded. What is
-/// encoded in the URL already is encoded again, as every service but S3 wants it.
-fn canonical_path(raw: str) -> str {
-    let trimmed = if raw.is_empty() { "/" } else { raw }
-    let trailing = trimmed.ends_with("/")
-    let parts: Vec<str> = []
-    for part in trimmed.split("/") {
-        match part {
-            "" | "." => (),
-            ".." => if !parts.is_empty() {
-                parts.pop() ?? ""
-            },
-            _ => parts.push(encode_aws(part)),
-        }
-    }
-    if parts.is_empty() {
-        return "/"
-    }
-    "/${std.text.join(parts, "/")}${if trailing { "/" } else { "" }}"
-}
-
-fn percent_decode(text: str) -> str {
-    let out = ""
-    std.enc.push_percent_decode_lossy(mut out, text)
-    out
-}
-
-/// Query parameters decoded, encoded again, and sorted by encoded name, then value.
-fn canonical_query(raw: str) -> str {
-    if raw.is_empty() {
-        return ""
-    }
-    let pairs: Vec<(str, str)> = []
-    for part in raw.split("&") {
-        if part.is_empty() {
-            continue
-        }
-        let eq = part.find("=") ?? part.len()
-        let key = part[0..eq].clone()
-        let value = if eq < part.len() { part[eq + 1..].clone() } else { "" }
-        pairs.push((encode_aws(percent_decode(key)), encode_aws(percent_decode(value))))
-    }
-    pairs.sort_by { a, b => match std.text.cmp(a.0, b.0) { .Equal => std.text.cmp(a.1, b.1), other => other } }
-    std.text.join(pairs.map { pair => "${pair.0}=${pair.1}" }, "&")
-}
-
-/// Header values with runs of spaces, tabs and line breaks made one space, and ends trimmed.
-fn clean_header_value(value: str) -> str { std.text.join(std.text.split_whitespace(value), " ") }
-
-/// The canonical header block and the names in it, sorted and lowercased.
-fn canonical_headers(headers: Vec<(str, str)>) -> (str, str) {
-    let names: Vec<str> = []
-    let groups: Vec<Vec<str>> = []
-    for (name, value) in headers {
-        let lower = name.lower()
-        let cleaned = clean_header_value(value)
-        let at: Option<u64> = .None
-        for i in 0..names.len() {
-            if names[i] == lower {
-                at = .Some(i)
-            }
-        }
-        if at is .Some(found) {
-            groups[found].push(cleaned)
-        } else {
-            names.push(lower.clone())
-            groups.push([cleaned])
-        }
-    }
-    let order: Vec<u64> = []
-    for i in 0..names.len() {
-        order.push(i)
-    }
-    order.sort_by { a, b => std.text.cmp(names[a], names[b]) }
-    let block = ""
-    let signed: Vec<str> = []
-    for i in order {
-        let values = groups[i]
-        block.push("${names[i]}:${std.text.join(values, ",")}\n")
-        signed.push(names[i].clone())
-    }
-    (block, std.text.join(signed, ";"))
-}
-
-fn sha256_hex(text: str) -> str { std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(text))) }
-
-/// The canonical request SigV4 hashes.
-fn canonical_request(method: str, raw_path: str, raw_query: str, headers: Vec<(str, str)>, payload: str) -> (str, str) {
-    let (block, signed) = canonical_headers(headers)
-    ("${method}\n${canonical_path(raw_path)}\n${canonical_query(raw_query)}\n${block}\n${signed}\n${sha256_hex(payload)}", signed)
-}
-
-/// Who signs and where, for one request.
-@derive(std.Eq, std.Show)
-struct AwsSigning {
-    access_key: str = "",
-    secret_key: str = "",
-    region_name: str = "",
-    service: str = "",
-}
-
-/// The `Authorization` header SigV4 gives a request.
-priv fn sign_v4(
-    method: str,
-    raw_path: str,
-    raw_query: str,
-    headers: Vec<(str, str)>,
-    payload: str,
-    signing: AwsSigning,
-    amz_date: str,
-) -> str needs { crypto.Crypto } fails { crypto.Error } {
-    let (canonical, signed) = canonical_request(method, raw_path, raw_query, headers, payload)
-    let date = if amz_date.len() >= 8 { amz_date[0..8].clone() } else { amz_date.clone() }
-    let scope = "${date}/${signing.region_name}/${signing.service}/aws4_request"
-    let to_sign = "AWS4-HMAC-SHA256\n${amz_date}\n${scope}\n${sha256_hex(canonical)}"
-    let k_date = crypto.hmac.sha256(std.bytes.of_str("AWS4${signing.secret_key}"), std.bytes.of_str(date))?
-    let k_region = crypto.hmac.sha256(k_date, std.bytes.of_str(signing.region_name))?
-    let k_service = crypto.hmac.sha256(k_region, std.bytes.of_str(signing.service))?
-    let k_signing = crypto.hmac.sha256(k_service, std.bytes.of_str("aws4_request"))?
-    let signature = std.enc.hex_str(crypto.hmac.sha256(k_signing, std.bytes.of_str(to_sign))?)
-    "AWS4-HMAC-SHA256 Credential=${signing.access_key}/${scope}, SignedHeaders=${signed}, Signature=${signature}"
-}
-
-/// The date as SigV4 writes it, such as `20150830T123600Z`.
-fn amz_date(now: std.time.Timestamp) -> str { std.time.format_civil(std.time.utc(now), "%Y%m%dT%H%M%SZ") }
-
-/// Headers that let a request into AWS: `X-Amz-Date`, the session token when there is one, and
-/// `Authorization`.
-fn sigv4_headers(method: str, url: str, payload: str, access: Access, service: str, date: str) -> Vec<(str, str)> needs { crypto.Crypto } fails { ChatError } {
-    let place = http.parse_url(url) catch { http.BadUrl { .. } => fail ChatError.Refused { detail: "The request to Bedrock could not be signed: ${url} is not an address." } }
+/// The headers that sign a request: its date, the checksum of `payload`, the session token when there
+/// is one, and `Authorization`. `now` is given, so that signatures can be compared with those of AWS.
+fn sigv4_headers(method: str, url: str, payload: str, access: Access, service: str, now: std.time.Timestamp) -> Vec<(str, str)> needs { crypto.Crypto } fails { ChatError } {
+    let place = http.parse_url(url) catch { http.BadUrl { .. } => fail unsigned("${url} is not an address") }
     // What the client sends as `Host`: the port only when it is not the usual one.
     let host = if place.port == http.default_port(place.scheme) { place.host.clone() } else { "${place.host}:${place.port}" }
     let mark = place.target.find("?") ?? place.target.len()
-    let path = place.target[0..mark].clone()
-    let query = if mark < place.target.len() { place.target[mark + 1..].clone() } else { "" }
-    let headers: Vec<(str, str)> = [("host", host), ("x-amz-date", date.clone())]
-    if !access.session_token.is_empty() {
-        headers.push(("x-amz-security-token", access.session_token.clone()))
+    let query: Vec<(str, str)> = []
+    if mark < place.target.len() {
+        let params = std.url.QueryParams.parse(place.target[mark + 1..]) catch { _ => fail unsigned("the query of ${url} cannot be read") }
+        for param in params.entries() {
+            query.push((param.key.clone(), param.value.clone()))
+        }
     }
-    let signing = AwsSigning {
-        access_key: access.access_key.clone(),
-        secret_key: access.secret_key.clone(),
-        region_name: access.aws_region.clone(),
-        service: service.clone(),
+    let credentials = s3.sigv4.Credentials {
+        access_key_id: access.access_key.clone(),
+        secret_access_key: std.Redacted.new(access.secret_key.clone()),
+        session_token: if access.session_token.is_empty() { .None } else { .Some(std.Redacted.new(access.session_token.clone())) },
     }
-    let auth = sign_v4(method, path, query, headers, payload, signing, date) catch { _ => fail ChatError.Refused { detail: "The request to Bedrock could not be signed." } }
-    let out: Vec<(str, str)> = [("X-Amz-Date", date.clone())]
+    let input = s3.sigv4.SignInput {
+        method: method.clone(),
+        path: place.target[0..mark].clone(),
+        query,
+        headers: [("host", host)],
+        payload: s3.sigv4.hash_payload(payload),
+        timestamp: now,
+    }
+    // All services but S3 want the path encoded twice. It is encoded once already, and has to stay that
+    // way: decoded, the slash in the name of an inference profile would end a part of the path.
+    let signed = s3.sigv4.sign(credentials, s3.sigv4.Scope { region_name: access.aws_region.clone(), service_name: service.clone() }, input, .Single) catch { error => fail unsigned(error.message) }
+    let out: Vec<(str, str)> = [("X-Amz-Date", signed.amz_date), ("X-Amz-Content-Sha256", signed.content_sha256)]
     if !access.session_token.is_empty() {
         out.push(("X-Amz-Security-Token", access.session_token.clone()))
     }
-    out.push(("Authorization", auth))
+    out.push(("Authorization", signed.authorization))
     out
 }
+
+fn unsigned(why: str) -> ChatError { ChatError.Refused { detail: "The request to Bedrock could not be signed: ${why}." } }
