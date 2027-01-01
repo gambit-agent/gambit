@@ -40,6 +40,7 @@ jobs:
       contents: read
       pull-requests: read
     outputs:
+      ran: ${{ steps.range.outputs.from != '' }}
       changed: ${{ steps.result.outputs.changed }}
       base: ${{ steps.range.outputs.base }}
     env:
@@ -105,24 +106,38 @@ jobs:
           mkdir -p out
           blood pkg fetch
           blood build gambit.app.main -o out/gambit
+          # Downloads the font and the language server, which cannot be done behind the fence.
+          python3 scripts/pictures/take.py out/gambit language-server trust --out "$RUNNER_TEMP/first"
+
+      # Claude reads what others have written and runs commands. So it runs without internet, and without the token:
+      # a proxy outside adds that to what goes to Anthropic.
+      - name: Put up the fence
+        if: env.HAS_TOKEN == 'true'
+        env:
+          TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+        run: .github/fence/fence.sh up
 
       - name: Check and correct the docs
         if: env.HAS_TOKEN == 'true'
         timeout-minutes: 40
         env:
-          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
           MODEL: ${{ vars.DOCS_MODEL || 'claude-opus-5-6' }}
           FROM: ${{ steps.range.outputs.from }}
         run: |
-          claude -p "Follow .agents/skills/update-docs/SKILL.md for the commits $FROM..$GITHUB_SHA. Gambit is built: out/gambit. Write the description into $RUNNER_TEMP/description.md." \
+          .github/fence/fence.sh run claude -p "Follow .agents/skills/update-docs/SKILL.md for the commits $FROM..$GITHUB_SHA. Gambit is built: out/gambit. There is no internet. Write the description into /work/description.md." \
             --model "$MODEL" --dangerously-skip-permissions --disallowedTools WebFetch WebSearch --no-session-persistence
+
+      - name: Pack the skills and check
+        if: env.HAS_TOKEN == 'true'
+        # What is built into the program has to be what the skills say.
+        run: .github/fence/fence.sh run bash -ec 'blood run gambit.pack.main; blood check; blood test gambit.skills gambit.pack'
 
       - name: Look at the result
         id: result
         if: env.HAS_TOKEN == 'true'
-        env:
-          TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
         run: |
+          .github/fence/fence.sh down
+          cp /work/description.md "$RUNNER_TEMP/description.md" 2> /dev/null || true
           git add -A
           if git diff --cached --quiet "$(cat "$RUNNER_TEMP/start")"; then
             echo "Everything fits. Nothing had to change." | tee -a "$GITHUB_STEP_SUMMARY"
@@ -131,14 +146,8 @@ jobs:
           allowed='^(README|INSTALL|CONTRIBUTING|CHANGELOG|DESIGN|AGENTS)\.md$|^docs/|^\.agents/skills/gambit(-config)?/|^scripts/pictures/(scenes|model)\.py$|^blood/skills/texts\.blood$'
           other="$(git diff --cached --name-only "$(cat "$RUNNER_TEMP/start")" | grep -vE "$allowed" || true)"
           if [ -n "$other" ]; then echo "::error title=Docs::Files were changed that are none of its business: $other"; exit 1; fi
-          # What is built into the program has to be what the skills say.
-          blood run gambit.pack.main
-          git add -A
-          blood check
-          blood test gambit.skills gambit.pack
           git diff --cached --binary "$(cat "$RUNNER_TEMP/start")" > "$RUNNER_TEMP/docs.patch"
           [ -s "$RUNNER_TEMP/description.md" ] || echo "The docs did not fit the program any more." > "$RUNNER_TEMP/description.md"
-          if grep -qF "$TOKEN" "$RUNNER_TEMP/docs.patch" "$RUNNER_TEMP/description.md"; then echo "::error title=Docs::The token is in the result."; exit 1; fi
           cat "$RUNNER_TEMP/description.md" >> "$GITHUB_STEP_SUMMARY"
           echo "changed=true" >> "$GITHUB_OUTPUT"
 
@@ -150,15 +159,6 @@ jobs:
             ${{ runner.temp }}/docs.patch
             ${{ runner.temp }}/description.md
           retention-days: 14
-
-      - name: Remember what was checked
-        if: env.HAS_TOKEN == 'true'
-        run: echo "$GITHUB_SHA" > .docs-checked
-      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        if: env.HAS_TOKEN == 'true'
-        with:
-          path: .docs-checked
-          key: docs-checked-${{ github.sha }}-${{ github.run_id }}
 
   propose:
     # Apart from the other job: this one may write, so it runs nothing of what was written.
@@ -204,3 +204,16 @@ jobs:
           fi
           # GitHub starts no checks for what a workflow pushes.
           gh workflow run ci.yml --ref "$BRANCH"
+
+  remember:
+    # Only when the corrections are in a pull request, or there were none. Otherwise the next run looks again.
+    needs: [write, propose]
+    if: ${{ !cancelled() && needs.write.result == 'success' && needs.write.outputs.ran == 'true' && needs.propose.result != 'failure' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - run: echo "$GITHUB_SHA" > .docs-checked
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .docs-checked
+          key: docs-checked-${{ github.sha }}-${{ github.run_id }}

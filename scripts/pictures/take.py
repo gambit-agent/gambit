@@ -205,7 +205,7 @@ def play(name, gambit, address, home):
 def without_scene():
     """Pictures in the guides that nobody would take again."""
     used = set()
-    for file in [ROOT / "README.md", ROOT / "INSTALL.md", *(ROOT / "docs").glob("*.md")]:
+    for file in [ROOT / "README.md", ROOT / "INSTALL.md", ROOT / "DESIGN.md", *(ROOT / "docs").glob("*.md")]:
         if file.name != "blood-migration.md":
             used |= set(re.findall(r"images/([\w-]+)\.png", file.read_text(encoding="utf-8")))
     return sorted(used - SCENES.keys() - BY_HAND.keys())
@@ -236,7 +236,10 @@ def main():
         shots = {pool.submit(shoot, name, str(gambit), address, folder): name for name in names}
         for shot in concurrent.futures.as_completed(shots):
             name = shots[shot]
-            cells, problem = shot.result()
+            try:
+                cells, problem = shot.result()
+            except FileExistsError as error:
+                cells, problem = None, f"{error.filename} is there already, perhaps from a run that was stopped. Look at it, and delete it."
             if problem:
                 failed.append(name)
                 print(f"FAILED {name}: {problem}", flush=True)

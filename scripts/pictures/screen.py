@@ -72,8 +72,10 @@ class Screen:
             self.rest = rest[2 + end.end():]
             return True
         if kind in "()*+#%":
+            if len(rest) < 3:
+                return False
             self.rest = rest[3:]
-            return len(rest) >= 3
+            return True
         if kind == "7":
             self.saved = (self.x, self.y)
         elif kind == "8":
