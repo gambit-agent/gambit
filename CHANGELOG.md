@@ -8,7 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
-- **Servers that only have an IPv6 address can be reached**: providers, MCP servers and pages. IPv4 still comes first where there is both. Rules can name such addresses, as in `WebFetch([::1]:3000)`. See [docs/permissions.md](docs/permissions.md#rules).
+- **Web pages and MCP servers that only have an IPv6 address can be reached**, and so can the lists of models of such providers. Where there is both, IPv4 still comes first. Rules can name such addresses, as in `WebFetch([::1]:3000)`. See [docs/permissions.md](docs/permissions.md#rules).
 
 ### Changed
 - Gambit is built with Blood 0.0.29.

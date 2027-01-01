@@ -220,10 +220,10 @@ See [Next](#next).
   path.
 - `html.parse` (0.0.29) reads web pages, and `gambit.web` decides what their tags mean for the text.
   `Tree.text_content` is not used: it has no Markdown, and keeps scripts and menus.
-- `http` connects to IPv6 addresses since 0.0.29, in the order the system gives them. Gambit puts those of
-  IPv4 first (`gambit.providers.Ipv4First`): on Windows, `localhost` is `::1` before `127.0.0.1`, and a
-  port nobody listens on there costs two seconds for each connection to Ollama or LM Studio. It can go
-  when `http` tries addresses side by side.
+- `http.HttpStream` connects to IPv6 addresses since 0.0.29, in the order the system gives them. Gambit
+  puts those of IPv4 first (`gambit.providers.Ipv4First`), as `http.Client` does by itself: on Windows,
+  `localhost` is `::1` before `127.0.0.1`, and a port nobody listens on there costs two seconds for each
+  connection, for example to a local MCP server. It can go when `http` does the same everywhere.
 - Addresses are read by `std.url` and `http.parse_url`. What is signed for Amazon Bedrock is what
   `http.parse_url` says, as the client sends its `Host` by that.
 - `semver` reads and orders versions for `gambit update`. What it allows behind a plus is refused.
