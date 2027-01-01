@@ -102,8 +102,11 @@ def signature(cells, scene):
     """The same for two screens that only differ in what differs every time."""
     said = []
     for row in cells:
+        # The id of a conversation that has no digit looks like a word. It stands between dots, or before one.
+        ids = {at for found in re.finditer("(?<=· )[a-f]{6}(?= ·)|\\b[a-f]{8}(?= · )", "".join(char or " " for char, _ in row)) for at in range(*found.span())}
         parts, before = [], None
-        for char, style in row:
+        for at, (char, style) in enumerate(row):
+            char = "0" if at in ids else char
             # Stars, the chess piece that turns, and whatever shows that something is going on.
             if 0x2800 <= ord(char or " ") <= 0x28FF or scene.get("sky") and char in ".·•∙*+":
                 char = " "
