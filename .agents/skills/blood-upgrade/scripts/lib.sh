@@ -18,7 +18,9 @@ pin() { sed -n 's/^ *toolchain: "\([^"]*\)".*/\1/p'; }
 use() {
   WORK="$HOME/.cache/gambit-blood/$1"
   export BLOOD_TOOLCHAIN=local PATH="$WORK/blood/bin:$WORK/blood:$PATH"
-  mkdir -p "$WORK/logs" "$WORK/db"
+  # A store belongs to one checkout.
+  STORES="$WORK/stores/$(pwd | cksum | cut -d ' ' -f 1)"
+  mkdir -p "$WORK/logs" "$STORES"
 }
 
 is_version() { [[ "$1" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; }

@@ -7,7 +7,7 @@ use "$(pin < workspace.blood)"
 [ -d "$WORK/blood" ] || fail "run prepare.sh first"
 if [ $# -gt 0 ]; then G1="$*"; G2=""; G3=""; else groups; fi
 rm -f "$WORK"/logs/gate-*
-db="$(native "$WORK/db")"; out="$(native "$WORK")/gambit$(is_windows && echo .exe)"
+db="$(native "$STORES")"; out="$(native "$WORK")/gambit$(is_windows && echo .exe)"
 # run NAME COMMAND...: with a log of its own, since programs that share one on Windows overwrite each other.
 run() { local name="$1" start=$SECONDS; shift; "$@" > "$WORK/logs/gate-$name.log" 2>&1; echo "$? $((SECONDS - start))" > "$WORK/logs/gate-$name.exit"; }
 

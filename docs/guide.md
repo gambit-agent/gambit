@@ -115,7 +115,7 @@ A **prompt template** is a Markdown file in `~/.gambit/prompts/` or `.gambit/pro
 | `Ctrl+G` | Changes |
 | `Ctrl+N` | Install the newer release that the notice in the top right corner is about, also after it went away. `Esc` skips that release while the notice is there |
 | `Ctrl+T` | In a [side conversation](#side-conversations): put its last answer into the composer |
-| `PageUp` / `PageDown`, wheel, `Ctrl+Home` / `Ctrl+End` | Scroll. Over a message of more than eight rows, the wheel scrolls that |
+| `PageUp` / `PageDown`, wheel, `Ctrl+Home` / `Ctrl+End` | Scroll. Over a message that is not all in sight, the wheel scrolls that |
 | Drag | Copy text |
 
 - **Permission question:** `Y` allows, `A` always allows (when it is offered), `N` or `Esc` denies. When a command is too long for the screen, scroll to its end first (`Down`, `PageDown`, `End`): only then `Y` and `A` work.
@@ -135,7 +135,7 @@ A **prompt template** is a Markdown file in `~/.gambit/prompts/` or `.gambit/pro
   ![The same change with both versions side by side](images/changes-side-by-side.png)
 - **New releases.** A notice in the top right corner says when there is one, for a few seconds or until you type. `Ctrl+N` installs it. See [Update](../INSTALL.md#update).
 
-- **Long messages.** The message field grows to eight rows and then scrolls, with the cursor or with the wheel over it. Its border says how many rows are out of sight.
+- **Long messages.** The message field grows to eight rows, or to a third of a terminal with fewer than 24 rows, and then scrolls, with the cursor or with the wheel over it. Its border says how many rows are out of sight.
 
   ![A message of 14 rows. The border says that three are above and three below](images/long-message.png)
 - **Pasting.** Long text appears as `[Pasted text #1 +120 lines]` where the cursor is. It moves and deletes as one piece. `Ctrl+Y` shows what is in it.
