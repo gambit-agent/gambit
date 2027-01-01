@@ -22,11 +22,11 @@ case "$1" in
     for port_of_names in udp tcp; do
       sudo iptables -I OUTPUT -p "$port_of_names" --dport 53 -m owner --uid-owner "$name" -j REJECT
     done
-    # What was installed or downloaded before, such as Blood and its packages.
+    # What was installed or downloaded before, such as Blood and its packages. Not with cp: that brings along the
+    # access lists of GitHub's machines, and Blood takes no folder that has some.
     for folder in .blood .cache .bun .local; do
-      [ ! -d "$HOME/$folder" ] || sudo cp -a "$HOME/$folder" "$home/"
+      [ ! -d "$HOME/$folder" ] || sudo tar -C "$HOME" -cf - "$folder" | sudo -u "$name" tar -C "$home" -xpf -
     done
-    sudo chown -R "$name" "$home"
     sudo mkdir -p /work && sudo chown "$name" /work
     sudo chmod o+x "$HOME" "$(dirname "$GITHUB_WORKSPACE")" "$(dirname "$(dirname "$GITHUB_WORKSPACE")")"
     chmod -R o+rX "$GITHUB_WORKSPACE"
