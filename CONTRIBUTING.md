@@ -61,6 +61,8 @@ Maintainers run the **Release** workflow by hand and give it a version. It check
 - `0.27.0` becomes the latest release, which `gambit update` and the installers give to everyone.
 - A version with a dash, such as `0.27.0-blood.1`, becomes a pre-release. Only those get it who ask for it, or who already have an earlier pre-release and run `gambit update`.
 
+The built-in skills are part of the program, so the release stops while the workflow **Docs** runs on `main` or its pull request, `docs/update`, is open. Wait for it and merge that first, or tick `without-docs` to release anyway.
+
 The [Homebrew tap](https://github.com/gambit-agent/homebrew-tap) and the [Scoop bucket](https://github.com/gambit-agent/scoop-bucket) look for a new full release every four hours, install it as a test, and take it over. To have it at once, run the workflow **Update** in each. They need the names of the programs and `SHA256SUMS` as they are; change them there first.
 
 ## Security
