@@ -17,6 +17,10 @@ pub struct ModelInfo {
     /// With its provider; see `model_name`.
     pub id: str,
     pub name: str,
+    /// OpenRouter's slug of the version behind the id, which its rankings go by; "" when no list
+    /// says it.
+    @std.Json(omit_empty)
+    pub canonical: str = "",
     /// Tokens it can take in; 0 when unknown.
     pub context_length: u64 = 0,
     /// Shortest requests first. Empty when unknown.
@@ -152,6 +156,7 @@ struct Capabilities {
 @derive(std.Json)
 struct ModelEntry {
     id: Option<str> = .None,
+    canonical_slug: Option<str> = .None,
     slug: Option<str> = .None,
     name: Option<str> = .None,
     display_name: Option<str> = .None,
@@ -293,6 +298,7 @@ pub fn parse_models(provider: Provider, text: str) -> Vec<ModelInfo> {
         found.push((entry.priority ?? 0, ModelInfo {
             id: model.id(),
             name: (entry.display_name ?? entry.name ?? name).clone(),
+            canonical: (entry.canonical_slug ?? "").clone(),
             context_length: entry.context_length ?? entry.context_window ?? entry.max_input_tokens ?? top.context_length ?? 0,
             prices: prices_from(entry.pricing),
             efforts: efforts.known.clone(),
@@ -504,6 +510,65 @@ pub fn list_hosts(name: str, access: Access) -> Vec<Host> needs {
     http.HostLookup,
 } fails { ChatError } {
     parse_hosts(fetch("${access.base_url}/models/${without_routes(name)}/endpoints", .OpenRouter, access)?)
+}
+
+/// Where OpenRouter's rankings of how much each model was used are read, for the last week.
+const RANKINGS_URL: str = "https://openrouter.ai/api/frontend/v1/public/stats/rankings/models?view=week"
+
+/// One row of OpenRouter's rankings: the model with its variant, and what it took in that day.
+@derive(std.Json)
+struct RankingRow {
+    variant_permaslug: Option<str> = .None,
+    total_prompt_tokens: Option<u64> = .None,
+    total_completion_tokens: Option<u64> = .None,
+}
+
+/// The name a model goes by in OpenRouter's rankings: its canonical slug, and its variant after the id.
+fn ranking_key(model: ModelInfo) -> str {
+    let end = model.id.find(":") ?? model.id.len()
+    let base = if model.canonical.is_empty() { model.id[0..end].clone() } else { model.canonical.clone() }
+    "${base}${model.id[end..]}"
+}
+
+/// The models people used most on OpenRouter during the last week, most used first, as the ids of
+/// `models`. A variant such as `:free` counts on its own; what `models` does not list is left out.
+pub fn parse_rankings(text: str, models: Vec<ModelInfo>) -> Vec<str> {
+    let ids: Map<str, str> = Map.new()
+    for model in models {
+        ids.insert(ranking_key(model), model.id.clone())
+    }
+    let sums: Map<str, u64> = Map.new()
+    let list = std.json.Cursor.new(text).opt_field("data") ?? .None
+    let .Some(rows) = list else { return [] }
+    loop {
+        let next: Option<std.json.Cursor> = rows.next_elem() ?? .None
+        let .Some(element) = next else { break }
+        let row = element.decode<RankingRow>() ?? continue
+        let key = (row.variant_permaslug ?? "").clone()
+        if key.is_empty() || ids.lookup(key.clone()).is_none() {
+            continue
+        }
+        let tokens = (row.total_prompt_tokens ?? 0) + (row.total_completion_tokens ?? 0)
+        sums.insert(key.clone(), (sums.lookup(key) ?? 0) + tokens)
+    }
+    let found: Vec<(str, u64)> = []
+    for key in sums.keys_view() {
+        let .Some(id) = ids.lookup(key.clone()) else { continue }
+        found.push((id.clone(), sums.lookup(key.clone()) ?? 0))
+    }
+    found.sort_by { a, b => if b.1 == a.1 { a.0.cmp(b.0) } else { b.1.cmp(a.1) } }
+    found.map { one => one.0.clone() }
+}
+
+/// OpenRouter's rankings of the last week, as `parse_rankings`.
+pub fn list_rankings(access: Access, models: Vec<ModelInfo>) -> Vec<str> needs {
+    http.Tls,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    http.HostLookup,
+} fails { ChatError } {
+    parse_rankings(fetch(RANKINGS_URL, .OpenRouter, access)?, models)
 }
 
 /// Sends JSON to a provider and answers with the status and the body, for what is not a turn.

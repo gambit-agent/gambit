@@ -256,9 +256,81 @@ fn mode_value(mode: gambit.permissions.Mode) -> str { if mode is .Plan { "plan" 
 /// The mode of a value, also of one that an older Gambit offered.
 fn mode_of(value: str) -> Option<gambit.permissions.Mode> { if value == "plan" { .Some(.Plan) } else { gambit.permissions.Mode.parse(value) } }
 
+/// The company that made a routed model, which its id starts with.
+fn author_of(id: str) -> str {
+    let end = id.find("/") ?? 0
+    id[0..end].clone()
+}
+
+/// The models in the order an editor shall offer them. Models of providers other than OpenRouter come
+/// first, so that an editor that keeps only the first few of them still has those. OpenRouter's come
+/// next, best first by OpenRouter's own rankings, taking the first of every author, then the second of
+/// every author, and so on; ones the rankings do not name come last as they are.
+pub fn ranked_models(models: Vec<gambit.providers.ModelInfo>, ranked: Vec<str>) -> Vec<gambit.providers.ModelInfo> {
+    let out: Vec<gambit.providers.ModelInfo> = []
+    let routed: Vec<gambit.providers.ModelInfo> = []
+    for model in models {
+        if gambit.providers.model_name(model.id).provider == gambit.providers.Provider.OpenRouter {
+            routed.push(model.clone())
+        } else {
+            out.push(model.clone())
+        }
+    }
+    // Each author's models in their order from the rankings, authors in the order of their best one.
+    let picked: Vec<bool> = Vec.filled(routed.len(), false)
+    let authors: Vec<(str, Vec<u64>)> = []
+    for id in ranked {
+        let at: Option<u64> = .None
+        for i in 0..routed.len() {
+            if !picked[i] && routed[i].id == id {
+                at = .Some(i)
+                break
+            }
+        }
+        let .Some(index) = at else { continue }
+        picked[index] = true
+        let author = author_of(routed[index].id)
+        let known = for i in 0..authors.len() {
+            if authors[i].0 == author {
+                authors[i].1.push(index)
+                break true
+            }
+        } else { false }
+        if !known {
+            authors.push((author, [index]))
+        }
+    }
+    let reached = true
+    let depth: u64 = 0
+    while reached {
+        reached = false
+        for i in 0..authors.len() {
+            if depth < authors[i].1.len() {
+                out.push(routed[authors[i].1[depth]].clone())
+                reached = true
+            }
+        }
+        depth += 1
+    }
+    for i in 0..routed.len() {
+        if !picked[i] {
+            out.push(routed[i].clone())
+        }
+    }
+    out
+}
+
 /// What the user can set for a conversation.
 fn options_of(setup: Setup) -> Vec<ConfigOption> {
-    let models: Vec<ConfigChoice> = setup.models.map { model => ConfigChoice { value: model.id.clone(), name: model.name.clone(), description: .Some(model.id.clone()) } }
+    // OpenRouter can send a model to the host with the most tokens per second; its id says so.
+    let models: Vec<ConfigChoice> = []
+    for model in setup.models {
+        models.push(ConfigChoice { value: model.id.clone(), name: model.name.clone(), description: .Some(model.id.clone()) })
+        if gambit.providers.model_name(model.id).provider == gambit.providers.Provider.OpenRouter && !model.id.ends_with(gambit.providers.NITRO) {
+            let fastest = "${model.id}${gambit.providers.NITRO}"
+            models.push(ConfigChoice { value: fastest.clone(), name: "${model.name} (nitro)", description: .Some(fastest) })
+        }
+    }
     if setup.model.is_empty() {
         models.insert(0, ConfigChoice { value: NO_MODEL.clone(), name: "Select a model", description: .Some("Choose a model before sending a prompt.") }) ?? ()
     } else if !models.any({ model => model.value == setup.model }) {
