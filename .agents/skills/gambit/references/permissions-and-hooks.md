@@ -32,7 +32,7 @@ Rules come before the mode: `deny`, then `ask`, then `allow`.
 | `Edit(docs/**)` | Changes of files in `docs`, whichever tool makes them |
 | `Read(.env)` | Reading that file, and it disappears from searches |
 | `Agent(worker)` | Starting that kind of agent |
-| `WebFetch(*.python.org)` | Pages of those sites |
+| `WebFetch(*.python.org)`, `WebFetch(localhost:3000)` | Pages of those sites |
 | `mcp__github`, `mcp__github__create_issue` | A server, or one of its tools |
 | `plugin__jira`, `plugin__jira__find` | A plugin, or one of its tools |
 

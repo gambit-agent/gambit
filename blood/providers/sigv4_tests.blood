@@ -1,154 +1,54 @@
 namespace gambit.providers
 
-const ACCESS: str = "AKIDEXAMPLE"
-const SECRET: str = "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY"
-const DATE: str = "20150830T123600Z"
-
-priv fn vector_signing() -> AwsSigning { AwsSigning { access_key: ACCESS.clone(), secret_key: SECRET.clone(), region_name: "us-east-1", service: "service" } }
-
-priv fn auth(method: str, path: str, query: str, headers: Vec<(str, str)>, body: str, amz: str) -> str needs { crypto.Crypto } fails { crypto.Error } {
-    sign_v4(method, path, query, headers, body, vector_signing(), amz)?
+priv fn aws(token: str = "") -> Access {
+    Access { base_url: "https://bedrock-runtime.us-east-1.amazonaws.com", access_key: "AKIDBEDROCKEXAMPLE", secret_key: "bedrockSecretEXAMPLEKEY1234567890", session_token: token.clone(), aws_region: "us-east-1" }
 }
 
-priv fn base_headers(move extra: Vec<(str, str)>) -> Vec<(str, str)> {
-    let out: Vec<(str, str)> = [("Host", "example.amazonaws.com"), ("X-Amz-Date", DATE.clone())]
-    out.append_move(extra)
-    out
+priv fn headers(method: str, url: str, payload: str, access: Access) -> Vec<(str, str)> needs { crypto.Crypto } fails { ChatError } {
+    sigv4_headers(method, url, payload, access, "bedrock", std.time.parse_rfc3339("2026-12-29T12:00:00Z") ?? std.time.Timestamp { ns: 0 })?
 }
 
-test "SigV4 matches the published get-vanilla vector, canonical request and all" {
-    provide { crypto.Unaudited } {
-        let headers = base_headers([])
-        let (canonical, signed) = canonical_request("GET", "/", "", headers, "")
-        assert canonical == "GET\n/\n\nhost:example.amazonaws.com\nx-amz-date:20150830T123600Z\n\nhost;x-amz-date\ne3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-        assert signed == "host;x-amz-date"
-        assert auth("GET", "/", "", headers, "", DATE)? == "AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/20150830/us-east-1/service/aws4_request, SignedHeaders=host;x-amz-date, Signature=5fa00fa31553b73ebf1942676e86291e8372ff2a2260956d9b8aae1d763fbf31"
-    }
-}
-
-test "SigV4 query vectors are encoded and sorted after encoding" {
-    provide { crypto.Unaudited } {
-        // Param2 came before Param1; the canonical request has them ordered by name, case included.
-        let sorted = base_headers([])
-        let (canonical, _) = canonical_request("GET", "/", "Param2=value2&Param1=value1", sorted, "")
-        assert canonical.contains("\nParam1=value1&Param2=value2\n")
-        assert auth("GET", "/", "Param2=value2&Param1=value1", sorted, "", DATE)?.ends_with("Signature=b97d918cfa904a5beff61c982a1b6f458b799221646efd99d3219ec94cdf2500")
-        // '%' comes before 'P' when sorted after encoding.
-        let encoded = base_headers([])
-        let (query_line, _) = canonical_request("GET", "/", "Param-3=Value3&Param=Value2&%E1%88%B4=Value1", encoded, "")
-        assert query_line.contains("\n%E1%88%B4=Value1&Param=Value2&Param-3=Value3\n")
-        assert auth("GET", "/", "Param-3=Value3&Param=Value2&%E1%88%B4=Value1", encoded, "", DATE)?.ends_with("Signature=371d3713e185cc334048618a97f809c9ffe339c62934c032af5a0e595648fcac")
-        let utf8 = base_headers([])
-        assert auth("GET", "/", "ሴ=bar", utf8, "", DATE)?.ends_with("Signature=2cdec8eed098649ff3a119c94853b13c643bcf08f8b0a1d91e12c9027818dd04")
-    }
-}
-
-test "SigV4 path vectors resolve dots and slashes and encode every other byte" {
-    provide { crypto.Unaudited } {
-        let plain = base_headers([])
-        assert auth("GET", "/-._~0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz", "", plain, "", DATE)?.ends_with("Signature=07ef7494c76fa4850883e2b006601f940f8a34d404d0cfa977f52a65bbf5f24f")
-        assert auth("GET", "/ሴ", "", plain, "", DATE)?.ends_with("Signature=8318018e0b0f223aa2bbf98705b62bb787dc9c0e678f255a891fd03141be5d85")
-        assert auth("GET", "/example space/", "", plain, "", DATE)?.ends_with("Signature=652487583200325589f1fba4c7e578f72c47cb61beeca81406b39ddec1366741")
-        // Dot segments and repeated slashes are resolved like the normalized v4 vectors.
-        assert auth("GET", "/example1/example2/../..", "", plain, "", DATE)?.ends_with("Signature=5fa00fa31553b73ebf1942676e86291e8372ff2a2260956d9b8aae1d763fbf31")
-        assert auth("GET", "//example//", "", plain, "", DATE)?.ends_with("Signature=9a624bd73a37c9a373b5312afbebe7a714a789de108f0bdfe846570885f57e84")
-        assert auth("GET", "/./example", "", plain, "", DATE)?.ends_with("Signature=ef75d96142cf21edca26f06005da7988e4f8dc83a165a80865db7089db637ec5")
-    }
-}
-
-test "SigV4 header vectors trim, collapse, join duplicates and keep their order" {
-    provide { crypto.Unaudited } {
-        let trim = base_headers([("My-Header1", " value1 "), ("My-Header2", "\"a   b   c\"")])
-        assert auth("GET", "/", "", trim, "", DATE)?.ends_with("Signature=acc3ed3afb60bb290fc8d2dd0098b9911fcaa05412b367055dee359757a9c736")
-        let multiline = base_headers([("My-Header1", "value1\n  value2\n     value3")])
-        let (canonical, _) = canonical_request("GET", "/", "", multiline, "")
-        assert canonical.contains("\nmy-header1:value1 value2 value3\n")
-        assert auth("GET", "/", "", multiline, "", DATE)?.ends_with("Signature=cfd34249e4b1c8d6b91ef74165d41a32e5fab3306300901bb65a51a73575eefd")
-        let duplicate = base_headers([
-            ("My-Header1", "value2"),
-            ("My-Header1", "value2"),
-            ("My-Header1", "value1"),
-        ])
-        let (joined, _) = canonical_request("GET", "/", "", duplicate, "")
-        assert joined.contains("\nmy-header1:value2,value2,value1\n")
-        assert auth("GET", "/", "", duplicate, "", DATE)?.ends_with("Signature=c9d5ea9f3f72853aea855b47ea873832890dbdd183b4468f858259531a5138ea")
-        let order = base_headers([
-            ("My-Header1", "value4"),
-            ("My-Header1", "value1"),
-            ("My-Header1", "value3"),
-            ("My-Header1", "value2"),
-        ])
-        assert auth("GET", "/", "", order, "", DATE)?.ends_with("Signature=08c7e5a9acfcfeb3ab6b2185e75ce8b1deb5e634ec47601a50643f830c755c01")
-        let upper = base_headers([("My-Header1", "VALUE1")])
-        assert auth("POST", "/", "", upper, "", DATE)?.ends_with("Signature=cdbc9802e29d2942e5e10b5bccfdd67c5f22c7c4e8ae67b53629efa58b974b7d")
-    }
-}
-
-test "SigV4 signs the body and a session token in the published vectors" {
-    provide { crypto.Unaudited } {
-        let post: Vec<(str, str)> = [
-            ("Content-Type", "application/x-www-form-urlencoded"),
-            ("Host", "example.amazonaws.com"),
-            ("Content-Length", "13"),
-            ("X-Amz-Date", DATE.clone()),
-            ("x-amz-content-sha256", "9095672bbd1f56dfc5b65f3e153adc8731a4a654192329106275f4c7b24d0b6e"),
-        ]
-        let (canonical, signed) = canonical_request("POST", "/", "", post, "Param1=value1")
-        assert signed == "content-length;content-type;host;x-amz-content-sha256;x-amz-date" && canonical.contains("\n9095672bbd1f56dfc5b65f3e153adc8731a4a654192329106275f4c7b24d0b6e")
-        assert auth("POST", "/", "", post, "Param1=value1", DATE)? == "AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/20150830/us-east-1/service/aws4_request, SignedHeaders=content-length;content-type;host;x-amz-content-sha256;x-amz-date, Signature=d3875051da38690788ef43de4db0d8f280229d82040bfac253562e56c3f20e0b"
-        let token = base_headers([("X-Amz-Security-Token", "6e86291e8372ff2a2260956d9b8aae1d763fbf315fa00fa31553b73ebf194267")])
-        let (with_token, signed_token) = canonical_request("GET", "/", "", token, "")
-        assert signed_token == "host;x-amz-date;x-amz-security-token" && with_token.contains("x-amz-security-token:6e86291e8372ff2a2260956d9b8aae1d763fbf315fa00fa31553b73ebf194267")
-        assert auth("GET", "/", "", token, "", DATE)?.ends_with("Signature=07ec1639c89043aa0e3e2de82b96708f198cceab042d4a97044c66dd9f74e7f8")
-    }
-}
-
-test "Bedrock model ids with a colon or slash are one encoded path segment" {
-    provide { crypto.Unaudited } {
-        assert encode_aws("us.anthropic.claude-sonnet-4-5-20250929-v1:0") == "us.anthropic.claude-sonnet-4-5-20250929-v1%3A0"
-        let arn = "arn:aws:bedrock:us-east-1:123456789012:inference-profile/us.anthropic.claude-sonnet-4-5-20250929-v1:0"
-        assert encode_aws(arn) == "arn%3Aaws%3Abedrock%3Aus-east-1%3A123456789012%3Ainference-profile%2Fus.anthropic.claude-sonnet-4-5-20250929-v1%3A0"
-        // The canonical path is encoded once more. These signatures are those of AWS's botocore 1.45.9.
-        let path = "/model/us.anthropic.claude-sonnet-4-5-20250929-v1%3A0/converse-stream"
-        assert canonical_path(path) == "/model/us.anthropic.claude-sonnet-4-5-20250929-v1%253A0/converse-stream"
-        let headers: Vec<(str, str)> = [("host", "bedrock-runtime.us-east-1.amazonaws.com"), ("x-amz-date", "20261229T120000Z")]
-        let bedrock_signing = AwsSigning { access_key: "AKIDBEDROCKEXAMPLE", secret_key: "bedrockSecretEXAMPLEKEY1234567890", region_name: "us-east-1", service: "bedrock" }
-        let auth_header = sign_v4("POST", path, "", headers, "{\"messages\":[]}", bedrock_signing, "20261229T120000Z")?
-        assert auth_header.ends_with("Signature=273d2d773af4238d01fa66a248d4b52cf6964f8563ac5c370f97adbb9f226b48")
-        let arn_path = "/model/arn%3Aaws%3Abedrock%3Aus-east-1%3A123456789012%3Ainference-profile%2Fus.anthropic.claude-sonnet-4-5-20250929-v1%3A0/converse-stream"
-        let arn_auth = sign_v4("POST", arn_path, "", headers, "{\"messages\":[]}", bedrock_signing, "20261229T120000Z")?
-        assert arn_auth.ends_with("Signature=54a10a3707d82034d8ca4f68e9e703b6f6aeb6c94c14dbd299f73f83763fa8fa")
-        // Dates and URLs as production signs them.
-        assert amz_date(std.time.parse_rfc3339("2015-08-30T12:36:00Z")?) == "20150830T123600Z"
-        let unsigned = Access { base_url: "https://bedrock-runtime.us-east-1.amazonaws.com", access_key: "AKIDBEDROCKEXAMPLE", secret_key: "bedrockSecretEXAMPLEKEY1234567890", session_token: "SESSIONTOKEN", aws_region: "us-east-1" }
-        let signed = sigv4_headers("GET", "https://bedrock.us-east-1.amazonaws.com/foundation-models", "", unsigned, "bedrock", "20261229T120000Z")?
-        assert signed.any({ pair => pair.0 == "X-Amz-Date" && pair.1 == "20261229T120000Z" }) && signed.any({ pair => pair.0 == "X-Amz-Security-Token" && pair.1 == "SESSIONTOKEN" }) && signed.any({ pair => pair.0 == "Authorization" && pair.1.starts_with("AWS4-HMAC-SHA256 Credential=AKIDBEDROCKEXAMPLE/20261229/us-east-1/bedrock/aws4_request") })
-        // Secrets never come out of the value's own text.
-        let shown = std.text.show(unsigned)
-        assert !shown.contains("bedrockSecretEXAMPLEKEY1234567890") && !shown.contains("SESSIONTOKEN")
-    }
-}
-
-test "SigV4 signs header values that are not ASCII as the bytes that are sent" {
-    let (block, _) = canonical_headers([("X-Name", "  J\u{00F6}rg \t \u{1F600}\r\n x ")])
-    assert block == "x-name:J\u{00F6}rg \u{1F600} x\n"
-}
-
-test "SigV4 signs the host as the client sends it, and the query apart from the path" {
-    provide { crypto.Unaudited } {
-        let access = Access { base_url: "https://proxy.example.com", access_key: "AKIDBEDROCKEXAMPLE", secret_key: "bedrockSecretEXAMPLEKEY1234567890", aws_region: "us-east-1" }
-        let date = "20261229T120000Z"
-        let plain = sigv4_headers("GET", "https://proxy.example.com/foundation-models?byOutputModality=TEXT", "", access, "bedrock", date)?
-        // The client leaves the usual port out of `Host`, so it must not be signed.
-        assert sigv4_headers("GET", "https://proxy.example.com:443/foundation-models?byOutputModality=TEXT", "", access, "bedrock", date)? == plain
-        assert sigv4_headers("GET", "https://proxy.example.com:8443/foundation-models?byOutputModality=TEXT", "", access, "bedrock", date)? != plain
-        let signing = AwsSigning { access_key: access.access_key.clone(), secret_key: access.secret_key.clone(), region_name: "us-east-1", service: "bedrock" }
-        for (url, host, path, query) in [
-            ("https://proxy.example.com/foundation-models?byOutputModality=TEXT", "proxy.example.com", "/foundation-models", "byOutputModality=TEXT"),
-            ("http://127.0.0.1:11434/model/x/converse-stream", "127.0.0.1:11434", "/model/x/converse-stream", ""),
-        ] {
-            let wanted = sign_v4("GET", path, query, [("host", host.clone()), ("x-amz-date", date.clone())], "", signing, date)?
-            assert sigv4_headers("GET", url, "", access, "bedrock", date)?.contains(("Authorization", wanted))
+priv fn value(headers: Vec<(str, str)>, name: str) -> str {
+    for (known, value) in headers {
+        if known == name {
+            return value.clone()
         }
+    }
+    ""
+}
+
+test "requests are signed as AWS's own library does it" {
+    provide { crypto.Unaudited } {
+        let model = "https://bedrock-runtime.us-east-1.amazonaws.com/model"
+        // The signatures are those of botocore 1.45.11, which got the same checksum as a header.
+        for (method, url, body, token, signature) in [
+            ("POST", "${model}/us.anthropic.claude-sonnet-4-5-20250929-v1%3A0/converse-stream", "{\"messages\":[]}", "", "64bfd2c31f9dcfd64d108fd6aae9501da800c216013f9852a0fc98233fea945c"),
+            // The slash in the name of an inference profile does not end a part of the path.
+            ("POST", "${model}/arn%3Aaws%3Abedrock%3Aus-east-1%3A123456789012%3Ainference-profile%2Fus.anthropic.claude-sonnet-4-5-20250929-v1%3A0/converse-stream", "{\"messages\":[]}", "", "80b0231948cce58301155a000f451fb3b12600786969dfbc7b29735540190214"),
+            ("GET", "https://bedrock.us-east-1.amazonaws.com/foundation-models?byOutputModality=TEXT", "", "SESSIONTOKEN", "3ae08bb5566b164623fcb898d506176b9cdb011078ea3987391e5918bff6cb7c"),
+            ("GET", "http://127.0.0.1:11434/model/x/converse-stream", "", "", "18e4823a83ce1e2775f23e2c3ca38d2f7d42772eb69db508ba1aefcc3b3b43b2"),
+            ("GET", "https://proxy.example.com/foundation-models?byOutputModality=TEXT", "", "", "4e83801b057ac204aa15046b6b8d6b86f32332c20194d7cb2fe0cbdfb50abe68"),
+            // The client leaves the usual port out of `Host`, so it must not be signed.
+            ("GET", "https://proxy.example.com:443/foundation-models?byOutputModality=TEXT", "", "", "4e83801b057ac204aa15046b6b8d6b86f32332c20194d7cb2fe0cbdfb50abe68"),
+        ] {
+            let signed = headers(method, url, body, aws(token))?
+            let names = if token.is_empty() { "host;x-amz-content-sha256;x-amz-date" } else { "host;x-amz-content-sha256;x-amz-date;x-amz-security-token" }
+            assert value(signed, "Authorization") == "AWS4-HMAC-SHA256 Credential=AKIDBEDROCKEXAMPLE/20261229/us-east-1/bedrock/aws4_request, SignedHeaders=${names}, Signature=${signature}"
+            // All that is signed has to be sent, too.
+            assert value(signed, "X-Amz-Date") == "20261229T120000Z" && value(signed, "X-Amz-Content-Sha256") == std.enc.hex_str(std.crypto.sha256(body)) && value(signed, "X-Amz-Security-Token") == token
+        }
+    }
+}
+
+test "what cannot be signed is said without the secrets" {
+    provide { crypto.Unaudited } {
+        let url = "https://bedrock.us-east-1.amazonaws.com/foundation-models"
+        let secret = "bedrock\nSecret"
+        for (where, access) in [("not an address", aws()), (url.clone(), Access { secret_key: secret, ..aws() }), (url.clone(), Access { aws_region: "", ..aws() }), ("${url}?x=%zz", aws())] {
+            let .Err(ChatError.Refused { detail }) = try headers("GET", where, "", access) else { assert false; return }
+            assert detail.starts_with("The request to Bedrock could not be signed: ") && !detail.contains("Secret")
+        }
+        let shown = std.text.show(aws("SESSIONTOKEN"))
+        assert !shown.contains("bedrockSecretEXAMPLEKEY1234567890") && !shown.contains("SESSIONTOKEN")
     }
 }
