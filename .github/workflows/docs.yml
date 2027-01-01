@@ -180,6 +180,8 @@ jobs:
       contents: write
       pull-requests: write
       actions: write
+    env:
+      HAS_APP: ${{ vars.GAMBIT_APP_CLIENT_ID != '' && secrets.GAMBIT_APP_PRIVATE_KEY != '' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -188,9 +190,20 @@ jobs:
         with:
           name: docs
           path: ${{ runner.temp }}
+      # As in review.yml. It may open pull requests where the settings do not let Actions do that, and for those GitHub
+      # starts the checks, which it does not for what a workflow does with its own token.
+      - name: Sign in as the GitHub App
+        id: app
+        if: env.HAS_APP == 'true'
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          client-id: ${{ vars.GAMBIT_APP_CLIENT_ID }}
+          private-key: ${{ secrets.GAMBIT_APP_PRIVATE_KEY }}
+          permission-pull-requests: write
       - name: Open or update the pull request
         env:
           GH_TOKEN: ${{ github.token }}
+          APP_TOKEN: ${{ steps.app.outputs.token }}
           BASE: ${{ needs.write.outputs.base }}
         run: |
           git config user.name "github-actions[bot]"
@@ -205,15 +218,15 @@ jobs:
           if [ -n "$number" ]; then
             # Fails when somebody has pushed in the meantime. The next run takes that along.
             git push -q origin "$BRANCH"
-            gh pr comment "$number" --body-file "$RUNNER_TEMP/description.md"
+            GH_TOKEN="${APP_TOKEN:-$GH_TOKEN}" gh pr comment "$number" --body-file "$RUNNER_TEMP/description.md"
+            gh workflow run ci.yml --ref "$BRANCH"
           else
             # Without a pull request, the branch is left over from one that was merged or closed.
             git push -q --force origin "$BRANCH"
             { cat "$RUNNER_TEMP/description.md"; printf '\n\n---\nWritten by [the workflow "Docs"](%s). Merge it before the next release: the skills in it are built into the program.\n' "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"; } > body.md
-            gh pr create --head "$BRANCH" --base main --title "docs: what Gambit does now" --body-file body.md
+            GH_TOKEN="${APP_TOKEN:-$GH_TOKEN}" gh pr create --head "$BRANCH" --base main --title "docs: what Gambit does now" --body-file body.md
+            [ -n "$APP_TOKEN" ] || gh workflow run ci.yml --ref "$BRANCH"
           fi
-          # GitHub starts no checks for what a workflow pushes.
-          gh workflow run ci.yml --ref "$BRANCH"
 
   remember:
     # Only when the corrections are in a pull request, or there were none. Otherwise the next run looks again.
