@@ -112,7 +112,7 @@ Gambit is a confident, opinionated tool that's not afraid to be itself. The pink
 
 This is a product register: design serves the developer's workflow. Every visual element earns its pixels by carrying signal — status, state, role, focus. The system rejects three things explicitly: **generic terminal drab** (dense monochrome walls with no visual hierarchy), **web-app mimicry** (fake shadows, pseudo-windows, rounded boxes fighting the character grid), and **over-designed SaaS-in-terminal** (too many colors, bloated chrome wasting terminal rows on decoration).
 
-The system ships 14 themes. `dark-blood` is the default (after blood-lang.org: near-black, one red, sand for text in code, warm greys, no blue), and `gambit-dark` and `gambit-light` are Gambit's own themes. The remaining 11 are familiar editor themes (GitHub, Dracula, One Dark, Monokai Pro, Solarized, Nord, Tokyo Night, Gruvbox, Catppuccin) offered as alternatives. Pictures: [`gambit-dark`](docs/images/gambit-dark.png), [`dark-blood`](docs/images/dark-blood.png).
+The system ships 14 themes. `dark-blood` is the default (after blood-lang.org: near-black, one red, sand for text in code, warm greys, no blue), and `gambit-dark` and `gambit-light` are Gambit's own themes. The remaining 11 are familiar editor themes (GitHub, Dracula, One Dark, Monokai Pro, Solarized, Nord, Tokyo Night, Gruvbox, Catppuccin) offered as alternatives. Pictures: [`gambit-dark`](docs/images/theme-gambit-dark.png), [`dark-blood`](docs/images/theme-dark-blood.png).
 
 **Key Characteristics:**
 - Monospace-native: every element aligns to the character grid; no fractional positioning
