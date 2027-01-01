@@ -11,6 +11,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 TOKEN = os.environ.pop("TOKEN")
 HOST = "api.anthropic.com"
+# What Claude Code looks at in an answer.
+ANSWER = ("content-type", "retry-after", "request-id", "anthropic-", "x-should-retry")
 # Belong to one connection, or are set here.
 OWN = {"host", "connection", "authorization", "x-api-key", "transfer-encoding", "content-length", "proxy-authorization", "accept-encoding"}
 
@@ -37,8 +39,8 @@ class Proxy(BaseHTTPRequestHandler):
             answer = upstream.getresponse()
             self.send_response(answer.status)
             for name, value in answer.getheaders():
-                if name.lower() not in OWN:
-                    self.send_header(name, value)
+                if name.lower().startswith(ANSWER):
+                    self.send_header(name.replace("\r", "").replace("\n", ""), value.replace("\r", "").replace("\n", ""))
             self.send_header("transfer-encoding", "chunked")
             self.end_headers()
             while piece := answer.read1(65536):
