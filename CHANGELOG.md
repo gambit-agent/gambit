@@ -12,7 +12,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 - Gambit is built with Blood 0.0.29.
-- A web page whose tags are nested more than 512 deep, or that has far more tags than any real page, is refused. Before, a page made for it could keep Gambit busy for a long time.
+- A web page whose tags are nested more than 512 deep, or that has far more tags or makes far more text than any real page, is refused. Before, a page made for it could keep Gambit busy for a long time.
+
+### Fixed
+- Web pages that leave out `</head>`, as HTML allows, are read. Before, they came back empty.
 
 ## [0.33.0] — 2026-12-31
 

@@ -14,10 +14,16 @@ struct Plain {
 /// Less than this is not what the page is about, but for example an empty frame.
 const MIN_CONTENT: u64 = 200
 
-/// Bounds the memory a page can take, to about 150 MB however it is written. The specification of HTML
-/// takes 90 MB for the part that is loaded: 320,000 nodes, more than the package allows by itself.
+/// Bounds what the tree of a page can take, to about 150 MB however it is written. The specification of
+/// HTML takes 90 MB for the part that is loaded: 320,000 nodes, more than the package allows by itself.
 /// Browsers nest no deeper, either.
 const LIMITS: html.ParseOptions = html.ParseOptions { max_nodes: 400_000, max_attrs: 200_000, max_depth: 512 }
+
+/// A page can make more text than it is long: by lists in lists, or by short links below a long address.
+/// What is written again around code and links counts again.
+const MAX_WRITTEN: u64 = 4 * MAX_BYTES
+/// Deeper lists are not indented further.
+const MAX_INDENT: u64 = 8
 
 const HIDDEN_TAGS: [str; 12] = ["head", "script", "style", "noscript", "template", "svg", "math", "iframe", "nav", "select", "dialog", "textarea"]
 const WIDE_BLOCKS: [str; 11] = ["p", "table", "blockquote", "dl", "figure", "section", "article", "header", "footer", "main", "aside"]
@@ -32,6 +38,12 @@ struct Writer {
     space: bool = false,
     /// Right after a marker such as `- `, where neither a space nor a new line belongs.
     at_start: bool = true,
+    written: u64 = 0,
+}
+
+fn Writer.add(mut w: Writer, text: str) {
+    w.written += text.len()
+    w.parts.push(text.clone())
 }
 
 /// Separates what comes next by at least this many line breaks.
@@ -40,9 +52,9 @@ fn Writer.part_by(mut w: Writer, newlines: u64) { w.newlines = std.num.max(w.new
 /// Writes the space in front of the next piece. Answers with where that piece starts.
 fn Writer.open(mut w: Writer) -> u64 {
     if !w.at_start && w.newlines > 0 {
-        w.parts.push("\n".repeat(w.newlines))
+        w.add("\n".repeat(w.newlines))
     } else if !w.at_start && w.space {
-        w.parts.push(" ")
+        w.add(" ")
     }
     w.newlines = 0
     w.space = false
@@ -51,7 +63,7 @@ fn Writer.open(mut w: Writer) -> u64 {
 
 fn Writer.write(mut w: Writer, text: str) {
     let _ = w.open()
-    w.parts.push(text.clone())
+    w.add(text)
     w.at_start = false
 }
 
@@ -62,7 +74,7 @@ fn Writer.mark(mut w: Writer, text: str, newlines: u64) -> u64 {
     }
     w.newlines = newlines
     let start = w.open()
-    w.parts.push(text.clone())
+    w.add(text)
     w.at_start = true
     start
 }
@@ -141,7 +153,7 @@ fn Reader.end(mut r: Reader, ending: Ending) {
             if text.replace("#", "").trim().is_empty() {
                 r.writer.at_start = r.writer.parts.is_empty()
             } else {
-                r.writer.parts.push(text)
+                r.writer.add(text)
                 r.writer.at_start = false
             }
             r.writer.part_by(2)
@@ -153,11 +165,12 @@ fn Reader.end(mut r: Reader, ending: Ending) {
         .Preformatted(start) => {
             r.preformatted -= 1
             let code = r.writer.take(start).trim_end().clone()
-            while code.starts_with("\n") {
-                code = code[1..].clone()
+            let first: u64 = 0
+            while first < code.len() && code.byte(first) == '\n' {
+                first += 1
             }
-            if !code.is_empty() {
-                r.writer.write("```\n${code}\n```")
+            if first < code.len() {
+                r.writer.write("```\n${code[first..]}\n```")
             }
             r.writer.part_by(2)
         }
@@ -204,7 +217,7 @@ fn Reader.begin(mut r: Reader, tree: html.Tree, id: u64) -> Ending {
     }
     match tag {
         "br" => {
-            if r.preformatted > 0 { r.writer.parts.push("\n") } else { r.writer.part_by(1) }
+            if r.preformatted > 0 { r.writer.add("\n") } else { r.writer.part_by(1) }
             .Nothing
         }
         "hr" => {
@@ -234,7 +247,7 @@ fn Reader.begin(mut r: Reader, tree: html.Tree, id: u64) -> Ending {
                     marker = "${r.lists[depth - 1].count}. "
                 }
             }
-            let _ = r.writer.mark("${"  ".repeat(if depth > 0 { depth - 1 } else { 0 })}${marker}", newlines)
+            let _ = r.writer.mark("${"  ".repeat(std.num.min(if depth > 0 { depth - 1 } else { 0 }, MAX_INDENT))}${marker}", newlines)
             .Block(1)
         }
         "tr" => {
@@ -248,7 +261,7 @@ fn Reader.begin(mut r: Reader, tree: html.Tree, id: u64) -> Ending {
                 if r.rows[at] > 0 {
                     r.writer.newlines = 0
                     r.writer.space = false
-                    r.writer.parts.push(" | ")
+                    r.writer.add(" | ")
                     r.writer.at_start = true
                 }
                 r.rows[at] += 1
@@ -294,11 +307,11 @@ fn push_children(mut steps: Vec<Step>, tree: html.Tree, id: u64) {
     }
 }
 
-/// Writes what is in the element `root`, which itself begins and ends nothing.
+/// Writes what is in the element `root`, which itself begins and ends nothing. Stops when it is too much.
 fn Reader.read(mut r: Reader, tree: html.Tree, root: u64) {
     let steps: Vec<Step> = []
     push_children(mut steps, tree, root)
-    while (try steps.pop()) is .Ok(step) {
+    while r.writer.written <= MAX_WRITTEN && (try steps.pop()) is .Ok(step) {
         match step {
             .Leave(ending) => r.end(ending),
             .Enter(id) => if tree.nodes()[id].kind == html.Node.Kind.Text {
@@ -371,25 +384,28 @@ fn tidy(text: str) -> str {
     std.text.join(out, "\n").trim_end().clone()
 }
 
-fn convert(tree: html.Tree, base: std.url.Url, roots: Vec<u64>) -> str {
+/// The text of these elements, or `.None` when it is too much.
+fn convert(tree: html.Tree, base: std.url.Url, roots: Vec<u64>) -> Option<str> {
     let r = Reader { base: base.clone() }
     for root in roots {
         r.read(tree, root)
         r.writer.part_by(2)
     }
-    tidy(std.text.join(r.writer.parts, ""))
+    if r.writer.written > MAX_WRITTEN { .None } else { .Some(tidy(std.text.join(r.writer.parts, ""))) }
 }
+
+fn unreadable(base: std.url.Url) -> WebError { failed("${base.href()} could not be read: it has too many tags, they are nested too deeply, or they make too much text.") }
 
 /// The text of a page. When it says where its content is, the rest is left out.
 fn html_to_text(source: str, base: std.url.Url) -> Plain fails { WebError } {
-    let tree = html.parse(source, LIMITS) catch { _ => fail failed("${base.href()} could not be read: its tags are nested too deeply, or there are too many.") }
+    let tree = html.parse(source, LIMITS) catch { _ => fail unreadable(base) }
     let title = title_of(tree)
     let content = content_of(tree)
     if !content.is_empty() {
-        let text = convert(tree, base, content)
+        let text = convert(tree, base, content) ?? fail unreadable(base)
         if text.len() >= MIN_CONTENT {
             return Plain { title, text }
         }
     }
-    Plain { title, text: convert(tree, base, [0]) }
+    Plain { title, text: convert(tree, base, [0]) ?? fail unreadable(base) }
 }
