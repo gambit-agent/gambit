@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.34.2] — 2027-01-01
+
 ### Changed
 - Gambit is built with Blood 0.0.30. To build it yourself on a Mac you now need Apple Clang 17, and on Linux arm64 Clang 18. Nothing changes for the released programs.
 
