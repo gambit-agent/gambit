@@ -219,7 +219,9 @@ See [Next](#next).
   `.Random`. To try them on Windows, the `tar` of the system has to come before the one of Git on the
   path.
 - `html.parse` (0.0.29) reads web pages, and `gambit.web` decides what their tags mean for the text.
-  `Tree.text_content` is not used: it has no Markdown, and keeps scripts and menus.
+  `Tree.text_content` is not used: it has no Markdown, and keeps scripts and menus. The parser makes a
+  tree of the whole page, which takes more memory than the reader Gambit had: 90 MB instead of 26 for
+  the 5 MB that are loaded of the specification of HTML. A tokenizer without a tree would be better.
 - `http.HttpStream` connects to IPv6 addresses since 0.0.29, in the order the system gives them. Gambit
   puts those of IPv4 first (`gambit.providers.Ipv4First`), as `http.Client` does by itself: on Windows,
   `localhost` is `::1` before `127.0.0.1`, and a port nobody listens on there costs two seconds for each
