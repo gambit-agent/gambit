@@ -1,0 +1,38 @@
+namespace gambit.tui
+
+/// The limit and the window that the screen got with the last request, as the status line reads them.
+priv fn told_reach(shown: std.sync.Channel<Msg>, window: u64) -> Option<(u64, u64)> {
+    let last: Option<(u64, u64)> = .None
+    while shown.try_recv() is .Ok(msg) {
+        if msg is .Summaries { rules, model, learned } {
+            let size = if learned > 0 { learned } else { window }
+            last = .Some((rules.of(model).limit(size), size))
+        }
+    }
+    last
+}
+
+priv fn show_requests(desk: Desk, ready: gambit.launch.Ready, session: gambit.session.Session, shown: std.sync.Channel<Msg>) needs {
+    terminal.TermWakeSys, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random
+} {
+    provide { Thinks("ask", desk.board, Meanwhile.Nothing, desk.controls), Screen(desk, ready, session) } {
+        let spent = gambit.agent.Event.Spent { usage: gambit.providers.Usage {}, context: 1_000 }
+        gambit.agent.Frontend.show(spent)
+        assert told_reach(shown, 100_000) == .Some((85_000, 100_000))
+        // By hand, in the middle of a turn.
+        gambit.files.save("/data/config.json", "{\"compactAt\":\"80%\"}") ?? ()
+        gambit.agent.Frontend.show(spent)
+        assert told_reach(shown, 100_000) == .Some((80_000, 100_000))
+        ready.agent.keys.narrow_window("m", 60_000, 70_000)
+        gambit.agent.Frontend.show(spent)
+        assert told_reach(shown, 100_000) == .Some((50_000, 60_000))
+    }
+}
+
+test "each request tells the screen the limit that counts now" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Random.Live, terminal.TermWakeSys, terminal.TermWakeCtlSys, std.os.Libc } {
+        let session = gambit.session.start("/data", "/w")?
+        let hooks = gambit.hooks.Hooks { root: "/w", bash: "bash", data_dir: "/data", session: "s" }
+        assert with_desk_for(ask_ready("/w", "/data", hooks), { desk, ready, shown => show_requests(desk, ready, session, shown) })
+    }
+}

@@ -303,12 +303,46 @@ test "a model with a limit of its own says so, and the gauge turns red at the li
     provide { std.sys.MemFs, std.sys.Env.Test } {
         let s = at_summaries(1_000_000)
         s.compact = gambit.config.CompactRules { models: [(s.model.clone(), gambit.config.CompactAt.Tokens { count: 100_000 })] }
-        assert screen(mut s, 100, 50).contains("100k tokens, set for this model alone")
+        assert screen(mut s, 100, 50).contains("85% (this model: 100k tokens)")
         for (context, ink) in [(60_000u64, Ink.Status), (70_000u64, Ink.Warning), (99_999u64, Ink.Warning), (100_000u64, Ink.Error)] {
             s.context = context
             assert status_pieces(s, 0).1.any { piece => piece.text.contains("/1.0M") && piece.ink == ink }
         }
-        apply_msg(mut s, .Summaries { rules: gambit.config.CompactRules {} })
+        apply_msg(mut s, .Summaries { rules: gambit.config.CompactRules {}, model: s.model.clone(), learned: 0 })
         assert status_pieces(s, 0).1.any { piece => piece.text.contains("/1.0M") && piece.ink == Ink.Status }
+    }
+}
+
+test "the value for all models is shown and turned, also when this model has one of its own" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let s = at_summaries(1_000_000)
+        gambit.files.save("/data/config.json", "{\"compactAt\":\"50%\",\"models\":{\"${s.model}\":{\"compactAt\":\"120k\"},\"b\":{\"compactAt\":\"60%\"}}}")?
+        apply_msg(mut s, .Settings { rows: gambit.launch.setting_rows("/data"), changed: "", note: "", ok: true, compact: gambit.config.compact_rules("/data") })
+        assert screen(mut s, 100, 50).contains("50% (this model: 120k tokens)")
+        press_in(mut s, terminal.KEY_RIGHT)
+        answer_change(mut s)
+        assert screen(mut s, 100, 50).contains("70% (this model: 120k tokens)") && saved_limit() == "\"70%\""
+        // Typing begins with the same value, and the models keep theirs.
+        press_in(mut s, terminal.KEY_ENTER)
+        assert s.setting_input.text() == "70%"
+        assert (gambit.config.compact_rules("/data") ?? gambit.config.CompactRules {}).models.len() == 2
+        press_in(mut s, terminal.KEY_ESCAPE)
+        s.model = "b"
+        assert screen(mut s, 120, 50).contains("70% (this model: 60%")
+    }
+}
+
+test "the gauge and the dialog go by the window that a model proved to have" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let s = at_summaries(128_000)
+        s.context = 52_000
+        assert status_pieces(s, 0).1.any { piece => piece.text.contains("52.0k/128.0k") && piece.ink == Ink.Status }
+        apply_msg(mut s, .Summaries { rules: gambit.config.CompactRules {}, model: s.model.clone(), learned: 60_000 })
+        assert status_pieces(s, 0).1.any { piece => piece.text.contains("52.0k/60.0k") && piece.ink == Ink.Error }
+        assert screen(mut s, 100, 50).contains("85%, 51k for this model")
+        // It is that model's alone, and what is asked of the worker stays what the list says.
+        assert window_size(s) == 128_000
+        s.model = "zai:glm-4.6"
+        assert real_window(s) == 0
     }
 }
