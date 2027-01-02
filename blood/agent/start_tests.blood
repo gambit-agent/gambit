@@ -257,12 +257,12 @@ test "notes of an earlier run hold only as long as they are true" {
 test "a memory the model saved is no news to it, and one deleted elsewhere is" {
     let now: Vec<Part> = [Part { name: "memories", lines: ["- **pet** (user, pet.md): The cat is Zorro"] }]
     let start = Start { session: "s", model: "m", system: "", tools: [], waiting: [], parts: [Part { name: "memories", lines: [] }], fixed: "" }
-    let save = gambit.providers.ToolCall { id: "1", kind: "function", function: gambit.providers.FunctionCall { name: "writeMemory", arguments: "{\"name\":\"pet\"}" } }
+    let save = gambit.providers.ToolCall { id: "1", kind: "function", function: gambit.providers.FunctionCall { name: "writeMemory", arguments: "{\"name\":\"pet\",\"description\":\"The cat is Zorro\"}" } }
     let messages: Vec<gambit.providers.Message> = [gambit.providers.assistant_message(.None, [save])]
     assert note_between(known_by(start, messages), now) == "" && note_between(known_by(start, []), now).contains("+ - **pet**")
     assert note_between(known_by(start, messages), start.parts).ends_with("memories\n- - **pet**")
     // It saves one through `useTool`, which is how it calls what it has loaded.
-    let detour = gambit.providers.ToolCall { id: "1", kind: "function", function: gambit.providers.FunctionCall { name: USE_TOOL.clone(), arguments: "{\"name\": \"writeMemory\", \"arguments\": {\"name\": \"pet\"}}" } }
+    let detour = gambit.providers.ToolCall { id: "1", kind: "function", function: gambit.providers.FunctionCall { name: USE_TOOL.clone(), arguments: "{\"name\": \"writeMemory\", \"arguments\": {\"name\": \"pet\", \"description\": \"The cat is Zorro\"}}" } }
     let real: Vec<gambit.providers.Message> = [gambit.providers.assistant_message(.None, [detour])]
     assert note_between(known_by(start, real), now) == "" && note_between(known_by(start, real), start.parts).ends_with("memories\n- - **pet**")
     // A server with more tools than are listed is known as a whole.
@@ -533,6 +533,12 @@ test "a long list of skills is shortened, and one more skill is news about that 
         let now = begin_now(cfg, outside(), true)
         let note = note_between(known_by(before, []), now.parts)
         assert note.contains("+ - s6 (user)") && !note.contains("s5 (user)") && !note.contains("\n- ")
+        // With thirty of them the list is no longer than it may be. Those at the end are named all the same.
+        let many = (find_tool(now.tools, "activateSkill") ?? server_tool("none")).function.description
+        assert many.len() < MAX_CATALOG + 900 && many.contains("And: ")
+        for i in 0..30 {
+            assert many.contains("s${i} (") || many.contains(" s${i},") || many.ends_with(" s${i}")
+        }
     }
 }
 
@@ -612,6 +618,8 @@ test "a saved memory that somebody replaces is news, and one that stays is not" 
     assert note_between(known, parts_with(["- **language** (feedback, language.md): Write in English"], [])) == ""
     let note = note_between(known, parts_with(["- **language** (feedback, language.md): Write in Spanish"], []))
     assert note.contains("+ - **language** (feedback, language.md): Write in Spanish") && note.contains("- - **language**")
+    // All of it counts, not only how it ends.
+    assert note_between(known, parts_with(["- **language** (feedback, language.md): Never Write in English"], [])).contains("Never Write in English")
 }
 
 test "a server that describes a tool anew begins the conversation anew, and a longer list of skills does not" {
@@ -634,6 +642,9 @@ test "a tool is loaded with the names it has, and a server by its own" {
     // A tool of a server that an agent names is there from the start, however many there are.
     let (front, rest) = hold_back(AgentConfig { direct_tools: 0, named: ["mcp__docs__search"], ..config("m") }, [server_tool("search"), gambit.providers.tool_def("mcp__docs__other", "x ".repeat(2_000), "{}")])
     assert names(front) == ["mcp__docs__search"] && names(rest) == ["mcp__docs__other"]
+    // So is a whole server, but not all there are.
+    let two: Vec<gambit.providers.ToolDef> = [server_tool("search"), gambit.providers.tool_def("mcp__git__issue", "x ".repeat(2_000), "{}")]
+    assert names(hold_back(AgentConfig { direct_tools: 0, named: ["mcp__docs"], ..config("m") }, two).0) == ["mcp__docs__search"] && hold_back(AgentConfig { direct_tools: 0, named: ["mcp__*"], ..config("m") }, two).0.is_empty()
 }
 
 test "who can only apply patches hears how to treat the work of others" {
@@ -666,4 +677,72 @@ test "a todo list counts through useTool, and only who can type into a command h
     let call = gambit.providers.ToolCall { id: "1", kind: "function", function: gambit.providers.FunctionCall { name: USE_TOOL.clone(), arguments: "{\"name\":\"updateTodos\",\"arguments\":{\"todos\":[{\"content\":\"write it\",\"status\":\"pending\"}]}}" } }
     assert todo_lines([gambit.providers.assistant_message(.None, [call])]) == ["[ ] write it"]
     assert way_to_type(config("m")).contains("`terminal`") && way_to_type(AgentConfig { tools: .Some(["read", "bash"]), ..config("m") }) == ""
+}
+
+priv fn empty_call(id: str, name: str) -> gambit.providers.ToolCall { gambit.providers.ToolCall { id: id.clone(), kind: "function", function: gambit.providers.FunctionCall { name: name.clone(), arguments: "{}" } } }
+
+/// Calls `findTools`, and reads three long files.
+priv fn busy(mut messages: Vec<gambit.providers.Message>, answer: str) {
+    messages.append_move([gambit.providers.assistant_message(.None, [empty_call("f", FIND_TOOLS)]), gambit.providers.tool_message("f", answer.clone())])
+    for i in 0..3u64 {
+        messages.append_move([gambit.providers.assistant_message(.None, [empty_call("r${i}", "read")]), gambit.providers.tool_message("r${i}", "line ".repeat(5_000))])
+    }
+}
+
+test "a tool that was cut beside a summary is not taken for a loaded one" {
+    let seen: std.sync.Mutex<Vec<(str, str, Vec<gambit.providers.Message>)>> = std.sync.Mutex.new([])
+    let calls: std.sync.Mutex<Vec<(str, str)>> = std.sync.Mutex.new([])
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Capture, Frontend.Print, Model.Keeps(seen, calls), Outside.Nothing } {
+        std.sys.Fs.make_dir_all("/w") ?? ()
+        let waiting = offered_tools(with_all(), outside(), true).1
+        let whole = load_text(waiting, ["teams"])
+        let history: Vec<gambit.providers.Message> = [gambit.providers.user_message("begin")]
+        busy(mut history, whole)
+        for _ in 0..2u64 {
+            history = compact_now(AgentConfig { window: 32_000, ..with_all() }, .None, history.clone(), "").messages
+            // Either it is there as it was, or it is loaded again.
+            let found = loaded_in(history).filter { one => one.0 == "teams" && !one.1.is_empty() }
+            assert found.all({ one => one.1 == whole }) && load_missing(waiting, history, ["teams"]).is_empty() == !found.is_empty()
+            longer(mut history, "")
+        }
+        // A cut copy neither counts nor replaces the whole one of a summary.
+        let cut: Vec<gambit.providers.Message> = []
+        busy(mut cut, gambit.compaction.cut_middle(whole, 2_000))
+        assert loaded_in(cut).is_empty() && load_missing(waiting, cut, ["teams"]).contains("\"name\":\"startTeam\"")
+        let both: Vec<gambit.providers.Message> = [gambit.providers.user_message(whole.clone())]
+        both.append_move(cut)
+        assert loaded_in(both) == [("teams", whole.clone())]
+    }
+    let _ = std.sync.Mutex.into_inner(move seen)
+    let _ = std.sync.Mutex.into_inner(move calls)
+}
+
+test "a note that is cut takes nothing back" {
+    let (old, new): (Vec<str>, Vec<str>) = ([], [])
+    for i in 0..200u64 {
+        old.push("- old${i} (user) — Does the work of kind ${i} the way it was done before")
+        new.push("- new${i} (user) — Does the work of kind ${i} another way than before")
+    }
+    let now = old.clone()
+    now.append_move(new)
+    let note = note_between([Part { name: "skills", lines: old.clone() }], [Part { name: "skills", lines: now }])
+    let messages: Vec<gambit.providers.Message> = [gambit.providers.user_message("begin"), gambit.providers.assistant_message(.Some("word ".repeat(9_000)), []), gambit.providers.user_message(note.clone()), gambit.providers.assistant_message(.Some("ok"), [])]
+    for limit in [2_000u64, 3_000, 4_500, 6_000] {
+        let .Some(done) = gambit.compaction.compact(messages, limit, true, "", "", "", { _ => .None }) else { continue }
+        for message in done.messages {
+            let text = message.content ?? ""
+            assert !text.starts_with(CHANGED) || !text.lines().any({ line => line.starts_with("- ") || line == "+" })
+        }
+        let known: Vec<Part> = [Part { name: "skills", lines: old.clone() }]
+        for message in done.messages {
+            let told = note_in(message)
+            if !told.is_empty() { learn(mut known, told) }
+        }
+        assert old.all { line => known[0].lines.contains(line) }
+    }
+    // One that was cut in the middle of a line, as before: what stands behind that does not count.
+    let broken = gambit.compaction.cut_middle(note, 3_000)
+    let known: Vec<Part> = [Part { name: "skills", lines: old.clone() }]
+    learn(mut known, note_in(gambit.providers.user_message(broken)))
+    assert old.all { line => known[0].lines.contains(line) }
 }

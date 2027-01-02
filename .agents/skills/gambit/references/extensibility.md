@@ -63,7 +63,7 @@ Gambit remembers things between sessions as Markdown files in `~/.gambit/memory/
 Gambit uses the tools of MCP servers, over stdio and HTTP. The older HTTP with SSE is not supported, and Gambit is no server itself.
 
 - Servers are in `~/.gambit/mcp-servers.json`. The easiest way is to ask Gambit to add one. `/mcp` shows them and how they stand.
-- Their tools are called `mcp__<server>__<tool>`. When they are large together, only their names are sent and the model loads what it needs with `findTools` and `useTool`. `GAMBIT_MAX_DIRECT_MCP_TOKENS` sets how large (2,000 tokens).
+- Their tools are called `mcp__<server>__<tool>`. When they are large together, only their names are sent and the model loads what it needs with `findTools` and `useTool`. `GAMBIT_MAX_DIRECT_MCP_TOKENS` sets how large (1,000 tokens).
 - `default`, `worker` and own agents without a list of tools can use them; `explorer` and `reviewer` cannot.
 - Calls go through the same permissions as all others.
 
