@@ -101,7 +101,7 @@ This is new, and has only been tried with a server made for the tests, not with 
 - `/settings <name> <value>` does the same without the dialog, also with `gambit -p` and in editors: `/settings reviewer anthropic:claude-sonnet-5-6 medium`. `/settings reviewer default` takes it back. `/settings` alone lists all of them there.
 - Or tell Gambit what you want, such as "use Sonnet for reviews from now on". It knows these settings.
 
-They live in `~/.gambit/config.json` (under `GAMBIT_DATA_HOME` when set), and every entry is optional. `agentModels`, `compactionModel`, `keepCacheWarm`, `spendingLimit` and `providers` count from the next message on, also when you change the file by hand, and `autoReview`, `autoReviewModel`, `sidebar`, `showThinking` and `theme` at once with `/settings`. The others count after a restart:
+They live in `~/.gambit/config.json` (under `GAMBIT_DATA_HOME` when set), and every entry is optional. `agentModels`, `compactionModel`, `compactAt`, `keepCacheWarm`, `spendingLimit` and `providers` count from the next message on, also when you change the file by hand, and `autoReview`, `autoReviewModel`, `sidebar`, `showThinking` and `theme` at once with `/settings`. The others count after a restart:
 
 | Entry | Default | Meaning |
 |---|---|---|
@@ -118,6 +118,7 @@ They live in `~/.gambit/config.json` (under `GAMBIT_DATA_HOME` when set), and ev
 | `spendingLimit` | none | US dollars a conversation may cost before Gambit asks, unless it has a limit of its own |
 | `agentModels` | `{}` | [Models for kinds of agents](#models-for-agents) |
 | `compactionModel` | none | Model that summarizes long conversations, instead of the one in use |
+| `compactAt` | `"85%"` | From when on older messages are summarized: tokens, such as `180000` or `"180k"`, or a share of the window, such as `"70%"`. At least 50,000 tokens or 10%, at most 95%; 16,000 tokens stay free, in small windows 15%. `"off"` is the usual value. For one model: `"models": { "<id as in /model>": { "compactAt": "100k" } }` |
 | `autoReview` | `false` | Have a model judge calls before you are asked; see [Auto-review](permissions.md#auto-review) |
 | `autoReviewModel` | none | Model for that reviewer, instead of the one in use |
 | `keepCacheWarm` | `"working"` | Keep [what the provider has cached](#keeping-the-cache): `working`, `always` or `off` |
