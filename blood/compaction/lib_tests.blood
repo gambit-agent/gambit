@@ -151,3 +151,32 @@ test "text is cut in the middle" {
     assert text.starts_with("aaa") && text.ends_with("éé") && text.contains(" characters removed ...]") && text.len() <= 204
     assert cut_middle("short", 200) == "short"
 }
+
+test "files that were read, and what the user answered, are still known after two summaries" {
+    let messages: Vec<gambit.providers.Message> = [asked("Port it.")]
+    used(mut messages, "askUserQuestion", "{\"questions\":[]}", "Which database? SQLite, and no migrations")
+    used(mut messages, "read", "{\"path\":\"src/old.ts\"}", "x".repeat(4_000))
+    used(mut messages, "read", "{\"path\":\"src/both.ts\"}", "x".repeat(4_000))
+    used(mut messages, "edit", "{\"path\":\"src/both.ts\"}", "ok")
+    for i in 0..30u64 {
+        used(mut messages, "bash", "{\"command\":\"ls ${i}\"}", "y".repeat(4_000))
+    }
+    let .Some(first) = compact(messages, 30_000, false, "", "", { _ => .Some("N") }) else { assert false; return }
+    let text = first.messages[0].content ?? ""
+    assert text.contains("<recently_read_files>\n- src/old.ts\n</recently_read_files>") && text.contains("<recently_changed_files>\n- src/both.ts\n</recently_changed_files>")
+    assert text.contains("[Answer to a question]\nWhich database? SQLite, and no migrations")
+    let later = first.messages.clone()
+    used(mut later, "read", "{\"path\":\"src/new.ts\"}", "x".repeat(4_000))
+    for i in 0..30u64 {
+        used(mut later, "bash", "{\"command\":\"pwd ${i}\"}", "y".repeat(4_000))
+    }
+    let .Some(second) = compact(later, 30_000, false, "", "", { _ => .Some("N") }) else { assert false; return }
+    let again = second.messages[0].content ?? ""
+    assert again.contains("- src/old.ts\n- src/new.ts\n</recently_read_files>") && again.contains("SQLite, and no migrations") && again.contains("- src/both.ts")
+}
+
+test "the instruction at the end of a conversation has the same headings, and forbids tools" {
+    let text = note_instruction(NoteRequest { transcript: "", previous: "", focus: "the tests", max_tokens: 1_000 })
+    assert text.contains("do not call any tool") && text.contains("1. Task:") && text.contains("6. Next step:") && text.ends_with("in at most 700 words.")
+    assert text.contains("concentrate on: the tests") && !text.contains("transcript")
+}
