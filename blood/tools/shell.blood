@@ -20,6 +20,9 @@ const TIMEOUT_CODE: i64 = 124
 /// Told to the model when a sandboxed command fails, so it knows how to ask to run it outside.
 priv const SANDBOX_NOTE: str = "This command ran in the OS sandbox. If the sandbox blocked it, call bash again with unsandboxed: true and a reason; that asks the user to run it outside."
 
+/// Begins the line about a command that ran out of time.
+priv const TIMED_OUT: str = "(command timed out after"
+
 /// Told when a sandboxed command made the workspace look like a git repository. Gambit's own git calls
 /// do not take it for one, but the user's git does.
 priv const BARE_NOTE: str = "Warning: this command left a bare git repository in the workspace folder itself (HEAD, objects, refs or commondir). A git command somebody runs there follows its config file, which can start any program outside the sandbox. Nothing was deleted. Tell the user, and remove these files unless the user wants them."
@@ -313,10 +316,24 @@ pub fn run_command(ws: Workspace, command: Command, stopped: || -> bool, heard: 
     }
     let left = leave_sandbox(prepared, move held)
     if out.timed_out {
-        out.stdout.push_str("\n(command timed out after ${timeout_ms ?? 0} ms. Pass timeoutMs for longer commands, or use background: true.)")
+        out.stdout.push_str("\n${TIMED_OUT} ${timeout_ms ?? 0} ms. Pass timeoutMs for longer commands, or use background: true.)")
     }
     let note = if prepared.sandboxed && out.code != 0 && !out.timed_out { "\n\n${SANDBOX_NOTE}${left}" } else { left }
     ("exit_code: ${out.code}\n\n${section("stdout", out.stdout, keep_end)}\n\n${section("stderr", out.stderr, keep_end)}${note}", out.code)
+}
+
+/// What Gambit has to say about a command besides what it printed, out of its result.
+pub fn command_notes(text: str) -> str {
+    let out = ""
+    if (try text.rfind("\n${TIMED_OUT}")) is .Ok(at) {
+        out.push(text[at..text.find_from("\n", at + 1) ?? text.len()])
+    }
+    for note in [SANDBOX_NOTE, BARE_NOTE] {
+        if text.contains(note) {
+            out.push("\n\n${note}")
+        }
+    }
+    out
 }
 
 fn run_bash(ws: Workspace, args: BashArgs, stopped: || -> bool) -> str needs { std.sys.Fs, std.sys.Process } fails { ToolError } {

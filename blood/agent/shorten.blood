@@ -1,0 +1,241 @@
+/// What the model gets of a long result: the beginning, mostly the end, and where the rest is. A result
+/// stays in the conversation and is paid for again with every step, so what nobody asked for costs more
+/// than one further step in the few cases in which the rest is needed.
+///
+/// This happens once, before a result is sent for the first time, and never later: another text in the
+/// conversation would cost the provider's cache. Hooks and the user get the long one.
+namespace gambit.agent
+
+// All sizes stand here, in bytes. Results up to the first ones are sent whole. They follow from the prices
+// of the models: with 12,000 cut to 6,000, about every second result may be asked for again before it costs
+// more than it saves, with 8,000 only every fourth.
+
+/// A command that did something, such as a build or a test.
+const WHOLE_RUN: u64 = 12_000
+/// One that failed: the reason can be anywhere.
+const WHOLE_FAILED: u64 = 16_000
+/// One that only looks at files. Whoever prints a file wants to read it, and would ask again. More than
+/// this is in a file already.
+const WHOLE_LOOK: u64 = COMMAND_BYTES + FRAME_BYTES
+/// A web page, or what an MCP server answered.
+const WHOLE_FETCHED: u64 = 16_000
+/// A file that was read without saying which part, and what is left of a longer one.
+const WHOLE_FILE: u64 = 45_000
+const FILE_HEAD: u64 = 30_000
+/// What an edit has changed. The model has just written it.
+const WHOLE_DIFF: u64 = 2_000
+
+/// Of what is longer: the beginning and the end.
+const HEAD: u64 = 3_000
+const TAIL: u64 = 3_000
+/// The same for what failed, with the lines between them that look like errors.
+const FAILED_HEAD: u64 = 2_500
+const FAILED_TAIL: u64 = 7_000
+const FAILED_ERRORS: u64 = 2_500
+const ERROR_LINE: u64 = 300
+/// The beginning of a page. Its end is rarely worth anything, its headings are.
+const PAGE_HEAD: u64 = 6_000
+const PAGE_HEADINGS: u64 = 1_500
+/// What the words around them take at most.
+const AROUND: u64 = 1_000
+
+/// A long text without its middle, in whole rows as `read` counts them in a saved file.
+@derive(std.Eq, std.Show)
+struct Cut {
+    head: str,
+    tail: str = "",
+    /// The rows left out, from 1, and how many there are in all.
+    from: u64,
+    to: u64,
+    total: u64,
+    /// Those of the rows left out that look like errors, with their numbers.
+    errors: str = "",
+}
+
+fn looks_like_error(row: str) -> bool {
+    let text = row.lower()
+    if text.contains("passed") || text.contains(" 0 error") || text.contains(" 0 fail") || text.contains("no error") || text.trim().ends_with(" ok") {
+        return false
+    }
+    for word in ["error", "fail", "fatal", "panic", "exception", "traceback", "assert"] {
+        if text.contains(word) {
+            return true
+        }
+    }
+    false
+}
+
+/// `.None` when nothing would be left out.
+fn cut_rows(text: str, head: u64, tail: u64, errors: u64 = 0) -> Option<Cut> {
+    let at: u64 = 0
+    let rows: u64 = 0
+    while at < text.len() {
+        let end = gambit.tools.row_end(text, at)
+        if end > head {
+            break
+        }
+        at = end
+        rows += 1
+    }
+    let begin = text[..at].clone()
+    let from = rows + 1
+    let found = ""
+    while text.len() - at > tail {
+        let end = gambit.tools.row_end(text, at)
+        rows += 1
+        if found.len() < errors {
+            let row = text[at..end].trim_end().clone()
+            if looks_like_error(row) {
+                let line = "${rows}: ${row[..row.floor_char_boundary(std.num.min(row.len(), ERROR_LINE))]}\n"
+                if found.len() + line.len() <= errors {
+                    found.push(line)
+                }
+            }
+        }
+        at = end
+    }
+    let to = rows
+    let finish = text[at..].clone()
+    while at < text.len() {
+        at = gambit.tools.row_end(text, at)
+        rows += 1
+    }
+    if to < from { .None } else { .Some(Cut { head: begin, tail: finish, from, to, total: rows, errors: found }) }
+}
+
+/// Tells how to get the rest, in one line.
+fn Cut.way(cut: Cut, path: str) -> str {
+    "[Lines ${cut.from}-${cut.to} of ${cut.total} are left out. To see them: read with path ${gambit.paths.to_slash(path)}, offset ${cut.from} and a limit, or grep with that path.]"
+}
+
+fn with_line_end(text: str) -> str { if text.is_empty() || text.ends_with("\n") { text.clone() } else { "${text}\n" } }
+
+/// The whole of it, without its middle.
+fn Cut.text(cut: Cut, path: str) -> str {
+    let errors = if cut.errors.is_empty() { "" } else { "Among them, what looks like errors:\n${cut.errors}[The end:]\n" }
+    "${with_line_end(cut.head)}${cut.way(path)}\n${errors}${cut.tail}"
+}
+
+/// Saves all of it and answers with what is left. `.None` when it cannot be saved: then nothing may be lost.
+fn shorten_text(cfg: AgentConfig, text: str, has_failed: bool) -> Option<str> needs { std.sys.Fs, std.sys.Random } {
+    let cut = (if has_failed { cut_rows(text, FAILED_HEAD, FAILED_TAIL, FAILED_ERRORS) } else { cut_rows(text, HEAD, TAIL) }) ?? return .None
+    let path = save_text(cfg, text) ?? return .None
+    .Some(cut.text(path))
+}
+
+fn shorten_command(cfg: AgentConfig, command: str, text: str, by_hook: bool, room: u64) -> Option<str> needs { std.sys.Fs, std.sys.Random } {
+    // Not one that was only begun.
+    let code = gambit.tools.reported_exit("bash", text) ?? return .None
+    let has_failed = code != 0
+    if text.len() <= (if has_failed { WHOLE_FAILED } else { WHOLE_RUN }) {
+        return .None
+    }
+    let link: Option<str> = if by_hook { .None } else { link_in(cfg, text) }
+    if link.is_none() && text.len() <= WHOLE_LOOK && gambit.permissions.is_read_only(command) {
+        return .None
+    }
+    // With many commands in one step there may be less room.
+    let keeps_more = has_failed && room >= FAILED_HEAD + FAILED_ERRORS + FAILED_TAIL + AROUND
+    if room < HEAD + TAIL + AROUND {
+        return .None
+    }
+    let .Some(saved) = link else { return shorten_text(cfg, text, keeps_more) }
+    // The file has all the command printed, in its order. `text` has lost its middle already.
+    let path = path_in(saved) ?? return .None
+    let all = std.text.from_utf8_lossy(std.sys.Fs.read(path) ?? return .None)
+    let cut = (if keeps_more { cut_rows(all, FAILED_HEAD, FAILED_TAIL, FAILED_ERRORS) } else { cut_rows(all, HEAD, TAIL) }) ?? return .None
+    .Some("exit_code: ${code}\n\noutput:\n${cut.text(path).trim_end()}${gambit.tools.command_notes(text)}")
+}
+
+/// The headings of the rows left out, with their numbers. When there are too many, only the upper ones.
+fn headings(text: str, from: u64) -> str {
+    let found: Vec<(u64, str)> = []
+    let at: u64 = 0
+    let rows: u64 = 0
+    let in_code = false
+    while at < text.len() {
+        let end = gambit.tools.row_end(text, at)
+        let row = text[at..end].trim().clone()
+        rows += 1
+        at = end
+        if row.starts_with("```") {
+            in_code = !in_code
+        }
+        let level: u64 = 0
+        while level < row.len() && row.byte(level) == '#' {
+            level += 1
+        }
+        if rows >= from && !in_code && level > 0 && level <= 6 && row[level..].starts_with(" ") {
+            found.push((level, "${rows}: ${gambit.files.shorten(row, 100)}"))
+        }
+    }
+    let out = ""
+    for left in 0..6u64 {
+        out = ""
+        for (level, line) in found {
+            if level <= 6 - left {
+                out.push("${line}\n")
+            }
+        }
+        if out.len() <= PAGE_HEADINGS {
+            return out
+        }
+    }
+    let end = out[..out.floor_char_boundary(PAGE_HEADINGS)].rfind("\n") ?? 0
+    out[..end].clone()
+}
+
+fn shorten_page(cfg: AgentConfig, shown: str, page: str) -> Option<str> needs { std.sys.Fs, std.sys.Random } {
+    if page.len() <= WHOLE_FETCHED {
+        return .None
+    }
+    let cut = cut_rows(page, PAGE_HEAD, 0) ?? return .None
+    let path = save_text(cfg, page, WEB) ?? return .None
+    let list = headings(page, cut.from)
+    let about = if list.is_empty() { "" } else { "\n\n[Headings further down, with their lines]\n${list.trim_end()}" }
+    .Some("${gambit.web.with_part(shown, "${cut.head.trim_end()}${about}")}\n${cut.way(path)}")
+}
+
+/// Ends the first page of a file with a whole line and says where the next one begins.
+fn shorten_file(arguments: str, text: str) -> Option<str> {
+    let args = gambit.tools.parse_args<gambit.tools.ReadArgs>(arguments) ?? return .None
+    if text.len() <= WHOLE_FILE || args.offset.is_some() || args.limit.is_some() || !text.starts_with("<path>") || !text.contains("\n<type>file</type>\n") {
+        return .None
+    }
+    let end = text[..text.floor_char_boundary(FILE_HEAD)].rfind("\n") ?? return .None
+    let rest = text[end + 1..]
+    let next = std.num.parse_u64(rest[..rest.find(": ") ?? return .None]) ?? return .None
+    .Some("${text[..end]}\n\n(Lines 1-${next - 1} are shown, and there are more. Use offset=${next} to continue, or grep for the part you need.)\n</content>")
+}
+
+/// Takes a long diff out of the result of an edit, and keeps the places that were changed.
+fn shorten_change(text: str) -> Option<str> {
+    let at = text.find("\n\nDiff:\n```diff\n") ?? return .None
+    if text.len() - at <= WHOLE_DIFF {
+        return .None
+    }
+    let places: Vec<str> = []
+    for line in text[at..].lines() {
+        if line.starts_with("@@ ") && places.len() < 20 {
+            places.push(line[3..line.find_from(" @@", 3) ?? line.len()].clone())
+        }
+    }
+    .Some("${text[..at]}\nThe user sees the diff. Its places, as old and new lines: ${std.text.join(places, "; ")}")
+}
+
+/// What the model gets instead of `result`, or `.None` to leave it as it is. `by_hook` when a hook has put
+/// it there: then only that may be shown and saved, not what the tool itself returned. `room` is what a
+/// command may take in this step.
+fn shorten(cfg: AgentConfig, call: gambit.providers.ToolCall, result: gambit.tools.ToolResult, by_hook: bool, room: u64) -> Option<str> needs { std.sys.Fs, std.sys.Random } {
+    if cfg.long_results {
+        return .None
+    }
+    let text = result.text
+    match gambit.tools.canonical_id(call.function.name) {
+        "bash" => shorten_command(cfg, gambit.tools.call_facts(call.function.name, call.function.arguments).command, text, by_hook, room),
+        "read" => shorten_file(call.function.arguments, text),
+        "edit" | "write" => shorten_change(text),
+        "webFetch" => if by_hook { .None } else { shorten_page(cfg, text, result.whole) },
+        name => if (name.starts_with("mcp__") || name == "call-mcp-tool" || name == "read-mcp-resource") && text.len() > WHOLE_FETCHED { shorten_text(cfg, text, !result.ok) } else { .None },
+    }
+}

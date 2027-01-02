@@ -36,8 +36,9 @@ pub enum Event {
     Said { text: str }
     /// A tool call is about to run. `preamble` is the model's one-line reason, when it gave one.
     ToolStart { call: gambit.providers.ToolCall, preamble: Option<str> }
-    /// The tool returned; `output` is what the model sees, and `pictures` go with it.
-    ToolEnd { call: gambit.providers.ToolCall, preamble: Option<str>, output: str, status: ToolStatus, pictures: Vec<gambit.providers.Picture> = [] }
+    /// The tool returned; `output` is what the model sees, and `pictures` go with it. `shown` is what the
+    /// user sees, when that is more.
+    ToolEnd { call: gambit.providers.ToolCall, preamble: Option<str>, output: str, status: ToolStatus, pictures: Vec<gambit.providers.Picture> = [], shown: Option<str> = .None }
     /// Older messages are being summarized.
     Compacting,
     /// `summary` now stands for all messages but the last `kept` and the request being worked on.
@@ -213,6 +214,8 @@ pub struct AgentConfig {
     pub roles: Vec<gambit.roles.Shelf> = [],
     /// `~/.gambit`.
     pub data_dir: str = "",
+    /// Sends long results as before `shorten`. Only to compare the two, and goes once that is done.
+    pub long_results: bool = false,
     /// Tells which files searches of agents may show.
     pub judge: Option<gambit.permissions.Judge> = .None,
     /// What agents are told first, and what reviewers are.
@@ -440,7 +443,8 @@ fn clear_call(cfg: AgentConfig, board: Option<Board>, active: Vec<gambit.tools.A
 
 /// Runs the hooks after a call, and adds what they and those before had to say. Also tells whether
 /// they put something else in the place of the result. `room` is what a command may put into the
-/// conversation, and 0 for a script, which gets all of it.
+/// conversation, and 0 for a script, which gets all of it. What is saved to a file here is what the
+/// hooks have left.
 fn close_call(cfg: AgentConfig, ready: ClearedCall, move result: gambit.tools.ToolResult, room: u64 = 0) -> (gambit.tools.ToolResult, ToolStatus, bool) needs { Frontend, Outside, std.sys.Fs, std.sys.Process, std.sys.Random } {
     if !result.ok && Frontend.stopped() {
         return (result, .Cancelled, false)
@@ -454,14 +458,24 @@ fn close_call(cfg: AgentConfig, ready: ClearedCall, move result: gambit.tools.To
         // They may show just what the hook took out.
         result.pictures = []
     }
-    // Only commands: whoever reads a file has asked for that part of it. What hooks add comes whole.
-    if room > 0 && gambit.tools.canonical_id(ready.call.function.name) == "bash" {
+    let is_command = gambit.tools.canonical_id(ready.call.function.name) == "bash"
+    let short: Option<str> = if room > 0 { shorten(cfg, ready.call, result, after.result.is_some(), room) } else { .None }
+    // What hooks add comes whole.
+    if short is .Some(text) {
+        let whole = std.mem.replace(mut result.text, text.clone())
+        result.shown = .Some(if is_command { excerpt(whole, COMMAND_BYTES + FRAME_BYTES) } else { whole })
+    } else if room > 0 && is_command {
         result.text = fit_result(cfg, std.mem.take(mut result.text), room)
     }
+    result.whole = ""
     let notes = ready.notes.clone()
     notes.append_move(after.context.clone())
     if !notes.is_empty() {
-        result.text = "${result.text}\n\n${gambit.hooks.context_text(notes)}"
+        let added = gambit.hooks.context_text(notes)
+        result.text = "${result.text}\n\n${added}"
+        if result.shown is .Some(text) {
+            result.shown = .Some("${text}\n\n${added}")
+        }
     }
     // Last, because a hook may have formatted the file.
     if result.ok && gambit.permissions.is_file_change(gambit.tools.canonical_id(ready.call.function.name)) {
@@ -1218,6 +1232,7 @@ pub fn run_prompt(
                 run_call(cfg, board, offered, real, mut limits, plan.model, messages, last_request_len, room)
             }
             let output = result.text.clone()
+            let whole = std.mem.take(mut result.shown)
             // Each piece of work may take as many steps as an agent of its own.
             if result.ok && !cfg.team.is_empty() && !cfg.me.is_empty() && completes_task(real) {
                 first_step = steps
@@ -1227,6 +1242,9 @@ pub fn run_prompt(
                     delivered = .Some(list.clone())
                 } else {
                     output = "${list}\n\n${output}"
+                    if whole is .Some(text) {
+                        whole = .Some("${list}\n\n${text}")
+                    }
                 }
             }
             if result.cost > 0.0 {
@@ -1245,7 +1263,7 @@ pub fn run_prompt(
             let pictures = std.mem.take(mut result.pictures)
             let shown = pictures.clone()
             messages.push(gambit.providers.Message { pictures, ..gambit.providers.tool_message(call.id.clone(), output.clone()) })
-            Frontend.show(Event.ToolEnd { call: real.clone(), preamble: preamble.clone(), output, status, pictures: shown })
+            Frontend.show(Event.ToolEnd { call: real.clone(), preamble: preamble.clone(), output, status, pictures: shown, shown: whole })
             // Only the first call of a step has the step's text as its reason.
             preamble = .None
         }

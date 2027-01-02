@@ -35,6 +35,8 @@ pub struct SearchArgs {
 pub struct Answer {
     pub text: str,
     pub cost: f64 = 0.0,
+    /// All of a page that was loaded from its beginning.
+    pub page: str = "",
 }
 
 const MAX_PAGE: u64 = 30_000
@@ -141,7 +143,7 @@ fn last_break(text: str, from: u64, to: u64) -> Option<u64> {
 }
 
 /// Loads a page for the model. `stopped` ends it early.
-pub fn fetch(args: FetchArgs, stopped: || -> bool) -> str needs {
+pub fn fetch(args: FetchArgs, stopped: || -> bool) -> Answer needs {
     http.Tls,
     std.sys.Net,
     std.sys.Poll,
@@ -150,10 +152,28 @@ pub fn fetch(args: FetchArgs, stopped: || -> bool) -> str needs {
 } fails { WebError } {
     let address = parse_address(args.url)?
     match load(address, stopped)? {
-        .Page(page) => show_page(page, args.offset ?? 0),
-        .Elsewhere(next) => "${address.href()} redirects to another site: ${next}\nCall webFetch with that address if it is where you want to go.",
+        .Page(page) => {
+            let end = if page.is_cut { "\n(The page is longer, but only the first 5 MB were loaded.)" } else { "" }
+            // Who names a place has asked for that part.
+            Answer { text: show_page(page, args.offset ?? 0), page: if args.offset.is_none() { "${page.text}${end}" } else { "" } }
+        }
+        .Elsewhere(next) => Answer { text: "${address.href()} redirects to another site: ${next}\nCall webFetch with that address if it is where you want to go." },
     }
 }
+
+/// A page as `fetch` returned it, with only `part` of its text.
+pub fn with_part(shown: str, part: str) -> str {
+    let start = "${UNTRUSTED}\n<web_page"
+    if !shown.starts_with(start) {
+        return saved_part(part)
+    }
+    // Its address and title stand in the second line.
+    let tag = shown[UNTRUSTED.len() + 1..shown.find_from("\n", start.len()) ?? shown.len()].clone()
+    saved_part(part).replace("${start}>\n", "${UNTRUSTED}\n${tag}\n")
+}
+
+/// A piece of a page that was saved to a file. What it says is as little to be trusted as before.
+pub fn saved_part(part: str) -> str { "${UNTRUSTED}\n${frame("web_page", [], part)}" }
 
 /// Searches for the model.
 pub fn search(keys: gambit.accounts.Keys, args: SearchArgs) -> Answer needs {

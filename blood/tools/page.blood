@@ -155,6 +155,42 @@ fn PageReader.feed_log(mut reader: PageReader, chunk: [u8]) {
     }
 }
 
+/// Where the row that begins at `at` ends, its line break included: as `feed_log` counts rows.
+pub fn row_end(text: [u8], at: u64) -> u64 {
+    let stop = std.num.min(text.len(), at + MAX_LINE_CHARS)
+    let end = std.bytes.find_byte(text, at, stop, '\n')
+    if end == text.len() {
+        return end
+    }
+    if text[end] == '\n' { end + 1 } else { at + std.bytes.utf8_safe_prefix_len(text[at..end], end - at) }
+}
+
+/// The rows of a saved log that fit a pattern, with the numbers `read_log` takes. Made for a log already
+/// checked by the caller. What runs over the end of a row of 2000 bytes is not found.
+pub fn grep_log(path: str, args: GrepArgs) -> str needs { std.sys.Fs } fails { ToolError } {
+    if args.pattern.trim().is_empty() {
+        fail ToolError { message: "Parameter \"pattern\" must be a non-empty string." }
+    }
+    let search = compile_search(args.pattern)?
+    let found = read_page(path, 0, std.u64.MAX, CHUNK, true) catch {
+        std.sys.IoError { .. } => fail ToolError { message: "Cannot read the saved output." },
+        std.Malformed { .. } => fail ToolError { message: "The saved output is not UTF-8 text." },
+    }
+    let out = ""
+    for row in found.rows {
+        let from = (row.find(": ") ?? continue) + 2
+        if !regex.is_match_bytes(search.line, std.bytes.of_str(row[from..])) {
+            continue
+        }
+        if out.len() + row.len() > LOG_PAGE {
+            out.push("[There are more. Use a narrower pattern.]")
+            break
+        }
+        out.push("${row}\n")
+    }
+    if out.is_empty() { NO_MATCHES.clone() } else { out }
+}
+
 /// Most of a saved log in one page.
 const LOG_PAGE: u64 = 30_000
 
