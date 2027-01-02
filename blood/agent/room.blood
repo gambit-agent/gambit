@@ -67,28 +67,31 @@ struct Room {
     has_told: bool = false,
 }
 
-/// The window that the start of a run and its results are fitted to, as far as it is known without a wait. What the
-/// user set comes first. Servers of their own are asked, which are near and often have a small one. Of others the
-/// list from last time will do. 0 when nobody says it. Also what a server said that was asked, or 0.
+/// The window that the start of a run and its results are fitted to. What the user set comes first. Servers of their
+/// own are asked, which are near, often have a small one, and can be started anew with another. Of others, and when such
+/// a server does not say it at once, the list from last time will do. 0 when nobody says it. Also what a server said
+/// that was asked, or 0.
 fn window_at_hand(cfg: AgentConfig) -> (u64, u64) needs { Model, std.sys.Fs } {
-    let asked: u64 = 0
-    let known = cfg.set_window(cfg.model)
-    if known == 0 {
-        known = cfg.window
+    let set = cfg.set_window(cfg.model)
+    if set > 0 {
+        return (cfg.keys.proven_window(cfg.model, set), 0)
     }
-    if known == 0 {
-        match gambit.providers.model_name(cfg.model).provider {
-            .Custom | .LMStudio | .Ollama => asked = Model.window(cfg.model),
-            _ => if !cfg.keys.data_dir.is_empty() {
-                known = cfg.keys.saved_window(cfg.model)
-                if known == 0 {
-                    known = cfg.keys.window_without_list(cfg.model)
-                }
-            },
+    let asked = if is_own(cfg.model) { Model.served(cfg.model, false) } else { 0 }
+    let known = if asked > 0 { asked } else { cfg.window }
+    if known == 0 && !cfg.keys.data_dir.is_empty() {
+        known = cfg.keys.saved_window(cfg.model)
+        if known == 0 {
+            known = cfg.keys.window_without_list(cfg.model)
         }
     }
-    (cfg.keys.proven_window(cfg.model, std.num.max(known, asked)), asked)
+    (cfg.keys.proven_window(cfg.model, if known < LEAST_WINDOW { 0 } else { known }), asked)
 }
+
+/// Less than this, a list does not mean the window of a model.
+const LEAST_WINDOW: u64 = 1_000
+
+/// Whether a model runs on a server of the user's own.
+fn is_own(model: str) -> bool { gambit.accounts.is_own_server(gambit.providers.model_name(model).provider) }
 
 /// Running work in a line, for the model.
 pub fn Task.line(task: Task, now: u64) -> str {

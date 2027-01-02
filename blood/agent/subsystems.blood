@@ -172,7 +172,7 @@ fn hold_back(cfg: AgentConfig, tools: Vec<gambit.providers.ToolDef>, fit: Fit) -
         } else if names_servers && !server_prefix(name).is_empty() { Level.Named } else { Level.Loaded }
         match level {
             .Loaded => direct.push(said_once(tool)),
-            .Named => waiting.push(said_once(tool)),
+            .Quiet | .Named => waiting.push(said_once(tool)),
             .Hidden => (),
         }
     }
@@ -202,16 +202,28 @@ fn said_once(tool: gambit.providers.ToolDef) -> gambit.providers.ToolDef {
     gambit.providers.ToolDef { function: gambit.providers.ToolFunction { description: better, ..tool.function.clone() }, ..tool.clone() }
 }
 
-/// The two tools that stand in for all of `waiting`. One line names what there is.
-fn load_defs(waiting: Vec<gambit.providers.ToolDef>) -> Vec<gambit.providers.ToolDef> {
-    let there = held_in(waiting)
-    let names: Vec<str> = there.map { one => "${one.name} (${one.about})" }
-    if can_swarm(waiting) {
+/// Those that may be named, with a few words about each where there is room for them.
+fn offered_in(waiting: Vec<gambit.providers.ToolDef>, window: u64) -> Vec<str> {
+    let there = held_in(waiting).filter { one => one.offer(waiting, window) == .Named }
+    let names: Vec<str> = there.map { one => if is_small(window) { one.name.clone() } else { "${one.name} (${one.about})" } }
+    if can_swarm(waiting) && there.any({ one => one.name == "teams" }) {
         names.insert(1, "swarm (you lead as many agents as a task needs)") ?? ()
     }
+    names
+}
+
+/// The two tools that stand in for all of `waiting`. One line names what there is.
+fn load_defs(waiting: Vec<gambit.providers.ToolDef>, window: u64 = 0) -> Vec<gambit.providers.ToolDef> {
+    let names = offered_in(waiting, window)
     let others = waiting.filter { tool => subsystem_of(tool.function.name).is_none() }
     let known = if names.is_empty() { "" } else { " There are: ${std.text.join(names, ", ")}." }
     let listed = if others.is_empty() { "" } else { "\n\nSingle tools, by their names:\n${list_names(others)}" }
+    if is_small(window) {
+        return [
+            def<FindToolsArgs>(FIND_TOOLS, "Load more tools by name, only what you need: it takes room.${known}${listed}"),
+            def<UseToolArgs>(USE_TOOL, "Call a tool that ${FIND_TOOLS} has loaded."),
+        ]
+    }
     [
         def<FindToolsArgs>(FIND_TOOLS, "Load more tools, and how to use them. Look here before you say that something is not possible, and load what you need in one call. Then call the tools with ${USE_TOOL}. What you loaded stays for the conversation.${known}${listed}"),
         def<UseToolArgs>(USE_TOOL, "Call a tool that is not in your tool list. Load it with ${FIND_TOOLS} first."),
@@ -343,7 +355,7 @@ fn of_server(tools: Vec<gambit.providers.ToolDef>, name: str) -> Vec<gambit.prov
 
 /// What `findTools` answers: whole subsystems by their names, those of their tools or everyday words, and
 /// single tools of servers. What servers have is always looked through as well, and named when it is not shown.
-fn load_tools(waiting: Vec<gambit.providers.ToolDef>, args: FindToolsArgs) -> str {
+fn load_tools(waiting: Vec<gambit.providers.ToolDef>, args: FindToolsArgs, window: u64 = 0) -> str {
     let of_servers = waiting.filter { tool => subsystem_of(tool.function.name).is_none() }
     let loads: Vec<str> = []
     let singles: Vec<gambit.providers.ToolDef> = []
@@ -419,13 +431,12 @@ fn load_tools(waiting: Vec<gambit.providers.ToolDef>, args: FindToolsArgs) -> st
             left.push(tool.clone())
         }
     }
-    let answer = if loaded { "${std.text.join(out, "\n")}\nCall these tools with ${USE_TOOL}." } else { "" }
+    let answer = if loaded { "${std.text.join(out, "\n")}\nCall these tools with ${USE_TOOL}. ${cost_of(std.text.join(out, ""), window)}".trim().clone() } else { "" }
     if !left.is_empty() {
         notes.push("Also matching, by these names: ${names_of(left)}")
     }
     if !loaded {
-        let there: Vec<str> = held_in(waiting).map { one => "${one.name} (${one.about})" }
-        notes.push("There are: ${std.text.join(there, ", ")}.${if of_servers.is_empty() { "" } else { " And single tools:\n${list_names(of_servers)}" }}")
+        notes.push("There are: ${std.text.join(offered_in(waiting, window), ", ")}.${if of_servers.is_empty() { "" } else { " And single tools:\n${list_names(of_servers)}" }}")
     }
     let parts: Vec<str> = [answer, std.text.join(notes, "\n")]
     std.text.join(parts.filter { part => !part.is_empty() }, "\n\n")

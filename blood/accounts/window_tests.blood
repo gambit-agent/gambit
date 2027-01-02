@@ -41,6 +41,61 @@ test "a window set by hand for a model of Ollama counts before the variable, up 
     }
 }
 
+test "LM Studio is asked where it says with what window a model is loaded" {
+    provide { crypto.Unaudited, std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Unaudited, http.tls.Live } {
+        let dir = std.r#test.TempDir.with_prefix("gambit-studio")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        for ending in ["", "/"] {
+            let mine = Keys { data_dir: dir.path().clone(), variables: [("LMSTUDIO_BASE_URL", "http://127.0.0.1:${std.sys.Net.local_port(listener)?}/v1${ending}")] }
+            let (size, asked) = scope {
+                let server = fork { serve_ollama(listener, ["{\"data\":[{\"id\":\"a/b\",\"type\":\"llm\",\"loaded_context_length\":9000,\"max_context_length\":90000}]}"]) }
+                let size = mine.served_window("lmstudio:a/b")
+                (size, std.tasks.Task.join_ok(move server))
+            }
+            assert size == 9_000 && asked.len() == 1 && asked[0].contains("/api/v0/models")
+        }
+    }
+}
+
+test "a server of the user's own says its window once for some time, and is waited for a moment only" {
+    provide { crypto.Unaudited, std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Unaudited, http.tls.Live } {
+        let dir = std.r#test.TempDir.with_prefix("gambit-served")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let mine = Keys { data_dir: dir.path().clone(), variables: [("GAMBIT_CUSTOM_BASE_URL", "http://127.0.0.1:${std.sys.Net.local_port(listener)?}/v1")] }
+        let listed = gambit.providers.ModelInfo { id: "custom:a", name: "a", context_length: 3_000 }
+        mine.save_list(.Custom, SavedList { at: wall_ms(), models: [listed.clone(), gambit.providers.ModelInfo { id: "custom:b", ..listed }] })
+        let answers: Vec<str> = [32_000u64, 64_000, 1].map { size => "{\"data\":[{\"id\":\"a\",\"context_length\":${size}}]}" }
+        let sizes = scope {
+            let server = fork { serve_ollama(listener, answers) }
+            // The second answer is the first one, which was kept.
+            let sizes = [mine.served_window("custom:a"), mine.served_window("custom:a"), mine.served_window("custom:a", true), mine.saved_window("custom:a"), mine.served_window("custom:a", true)]
+            let _ = std.tasks.Task.join_ok(move server)
+            sizes
+        }
+        assert sizes == [32_000, 32_000, 64_000, 64_000, 0] && mine.saved_window("custom:b") == 3_000 && mine.last_served("custom:a") == 0
+        // Nobody takes the next one. That it did not answer is kept as well.
+        let begun = std.perf.now_ns()
+        assert mine.served_window("custom:b") == 0
+        let waited = std.perf.now_ns() - begun
+        assert mine.served_window("custom:b") == 0 && mine.served_window("custom:b") == 0
+        assert waited < 5_000_000_000 && std.perf.now_ns() - begun < waited + 500_000_000
+        // Nor is it asked for the same another way.
+        assert mine.window("custom:b") == 3_000 && std.perf.now_ns() - begun < waited + 1_000_000_000
+        // LM Studio is asked for its list each time, but not when it has just been silent.
+        let studio = Keys { variables: [("LMSTUDIO_BASE_URL", "http://127.0.0.1:${std.sys.Net.local_port(listener)?}/v1")], ..mine.clone() }
+        studio.save_list(.LMStudio, SavedList { at: wall_ms(), models: [gambit.providers.ModelInfo { id: "lmstudio:b", name: "b", context_length: 7_000 }] })
+        assert studio.served_window("lmstudio:b") == 0
+        let silent = std.perf.now_ns()
+        assert studio.window("lmstudio:b") == 7_000 && std.perf.now_ns() - silent < 1_000_000_000
+        // Others are not asked at all.
+        assert mine.served_window("openai:gpt-5") == 0
+    }
+}
+
 test "the list of models marks the windows that cannot be set" { assert gambit.config.LEAST_WINDOW == gambit.providers.OLLAMA_MIN_WINDOW }
 
 test "that a window is only assumed is said once for each model" {

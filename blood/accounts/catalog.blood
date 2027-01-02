@@ -315,12 +315,108 @@ pub fn Keys.window(keys: Keys, id: str) -> u64 needs {
         return if wished > 0 { wished } else { gambit.providers.OLLAMA_FALLBACK_CONTEXT }
     }
     // At home a model may have been loaded with another window since.
-    let own = if is_local { keys.fetch_models_plain(model.provider) ?? [] } else { keys.known_models(model.provider) }
+    // One that did not answer a moment ago is not waited for again.
+    let is_silent = if keys.served_lately(id) is .Some(known) { !known.has_answered } else { false }
+    let own = if is_silent { keys.saved_list(model.provider).models } else if is_local { keys.fetch_models_plain(model.provider) ?? [] } else { keys.known_models(model.provider) }
     if find_model(own, id) is .Some(found) && found.context_length > 0 {
         return found.context_length
     }
     keys.usual_window(model)
 }
+
+/// An answer is good for this long, also that there was none. A server can be started anew with another window.
+const SERVED_LIFE_MS: u64 = 600_000
+
+/// The window a server of the user's own gives a model now, or 0 when it does not say. It is asked once for some time,
+/// and waited for a second or so. With `again` it is asked in any case.
+pub fn Keys.served_window(keys: Keys, id: str, again: bool = false) -> u64 needs {
+    http.Tls,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    http.HostLookup,
+    std.sys.Fs,
+} {
+    let model = gambit.providers.model_name(id)
+    if model.provider == gambit.providers.Provider.LMStudio && keys.studio_window() > 0 {
+        return keys.studio_window()
+    }
+    let set = if model.provider == gambit.providers.Provider.Ollama { keys.set_window(id) } else { 0 }
+    let wished = if set > 0 { set } else if model.provider == gambit.providers.Provider.Ollama { keys.wished_window() } else { 0 }
+    if !is_own_server(model.provider) {
+        return 0
+    }
+    if !again && keys.served_lately(id) is .Some(known) && known.wished == wished {
+        return known.size
+    }
+    let said: Option<u64> = match try keys.access(model.provider) {
+        .Ok(access) => gambit.providers.served_window(model, access, wished),
+        .Err(_) => .None,
+    }
+    let size = said ?? 0
+    keys.keep_served(Served { id: id.clone(), wished, at: wall_ms(), size, has_answered: said.is_some() })
+    // The list is believed for a day, by whoever does not ask, and nobody has to wait for it once more.
+    let list = keys.saved_list(model.provider)
+    let now = wall_ms()
+    if said.is_none() && model.provider != gambit.providers.Provider.Ollama && !(list.at <= now && now - list.at < LIST_LIFE_MS) {
+        keys.save_list(model.provider, SavedList { at: now + RETRY_AFTER_MS - LIST_LIFE_MS, models: list.models.clone() })
+    }
+    if size > 0 && model.provider != gambit.providers.Provider.Ollama && list.models.find_index({ one => one.id == id && one.context_length != size }) is .Some(at) {
+        list.models[at].context_length = size
+        list.models[at].window_by_name = false
+        keys.save_list(model.provider, list)
+    }
+    size
+}
+
+/// What a server said about the window of a model.
+@derive(std.Eq, std.Show)
+struct Served {
+    id: str,
+    wished: u64,
+    at: u64,
+    size: u64,
+    has_answered: bool,
+}
+
+/// Whether what is behind a provider is a server of the user's own.
+pub fn is_own_server(provider: gambit.providers.Provider) -> bool { provider == gambit.providers.Provider.Custom || provider == gambit.providers.Provider.LMStudio || provider == gambit.providers.Provider.Ollama }
+
+/// What is known while it still holds.
+fn Keys.served_lately(keys: Keys, id: str) -> Option<Served> needs { std.sys.Clock } {
+    let .Some(known) = keys.served(id) else { return .None }
+    let now = wall_ms()
+    if known.at <= now && now - known.at < SERVED_LIFE_MS { .Some(known) } else { .None }
+}
+
+fn Keys.served(keys: Keys, id: str) -> Option<Served> {
+    if keys.cache == 0 {
+        return .None
+    }
+    let got: Option<Option<Served>> = std.hot.try_with_box_mut(keys.cache, { mut cache: SeenCache =>
+        for one in cache.served {
+            if one.id == id {
+                return .Some(one.clone())
+            }
+        }
+        .None
+    })
+    got ?? .None
+}
+
+fn Keys.keep_served(keys: Keys, said: Served) {
+    for _ in 0..(if keys.cache == 0 { 0 } else { TRIES }) {
+        if std.hot.try_with_box_mut(keys.cache, { mut cache: SeenCache =>
+            cache.served.retain { one => one.id != said.id }
+            cache.served.push(said.clone())
+        }) is .Some(_) {
+            return
+        }
+    }
+}
+
+/// What its server last said about the window of a model while the program ran, or 0. Asks nobody.
+pub fn Keys.last_served(keys: Keys, id: str) -> u64 { if keys.served(id) is .Some(known) { known.size } else { 0 } }
 
 /// When a list was last seen to be what it was.
 @derive(Copy, std.Eq, std.Show)
@@ -358,6 +454,8 @@ struct SeenCache {
     assumed: Vec<str> = [],
     /// How much models really took in; see `Keys.took`.
     proven: Vec<Proven> = [],
+    /// What servers of the user's own said about their windows.
+    served: Vec<Served> = [],
 }
 
 /// Which file `config.json` was when it was read: its size, its times and its number on the disk.

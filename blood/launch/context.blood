@@ -74,6 +74,8 @@ pub struct Breakdown {
     pub measured: u64 = 0,
     /// What the start goes without, or has in short, because the window is small.
     pub left_out: Vec<str> = [],
+    /// What could not even be loaded.
+    pub hidden: Vec<str> = [],
     /// MCP servers that have not been asked for their tools yet.
     pub unasked: Vec<str> = [],
 }
@@ -202,12 +204,14 @@ fn unasked_servers(ready: Ready, hub: Option<gambit.mcp.Hub>) -> Vec<str> needs 
 }
 
 /// Takes a conversation apart. Without a hub, the tools of MCP servers are not known. `window` is what the list
-/// says about the model and `most` what it can take at most, or 0 when that is not known.
-pub fn measure(ready: Ready, session: gambit.session.Session, hub: Option<gambit.mcp.Hub>, window: u64, most: u64) -> Breakdown needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+/// says about the model and `most` what it can take at most, or 0 when that is not known. The `board` knows how the
+/// conversation began, and without it that is worked out anew.
+pub fn measure(ready: Ready, session: gambit.session.Session, hub: Option<gambit.mcp.Hub>, window: u64, most: u64, board: Option<gambit.agent.Board> = .None) -> Breakdown needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let messages = gambit.session.to_messages(session.records() ?? [])
+    let now = Ready { agent: gambit.agent.AgentConfig { session: session.id.clone(), ..ready.agent.clone() }, ..ready.clone() }
     Breakdown {
         measured: last_counted(ready, session.id), unasked: unasked_servers(ready, hub),
-        ..take_apart(ready, messages, gambit.agent.known_tools(ready.agent, hub), window, most)
+        ..take_apart(now, messages, gambit.agent.known_tools(ready.agent, hub), window, most, board)
     }
 }
 
@@ -234,12 +238,14 @@ fn window_why(ready: Ready, reach: gambit.agent.CompactReach) -> str needs { std
 }
 
 /// The sizes of a request. `outside` are the tools of the web and of MCP servers.
-fn take_apart(ready: Ready, messages: Vec<gambit.providers.Message>, outside: Vec<gambit.providers.ToolDef>, window: u64, most: u64 = 0) -> Breakdown needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+fn take_apart(ready: Ready, messages: Vec<gambit.providers.Message>, outside: Vec<gambit.providers.ToolDef>, window: u64, most: u64 = 0, board: Option<gambit.agent.Board> = .None) -> Breakdown needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let briefing = ready.briefing.clone()
     let text = briefing.text(ready.agent.model)
-    let known = if window > 0 { window } else { ready.agent.keys.window_without_list(ready.agent.model) }
-    let cfg = gambit.agent.AgentConfig { fits: ready.agent.reach(ready.agent.model, known, most).window, docs: briefing.docs.clone(), doc_files: briefing.doc_files.clone(), changing: briefing.changing(), ..ready.agent.clone() }
-    let gambit.agent.Composed { tools: direct, waiting, system, docs, memories: memory, left_out } = gambit.agent.begin(cfg, outside, true, text)
+    // Its server knows better than a list from some time ago.
+    let served = ready.agent.keys.last_served(ready.agent.model)
+    let known = if served > 0 { served } else if window > 0 { window } else { ready.agent.keys.window_without_list(ready.agent.model) }
+    let cfg = gambit.agent.AgentConfig { fits: ready.agent.reach(ready.agent.model, known, most).window, docs: briefing.docs.clone(), doc_files: briefing.doc_files.clone(), changing: briefing.changing(), system_prompt: text, ..ready.agent.clone() }
+    let gambit.agent.Composed { tools: direct, waiting, system, docs, memories: memory, left_out, hidden } = gambit.agent.start_of(cfg, board, outside)
     let (own, servers): (u64, u64) = (0, 0)
     let tools: Vec<Sized> = []
     for tool in direct {
@@ -269,7 +275,7 @@ fn take_apart(ready: Ready, messages: Vec<gambit.providers.Message>, outside: Ve
     let reach = ready.agent.reach(ready.agent.model, known, most)
     let room = if reach.window == 0 { USUAL_WINDOW } else { reach.window }
     Breakdown {
-        parts, used, window: room, compact_at: reach.rules.of(ready.agent.model).limit(room), window_why: window_why(ready, reach), left_out, compact_why: reach.rules.explain(ready.agent.model, room),
+        parts, used, window: room, compact_at: reach.rules.of(ready.agent.model).limit(room), window_why: window_why(ready, reach), left_out, hidden, compact_why: reach.rules.explain(ready.agent.model, room),
         tools: largest(tools), results: largest(results), items: largest(items),
         waiting: waiting.len(), waiting_tokens: tokens_in(std.json.encode(waiting).len()),
     }
@@ -348,6 +354,9 @@ pub fn Breakdown.details(b: Breakdown) -> str {
     }
     if !b.left_out.is_empty() {
         out.push("The window is small, so the start goes without: ${std.text.join(b.left_out, ", ")}. Tools among these can still be loaded, and files can be read.")
+    }
+    if !b.hidden.is_empty() {
+        out.push("It has no room for ${std.text.join(b.hidden, ", ")}, which would take more than a seventh of it.")
     }
     let notes = "Sizes are estimates."
     if b.measured > 0 {
