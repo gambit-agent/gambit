@@ -1,0 +1,152 @@
+namespace gambit.tui
+
+priv fn named(name: str) -> terminal.Caps { terminal.caps_from_term_env(terminal.Env { term_name: name.clone() }) }
+
+priv fn caller() -> Caller { Caller { caps: named("xterm-ghostty"), place: "shop" } }
+
+test "the end of work is news after ten seconds, and a question at once" {
+    let c = caller()
+    assert c.news(.Working, 1 * SECOND).is_none() && c.news(.Done, 10 * SECOND).is_none() && c.news(.Idle, 11 * SECOND).is_none()
+    assert c.news(.Working, 20 * SECOND).is_none()
+    assert c.news(.AsksQuestion, 21 * SECOND) == .Some("Has a question") && c.news(.AsksQuestion, 22 * SECOND).is_none()
+    // The question waited for a minute, which was no work.
+    assert c.news(.Working, 80 * SECOND).is_none() && c.news(.Done, 88 * SECOND).is_none()
+    assert c.news(.Working, 100 * SECOND).is_none() && c.news(.AsksPermission, 106 * SECOND) == .Some("Needs your permission")
+    assert c.news(.Working, 107 * SECOND).is_none() && c.news(.Done, 111 * SECOND) == .Some("Is done")
+    assert c.news(.Working, 120 * SECOND).is_none() && c.news(.Failed, 130 * SECOND) == .Some("Stopped with an error")
+    // The user stopped it.
+    assert c.news(.Working, 140 * SECOND).is_none() && c.news(.Idle, 160 * SECOND).is_none()
+    // That was another turn.
+    assert c.news(.Working, 170 * SECOND).is_none() && c.news(.Done, 171 * SECOND).is_none()
+}
+
+test "a loop that did its round is no news, one that failed is" {
+    let c = caller()
+    c.is_loop = true
+    assert c.news(.Working, 0).is_none() && c.news(.Done, 60 * SECOND).is_none()
+    c.is_loop = true
+    assert c.news(.Working, 60 * SECOND).is_none() && c.news(.Failed, 120 * SECOND).is_some()
+    // What ends next without a turn, such as a side conversation, is no round.
+    assert c.news(.Working, 130 * SECOND).is_none() && c.news(.Done, 150 * SECOND).is_some()
+    let s = state()
+    for (job, is_loop) in [(Job.RunLoop, true), (Job.Continue, false)] {
+        begin_turn(mut s, job.clone())
+        assert s.caller.is_loop == is_loop
+    }
+}
+
+test "a hook of the user that tells of questions is enough, but there is none for a sign-in" {
+    for (matcher, permission, question) in [("", false, false), ("permission_prompt", false, true), ("question", true, false), ("permission_prompt|question", false, false), ("quest.*", true, false), ("other", true, true)] {
+        let problems: Vec<str> = []
+        let ready = provide { std.sys.MemFs, std.sys.Env.Test } { ready_with(gambit.hooks.parse("{\"hooks\":{\"Notification\":[{\"matcher\":\"${matcher}\",\"hooks\":[{\"command\":\"beep\"}]}],\"Stop\":[{\"hooks\":[{\"command\":\"beep\"}]}]}}", "test", mut problems)) }
+        let c = caller_for(ready, named("xterm-ghostty"))
+        assert problems.is_empty() && c.how == .Bell && c.place == "shop"
+        for (moment, is_news) in [(Moment.AsksPermission, permission), (Moment.AsksQuestion, question), (Moment.ShowsPlan, permission), (Moment.SignsIn, true)] {
+            assert c.news(moment, 0).is_some() == is_news
+        }
+        assert c.news(.Working, 0).is_none() && c.news(.Done, 10 * SECOND).is_some()
+    }
+}
+
+/// What a front end knows in the folder `shop`, with these hooks.
+priv fn ready_with(list: Vec<gambit.hooks.Hook>) -> gambit.launch.Ready needs { std.sys.Fs, std.sys.Env } {
+    let workspace = gambit.tools.Workspace { root: "/w/shop" }
+    gambit.launch.Ready {
+        agent: gambit.agent.AgentConfig { workspace, model: "m", hooks: gambit.hooks.Hooks { list: list.clone(), ..gambit.hooks.load("/d", "/w/shop", "bash", false) } },
+        judge: gambit.permissions.Judge.new("/d", "/w/shop"),
+        briefing: gambit.prompt.Briefing.new("/w/shop", "1", gambit.memory.Store.new("/d", "/w/shop"), gambit.prompt.DocLimits { max_bytes: 0, other_names: [] }),
+        data_dir: "/d", theme: .None, sidebar: true, notifications: .Bell,
+    }
+}
+
+/// What goes to the terminal when a question comes up after these events.
+priv fn told_after(events: Vec<terminal.Event>, how: gambit.config.Notifications = .Bell, is_tty: bool = true) -> str {
+    let s = state()
+    s.caller = Caller { how, ..caller() }
+    for ev in events {
+        let _ = handle_event(mut s, ev, [], 1)
+    }
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.set_tty(is_tty)
+        call_user(mut s, .AsksPermission)
+        // The user leaves while it is on the screen: they have seen it.
+        let _ = handle_event(mut s, .Focus(false), [], 2)
+        call_user(mut s, .AsksPermission)
+        std.sys.Stdio.Capture.stdout_text() ?? "?"
+    }
+}
+
+test "nobody is called who is there, or may be: not every terminal says" {
+    assert told_after([.Focus(false)]) == "\u{7}"
+    assert told_after([]).is_empty() && told_after([.Focus(true)]).is_empty() && told_after([.Focus(false), .Focus(true)]).is_empty()
+    // Gambit was stopped and goes on, and the terminal did not say that it is in front again.
+    for ev in [terminal.Event.Key { code: 'a', mods: 0, kind: terminal.KEY_PRESS }, terminal.Event.Paste(std.bytes.Span { off: 0, len: 0 })] {
+        assert told_after([.Focus(false), ev]).is_empty() && told_after([.Focus(false), ev, .Focus(false)]) == "\u{7}"
+    }
+    for ev in [terminal.Event.Key { code: 'a', mods: 0, kind: terminal.KEY_RELEASE }, terminal.Event.Mouse { kind: terminal.MOUSE_MOVE, button: 0, col: 1, row: 1, mods: 0 }] {
+        assert told_after([.Focus(false), ev]) == "\u{7}"
+    }
+    assert told_after([.Focus(false)], .Off).is_empty() && told_after([.Focus(false)], .Bell, false).is_empty()
+}
+
+test "a call goes only to a terminal that knows one" {
+    let c = caller()
+    assert c.text("Is done", "s1") == "\u{1b}]777;notify;Gambit;Is done (shop)\u{1b}\\"
+    c.place = ""
+    assert c.text("Is done", "s1") == "\u{1b}]777;notify;Gambit;Is done\u{1b}\\"
+    c.caps = named("xterm-kitty")
+    let kitty = c.text("Is done", "s1")
+    assert kitty.starts_with("\u{1b}]99;") && kitty.contains("gambit-s1") && kitty.contains(std.enc.base64_str(std.bytes.of_str("Is done"), .Standard)) && kitty != c.text("Is done", "s2")
+    for name in ["xterm-256color", "tmux-256color", "screen"] {
+        c.caps = named(name)
+        assert c.text("Is done", "s1").is_empty()
+    }
+    c.how = .Bell
+    assert c.text("Is done", "s1") == "\u{7}"
+    c.how = .Off
+    assert c.text("Is done", "s1").is_empty()
+}
+
+test "over SSH the terminal says itself which one it is" {
+    let s = state()
+    s.caller = Caller { caps: terminal.caps_from_term_env(terminal.Env { term_name: "xterm-256color", remote: true }) }
+    assert s.caller.text("Is done", "s").is_empty()
+    let _ = handle_event(mut s, .TermVersion { kind: .WezTerm, major: 20240, minor: 0, patch: 0 }, [], 1)
+    assert s.caller.text("Is done", "s").starts_with("\u{1b}]777;")
+}
+
+test "the name of a folder cannot give the terminal orders" {
+    assert folder_name("/home/ana/shop") == "shop" && folder_name("/").is_empty()
+    for name in ["a\u{1b}]0;x\u{7}b", "a\nb", "a\u{9b}31mb", "a\u{202e}b"] {
+        let shown = folder_name("/w/${name}")
+        for bad in ["\u{1b}", "\u{7}", "\n", "\u{9b}", "\u{202e}"] {
+            assert !shown.contains(bad)
+        }
+        assert shown.starts_with("a")
+    }
+    assert folder_name("/w/${std.text.repeat("ä", 200)}") == "${std.text.repeat("ä", 60)}…"
+}
+
+test "a frame calls the user, and a change of the setting counts at once" {
+    provide { std.sys.MemFs } {
+        let s = state()
+        s.caller = caller()
+        s.focused = false
+        let app = tui.TestApp.new<Msg>(80, 24)
+        for (value, called) in [("bell", "\u{7}"), ("off", ""), ("desktop", "\u{1b}]777;notify;Gambit;Needs your permission (shop)\u{1b}\\")] {
+            assert gambit.config.write_setting("/data", "notifications", .Some(.Str(value.clone())))
+            apply_msg(mut s, .Settings { rows: gambit.launch.setting_rows("/data"), changed: "notifications", note: "", ok: true })
+            let told = provide { std.sys.Stdio.Capture, std.os.Libc } {
+                std.sys.Stdio.Capture.set_tty(true)
+                apply_msg(mut s, .Ask(Question { subject: "x" }))
+                let _ = app.draw({ mut v => draw_and_tell(mut s, mut v) })
+                std.sys.Stdio.Capture.stdout_text() ?? "?"
+            }
+            assert told == "${status_text(.AsksPermission)}${called}"
+            // For the next one.
+            apply_msg(mut s, .Withdraw)
+            s.caller.moment = .Idle
+            s.signal.told = .None
+        }
+    }
+}
