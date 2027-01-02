@@ -1386,6 +1386,7 @@ function notices(about) {
       unsure > 0 && ` Of ${plural(unsure, "request")} it is not certain which step the numbers belong to: they have a ? before them, and cost ${money(costOf(doubtful))} together.`, none > 0 && ` For ${plural(none, "answer")} no usage is saved.`),
     about.missing > 0 && h("p", { class: "unknown" }, `${plural(about.missing, "request")} of this conversation ${about.missing === 1 ? "was" : "were"} not recorded and ${about.missing === 1 ? "is" : "are"} missing here. gambit trace ${about.conversation} --saved shows all of them, without prompt and tools.`),
     about.left_out > 0 && h("p", { class: "unknown" }, `Long texts are cut: ${sizeText(about.left_out)} are left out to keep the page small. Their sizes still count. With --whole everything is in it.`),
+    about.too_large > 0 && h("p", { class: "unknown" }, `This page has ${sizeText(about.too_large)}, which is more than it should have: there are very many requests. It can take a while to open and to search.`),
     h("p", { class: "note" }, about.source === "overview" ? "This page has the titles and the costs of your conversations. Look at it before you pass it on." : "This page holds the whole conversation, with what was read in files. Keys that Gambit knows are left out. Look at it before you pass it on."))
 }
 

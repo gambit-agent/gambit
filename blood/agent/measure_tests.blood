@@ -1,0 +1,129 @@
+namespace gambit.agent
+
+/// Counts three tokens where Gambit estimates two. It turns down the first `times` requests of the turn and notes of
+/// more than `note_room` tokens, and then wants a tool `calls` times. Nobody knows the window of "custom:unknown".
+layer Model.Exact(heard: view std.sync.Mutex<Script>, times: u64, calls: u64, note_room: u64, known: u64, note_trouble: Option<gambit.providers.ChatError>): Model {
+    fn step(request: gambit.providers.ChatRequest, shown: bool) -> gambit.providers.Turn fails { gambit.providers.ChatError } {
+        let size = size_of(request)
+        let usage = gambit.providers.Usage { prompt_tokens: size * 3 / 2, total_tokens: size * 3 / 2 }
+        if !shown {
+            heard.with { mut all => all.notes.push(request.clone()) }
+            if note_trouble is .Some(why) {
+                fail why.clone()
+            }
+            if size > note_room {
+                fail refusal_of(TAKEN_IN)
+            }
+            return gambit.providers.Turn { message: gambit.providers.assistant_message(.Some("note"), []), usage, finish_reason: .None, model: .None, reasoning: "" }
+        }
+        let step = heard.with { mut all =>
+            all.steps.push(request.clone())
+            all.steps.len()
+        }
+        if step <= times {
+            fail refusal_of(TAKEN_IN)
+        }
+        let wanted: Vec<gambit.providers.ToolCall> = if step > times + calls { [] } else { [gambit.providers.ToolCall { id: "c${step}", kind: "function", function: gambit.providers.FunctionCall { name: "updateTodos", arguments: "{\"todos\":[]}" } }] }
+        gambit.providers.Turn { message: gambit.providers.assistant_message(.Some("done"), wanted), usage, finish_reason: .None, model: .None, reasoning: "" }
+    }
+    fn window(id: str) -> u64 { if id == "custom:unknown" { 0 } else { known } }
+}
+
+priv fn with_plugin(code: str) -> AgentConfig {
+    let .Ok(plugin) = gambit.plugins.read("p", "p.lua", code) else { assert false; return speaker("s") }
+    AgentConfig { hooks: gambit.hooks.Hooks { plugins: [plugin], data_dir: "/d" }, ..speaker("s") }
+}
+
+test "a window is kept in the provider's measure, also when the summary is the first that was counted" {
+    let heard = std.sync.Mutex.new(Script {})
+    let cfg = speaker("s")
+    provide { Outside.Nothing, std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live, Frontend.Thrifty, Model.Exact(heard, 1, 0, 999_999, 200_000, .None) } {
+        // About 60,000 tokens for Gambit, and 90,000 for the provider. Three quarters of that are taken to fit.
+        assert run_prompt(cfg, .None, talk(59), "go").error.is_none()
+    }
+    let learned = cfg.keys.proven_window("custom:m", 200_000)
+    assert learned > 60_000 && learned < 75_000
+    assert std.sync.Mutex.into_inner(move heard).notes.len() == 1
+}
+
+test "a note that was too long is asked for with less to read, however the provider counts" {
+    let heard = std.sync.Mutex.new(Script {})
+    let cfg = AgentConfig { window: 100_000, ..speaker("s") }
+    cfg.keys.took("custom:m", 30_000, 10_000)
+    provide { Outside.Nothing, std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live, Frontend.Thrifty, Model.Exact(heard, 0, 0, 20_000, 100_000, .None) } {
+        let done = compact_now(cfg, .None, talk(56), "")
+        assert done.done && done.trouble.is_none()
+    }
+    let notes = std.sync.Mutex.into_inner(move heard).notes
+    assert notes.len() == 2 && size_of(notes[1]) < size_of(notes[0]) * 4 / 5
+}
+
+test "a model whose window nobody knows is asked, whatever went wrong with the one before" {
+    let heard = std.sync.Mutex.new(Script {})
+    let cfg = with_plugin("plugin.on('PreModel', function(event) if event.step == 2 then return { model = 'custom:unknown' } end end)")
+    let busy = gambit.providers.ChatError.Status { status: 503, detail: "busy", wait_ms: .None }
+    provide { Outside.Nothing, std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live, Frontend.Thrifty, Model.Exact(heard, 0, 1, 999_999, 11_800, .Some(busy)) } {
+        // Nearly full for the first, and no summary to be had. Too short to ask how much the second takes, also as
+        // the provider counts.
+        let done = run_prompt(AgentConfig { window: 11_800, tools: .Some(["updateTodos"]), ..cfg }, .None, talk(10), "go")
+        assert done.error.is_none() && done.text.ends_with("done")
+    }
+    let all = std.sync.Mutex.into_inner(move heard)
+    assert all.notes.len() == 1 && all.steps.len() == 2 && all.steps[1].model == "custom:unknown"
+}
+
+test "a hook that says something else when a request is made again is heard" {
+    let heard = std.sync.Mutex.new(Script {})
+    let cfg = with_plugin("plugin.on('PreModel', function(event) if event.purpose ~= 'step' then return end if event.context_tokens > 25000 then return 'It is long.' end return 'It is short.' end)")
+    provide { Outside.Nothing, std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Capture, Frontend.Room, Model.Exact(heard, 1, 0, 999_999, 65_536, .None) } {
+        assert run_prompt(cfg, .None, talk(30), "go").error.is_none()
+    }
+    let steps = std.sync.Mutex.into_inner(move heard).steps
+    assert steps.len() == 2 && times_said(steps[0], "It is long.") == 1 && times_said(steps[1], "It is short.") == 1
+}
+
+test "an answer that broke off after a part of it was shown is not asked for again without pictures" {
+    for was_shown in [true, false] {
+        let broken = gambit.providers.ChatError.Billed { detail: "The image could not be read.", usage: gambit.providers.Usage {}, host: .None, refused: false, beside: gambit.providers.Usage {}, status: .Some(400), wait_ms: .None, was_shown }
+        assert is_about_pictures(.Err(broken)) == !was_shown
+    }
+}
+
+test "pictures that a model was not sent do not count as taken or as turned down" {
+    for (times, pictures) in [(0u64, 0u64), (0u64, 20u64), (1u64, 0u64), (1u64, 20u64)] {
+        let heard = std.sync.Mutex.new(Script {})
+        let cfg = AgentConfig { tools: .Some([]), ..speaker("s") }
+        cfg.keys.refuse_images("custom:m")
+        let sizes: Vec<u64> = []
+        for _ in 0..pictures {
+            sizes.push(4)
+        }
+        let history = with_tool_pictures(sizes)
+        history.append_move(talk(20))
+        provide { Outside.Nothing, std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live, Frontend.Thrifty, Model.Exact(heard, times, 0, 999_999, 200_000, .None) } {
+            assert run_prompt(cfg, .None, history, "go").error.is_none()
+        }
+        let first = size_of(std.sync.Mutex.into_inner(move heard).steps[0])
+        if times == 0 {
+            // Half as much again, as the provider counts.
+            let like = cfg.keys.counted_like("custom:m", 10_000)
+            assert like > 14_900 && like < 15_100
+        } else {
+            let learned = cfg.keys.proven_window("custom:m", 200_000)
+            assert learned > first && learned < first * 5 / 4
+        }
+    }
+}
+
+test "recording that is turned off before the first request stays off" {
+    let heard = std.sync.Mutex.new(Script {})
+    provide { Outside.Nothing, std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live, Frontend.Thrifty, Model.Exact(heard, 0, 0, 999_999, 200_000, .None) } {
+        assert with_live_board({ board =>
+            board.note_traces(false)
+            // What the turn read before a hook ran.
+            assert run_turn(AgentConfig { traces: true, data_dir: "/data", ..speaker("s") }, board, [], "go", .None).error.is_none()
+            assert !board.state.with({ mut state => state.traces })
+        })
+    }
+    let _ = std.sync.Mutex.into_inner(move heard)
+}

@@ -95,6 +95,7 @@ test "a summary begins exactly like the request before it, and ends with what is
 test "a summary is recorded as one when the user wants that, also when it begins like the request before" {
     provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Capture } {
         for (cached, is_alike) in [(90u64, true), (0u64, false)] {
+            gambit.files.save("/data/config.json", "{\"compactAt\":50000}")?
             let all = sent_for(AgentConfig { traces: true, data_dir: "/data", ..early("s") }, 10, cached, written(INSIDE_NOTE))
             assert all.notes.len() == 1 && all.notes[0].tools.is_empty() != is_alike
             assert all.notes[0].trace is .Some(about) && about.purpose == "summary" && about.conversation == "s"
@@ -164,15 +165,15 @@ test "/compact after a turn reads the conversation from the cache, and only that
             provide { Outside.Nothing, Frontend.Thrifty, Model.Cached(sent, 3, 90, written(INSIDE_NOTE)) } {
                 let cfg = early("s")
                 let done = run_prompt(cfg, .Some(board), [], "Read it.")
-                let compacted = compact_now(cfg, .Some(board), done.messages.clone(), "")
-                assert compacted.done && (compacted.messages[0].content ?? "").contains("from the inside")
                 let other = compact_now(AgentConfig { session: "t", ..cfg.clone() }, .Some(board), done.messages.clone(), "")
                 assert other.done && (other.messages[0].content ?? "").contains("from an excerpt")
                 // An agent of the same conversation has another beginning.
-                assert board.beginning(cfg).is_some() && board.beginning(AgentConfig { me: "a1", ..cfg.clone() }).is_none() && board.beginning(AgentConfig { side: true, ..cfg }).is_none()
+                assert board.beginning(cfg).is_some() && board.beginning(AgentConfig { me: "a1", ..cfg.clone() }).is_none() && board.beginning(AgentConfig { side: true, ..cfg.clone() }).is_none()
+                let compacted = compact_now(cfg, .Some(board), done.messages.clone(), "")
+                assert compacted.done && (compacted.messages[0].content ?? "").contains("from the inside")
             }
             let all = std.sync.Mutex.into_inner(move sent)
-            assert all.notes.len() == 2 && begins_like(all.notes[0], all.steps[all.steps.len() - 1]) && !all.notes[0].system.is_empty()
+            assert all.notes.len() == 2 && begins_like(all.notes[1], all.steps[all.steps.len() - 1]) && !all.notes[1].system.is_empty()
         })
         assert ran
     }
@@ -187,5 +188,70 @@ test "a note that was cut off is none, whatever the provider calls that" {
         let all = std.sync.Mutex.into_inner(move sent)
         assert all.notes.len() == (if is_whole { 1 } else { 2 })
         assert (all.steps[all.steps.len() - 1].messages[0].content ?? "").contains(if is_whole { "from the inside" } else { "from an excerpt" })
+    }
+}
+
+test "after a summary nothing is taken for cached, and a cached request for one counts as taken" {
+    let sent = std.sync.Mutex.new(Sent {})
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Capture, Outside.Nothing, Frontend.Thrifty, Model.Cached(sent, 4, 90, written(INSIDE_NOTE)) } {
+        assert with_live_board({ board =>
+            let cfg = AgentConfig { compact: gambit.config.CompactRules {}, ..early("s") }
+            let first = run_prompt(cfg, .Some(board), [], "Read it.")
+            assert board.beginning(cfg).is_some()
+            // Forgotten, so that only the request for the note can say it again.
+            let asked = AgentConfig { keys: gambit.accounts.Keys { data_dir: "/g2" }, ..cfg.clone() }
+            let done = compact_now(asked, .Some(board), first.messages.clone(), "")
+            assert done.done && asked.keys.has_counted(cfg.model)
+            assert board.beginning(cfg).is_none()
+            // In a turn, too: one that ends with its summary leaves nothing behind.
+            let _ = run_prompt(cfg, .Some(board), [], "Read it.")
+            assert board.beginning(cfg).is_some()
+            let room = Room { window: 20_000, overhead: 100, beginning: board.beginning(cfg) }
+            let spent = gambit.providers.Usage {}
+            let shorter = room.fit(cfg, .Some(board), cfg.model, 20_000, first.messages.clone(), 25_000, 9, 0, mut spent)
+            assert shorter.len() < first.messages.len() && room.beginning.is_none() && board.beginning(cfg).is_none()
+        })
+    }
+    let all = std.sync.Mutex.into_inner(move sent)
+    assert !all.notes[0].tools.is_empty()
+}
+
+test "a model for summaries that takes in more gets more to read" {
+    let lengths: Vec<u64> = []
+    for noter in [Option<str>.None, .Some("openrouter:c/d")] {
+        let sent = std.sync.Mutex.new(Sent {})
+        provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Capture, Outside.Nothing, Frontend.Thrifty, Model.Cached(sent, 0, 0, written(INSIDE_NOTE)) } {
+            let cfg = AgentConfig { window: 30_000, compaction_model: noter.clone(), compact: gambit.config.CompactRules {}, ..early("s") }
+            assert compact_now(cfg, .None, talk(60), "").done
+        }
+        lengths.push(size_of(std.sync.Mutex.into_inner(move sent).notes[0]))
+    }
+    assert lengths[0] < 30_000 && lengths[1] > 40_000
+}
+
+/// Counts how often it is asked for the window of a model, of which nobody knows it, and how long notes are.
+layer Model.Unknown(windows: view std.sync.Atomic<u64>, notes: view std.sync.Mutex<Vec<u64>>): Model {
+    fn step(request: gambit.providers.ChatRequest, shown: bool) -> gambit.providers.Turn fails { gambit.providers.ChatError } {
+        let size = size_of(request)
+        notes.with { mut all => all.push(size) }
+        gambit.providers.Turn { message: written("note"), usage: gambit.providers.Usage {}, finish_reason: .None, model: .None, reasoning: "" }
+    }
+    fn window(id: str) -> u64 {
+        let _ = bump(windows)
+        0
+    }
+}
+
+test "a model for summaries whose window nobody knows gets no more than before, and is asked about only for a note" {
+    for (pairs, block, is_written) in [(60u64, false, true), (60u64, true, false), (1u64, false, false)] {
+        let (windows, notes): (std.sync.Atomic<u64>, std.sync.Mutex<Vec<u64>>) = (std.sync.Atomic.new(0u64), std.sync.Mutex.new([]))
+        provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Capture, Outside.Nothing, Frontend.Thrifty, Model.Unknown(windows, notes) } {
+            let base = with_plugin(if block { "plugin.on('PreCompact', function(event) return { block = 'Not now.' } end)" } else { "plugin.on('PreCompact', function(event) return 'Keep the numbers.' end)" })
+            let done = compact_now(AgentConfig { window: 30_000, compaction_model: .Some("custom:c"), ..base }, .None, talk(pairs), "")
+            assert done.done == is_written && done.held_back.is_some() == block
+        }
+        let sizes = std.sync.Mutex.into_inner(move notes)
+        assert sizes.len() == (if is_written { 1 } else { 0 }) && (windows.load(.Relaxed) > 0) == is_written
+        assert sizes.all { size => size < 30_000 }
     }
 }

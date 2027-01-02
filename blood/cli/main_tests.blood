@@ -100,6 +100,22 @@ test "a run without a user denies what would be asked" {
     }
 }
 
+test "what is assumed about a model is told in a run for people, not in one for programs" {
+    let judge = gambit.permissions.Judge { store: gambit.permissions.RuleStore { data_dir: "/data", project: "/w", trusted: false }, root: "/w", home: .None }
+    let session = gambit.session.Session { id: "s", data_dir: "/data", project: "/w" }
+    for (format, is_told) in [(Format.Text, true), (Format.Json, false), (Format.Stream, false)] {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Capture, Silent, std.tasks.Tasks.Deterministic } {
+            let slot = std.sync.Mutex.new(gambit.guardian.State.new(false, .None))
+            let settings = RunSettings { format, verbose: false, partial: false, mode: .Normal, allowed: [], workspace: gambit.tools.Workspace { root: "/w" } }
+            provide { Headless(settings, judge, session, gambit.guardian.Watch { state: slot }, Option.None) } {
+                gambit.agent.Frontend.show(gambit.agent.Event.Notice { text: "Gambit assumes 128k." })
+            }
+            assert (std.sys.Stdio.CaptureControl.stderr_text() ?? "").contains("assumes 128k") == is_told && (std.sys.Stdio.CaptureControl.stdout_text() ?? "").is_empty()
+            let _ = std.sync.Mutex.into_inner(move slot)
+        }
+    }
+}
+
 test "auto-review allows, denies and fails closed in a run without a user" {
     let judge = gambit.permissions.Judge { store: gambit.permissions.RuleStore { data_dir: "/data", project: "/w", trusted: false }, root: "/w", home: .None }
     let session = gambit.session.Session { id: "s", data_dir: "/data", project: "/w" }
@@ -151,6 +167,14 @@ test "a missing command or a question about the options never reaches a model" {
         assert (try parse(one)?.text()).is_err()
     }
     assert parse(["fix the tests"])?.text()? == "fix the tests" && parse(["-p", "install"])?.text()? == "install"
+    // With an equals sign nothing was taken by mistake.
+    assert parse(["--prompt=--version"])?.text(["--prompt=--version"])? == "--version" && (try parse(["--prompt", "--version"])?.text(["--prompt", "--version"])).is_err()
+    // Nor is the value of another option the prompt.
+    let taken: Vec<Vec<str>> = [["--system-prompt", "--print=--version", "-p", "--version"], ["-p", "--prompt=--version"]]
+    for given in taken {
+        assert (try parse(given)?.text(given)).is_err()
+    }
+    assert parse(["--system-prompt", "-p", "--prompt=--version"])?.text(["--system-prompt", "-p", "--prompt=--version"])? == "--version"
     assert wants_help(["-p", "--help"]) && wants_help(["--print", "-h"]) && !wants_help(["-p", "--help me"]) && !wants_help(["-p", "x"])
 }
 
@@ -248,5 +272,10 @@ test "/context is told the window of the model, and nothing else asks for it" {
         assert agent.window == 0
         learn_window(mut agent, "/context")
         assert agent.window == 32_768
+        std.sys.write_text(gambit.paths.join(dir.path(), "config.json"), "{\"models\":{\"custom:coder\":{\"contextWindow\":24000}}}")?
+        let other = gambit.agent.AgentConfig { model: "custom:coder", data_dir: dir.path().clone(), ..agent.clone() }
+        other.window = 0
+        learn_window(mut other, "/context")
+        assert other.window == 24_000 && other.reach("custom:coder", other.window, other.window_most).window == 24_000
     }
 }
