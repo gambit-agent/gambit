@@ -1,0 +1,68 @@
+namespace gambit.accounts
+
+test "a window set by hand counts for requests, and the saved list stays as the server told it" {
+    provide { crypto.Unaudited, std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Unaudited, http.tls.Live } {
+        let dir = std.r#test.TempDir.with_prefix("gambit-windows")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let mine = Keys { data_dir: dir.path().clone(), variables: [("GAMBIT_LMSTUDIO_CONTEXT_LENGTH", "50000")] }
+        std.sys.write_text(gambit.paths.join(dir.path(), "config.json"), "{\"models\":{\"custom:a\":{\"contextWindow\":32768},\"custom:b\":{\"contextWindow\":\"no\"},\"custom:c\":7,\"lmstudio:x\":{\"contextWindow\":40000},\"openai:gpt-5\":{\"contextWindow\":70000}}}")?
+        let plain = gambit.providers.ModelInfo { id: "custom:a", name: "a" }
+        mine.save_list(.Custom, SavedList { at: wall_ms(), models: [plain.clone(), gambit.providers.ModelInfo { id: "custom:b", context_length: 9_000, ..plain.clone() }, gambit.providers.ModelInfo { id: "custom:c", context_length: 5_000, ..plain }] })
+        mine.save_list(.OpenRouter, SavedList { at: wall_ms(), models: [] })
+        assert mine.window("custom:a") == 32_768 && mine.window("custom:b") == 9_000 && mine.window("custom:c") == 5_000
+        // Before the variable, and before what a name says. No server is asked.
+        assert mine.window("lmstudio:x") == 40_000 && mine.window("lmstudio:y") == 50_000 && mine.window("openai:gpt-5") == 70_000
+        assert mine.saved_list(.Custom).models[0].context_length == 0
+        assert mine.window_variable("lmstudio:y", 50_000) == .Some("GAMBIT_LMSTUDIO_CONTEXT_LENGTH") && mine.window_variable("lmstudio:y", 60_000).is_none() && mine.window_variable("custom:a", 50_000).is_none()
+        std.sys.write_text(gambit.paths.join(dir.path(), "config.json"), "{}")?
+        assert mine.window("custom:a") == 0
+    }
+}
+
+test "a window set by hand for a model of Ollama counts before the variable, up to what the model can take" {
+    provide { crypto.Unaudited, std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Unaudited, http.tls.Live } {
+        let dir = std.r#test.TempDir.with_prefix("gambit-ollama-set")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        std.sys.write_text(gambit.paths.join(dir.path(), "config.json"), "{\"models\":{\"ollama:small\":{\"contextWindow\":90000},\"ollama:big\":{\"contextWindow\":24000}}}")?
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let show = "{\"model_info\":{\"llama.context_length\":40000}}"
+        let mine = Keys { data_dir: dir.path().clone(), variables: [("OLLAMA_HOST", "127.0.0.1:${std.sys.Net.local_port(listener)?}"), ("GAMBIT_OLLAMA_CONTEXT_LENGTH", "30000")] }
+        let sizes = scope {
+            let server = fork { serve_ollama(listener, [show.clone(), show.clone(), show.clone()]) }
+            let sizes = [mine.window("ollama:small"), mine.window("ollama:big"), mine.window("ollama:other")]
+            let _ = std.tasks.Task.join_ok(move server)
+            sizes
+        }
+        assert sizes == [40_000, 24_000, 30_000]
+    }
+}
+
+test "the list of models marks the windows that cannot be set" { assert gambit.config.LEAST_WINDOW == gambit.providers.OLLAMA_MIN_WINDOW }
+
+test "that a window is only assumed is said once for each model" {
+    let keys = Keys { data_dir: "/g" }
+    let copy = keys.clone()
+    assert keys.first_assumed("custom:a") && !copy.first_assumed("custom:a") && keys.first_assumed("custom:b")
+}
+
+test "settings know a model by the same names as its list" {
+    for id in ["a/b", "a/b:nitro", "a/b:free:nitro", "a/b:online:floor", "a/b:free", "ollama:m", "ollama:m:latest", "ollama:m:7b", "ollama:hub/m", "ollama:box:5000/m", "custom:x:nitro", "custom:a/b:nitro", "codex/gpt-5", "codex/gpt-5:nitro", "openai-codex/gpt-5:floor", "lmstudio:a/b:latest"] {
+        for other in ["a/b", "a/b:free", "ollama:m", "ollama:m:latest", "ollama:hub/m:latest", "ollama:box:5000/m:latest", "custom:x", "custom:a/b", "codex/gpt-5", "openai-codex/gpt-5", "lmstudio:a/b"] {
+            let listed = gambit.providers.find_listed([gambit.providers.ModelInfo { id: other.clone(), name: "" }], id).is_some()
+            assert gambit.config.names_of(id).contains(other) == listed
+        }
+    }
+}
+
+test "ids that fit no model of a saved list are found" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("gambit-unlisted")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let mine = Keys { data_dir: dir.path().clone() }
+        mine.save_list(.Custom, SavedList { at: 1, models: [gambit.providers.ModelInfo { id: "custom:Coder", name: "Coder" }] })
+        mine.save_list(.Ollama, SavedList { at: 1, models: [gambit.providers.ModelInfo { id: "ollama:m:latest", name: "m" }] })
+        // Nothing is known about those of a provider without a list.
+        assert mine.unlisted(["custom:coder", "custom:Coder", "ollama:m", "openai:x"]) == ["custom:coder"]
+    }
+}
