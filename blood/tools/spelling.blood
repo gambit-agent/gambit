@@ -1,0 +1,61 @@
+/// Other ways to write a path: `~/notes.md`, and `/c/Users/me` as Git Bash prints it. A call is written
+/// plainly once, before hooks, rules and tools look at it, so all of them mean the same file.
+namespace gambit.tools
+
+/// `path` without these, as it is otherwise.
+fn plain_path(ws: Workspace, path: str) -> str needs { std.sys.Fs } {
+    let plain = gambit.paths.plain(ws.home, path)
+    // A folder of the workspace can have that name.
+    if plain != path && path.trim().starts_with("~") && gambit.files.exists(gambit.paths.join(ws.root, "~")) { path.clone() } else { plain }
+}
+
+/// The headers of a patch with plain paths. Finds them as `split_patch` does: a line that is taken out of a
+/// file can look like one.
+fn plain_patch(ws: Workspace, patch: str) -> str needs { std.sys.Fs } {
+    let lines = patch_lines(patch)
+    let (has_header, in_hunk) = (false, false)
+    for i in 0..lines.len() {
+        let line = lines[i].clone()
+        if line.starts_with("diff --git ") || (has_header && line.starts_with("--- ") && i + 1 < lines.len() && lines[i + 1].starts_with("+++ ")) {
+            has_header = false
+            in_hunk = false
+        }
+        has_header = has_header || line.starts_with("+++ ")
+        in_hunk = in_hunk || line.starts_with("@@ ")
+        if !in_hunk && is_file_header(line) && header_path(line) is .Some(path) {
+            let plain = plain_path(ws, path)
+            if plain != path {
+                lines[i] = "${line[0..4]}${plain}"
+            }
+        }
+    }
+    std.text.join(lines, "\n")
+}
+
+/// The arguments of a call with plain paths, and as they are for a call that names none. Everything that
+/// judges or runs the call has to take these: looked up a second time, `~` could be another folder.
+pub fn plain_arguments(ws: Workspace, name: str, arguments: str) -> str needs { std.sys.Fs } {
+    let tool = canonical_id(name)
+    let paths = call_facts(tool, arguments).paths
+    // Parsed once more only for a path that changes: what is written can be large.
+    if paths.is_empty() || (tool != "patchFile" && !paths.any({ path => plain_path(ws, path) != path })) {
+        return arguments.clone()
+    }
+    let .Object { keys, values } = std.json.Value.parse(arguments) ?? std.json.Value.Null else { return arguments.clone() }
+    let out = std.json.object()
+    let is_changed = false
+    for i in 0..keys.len() {
+        let value = values.get(i).clone()
+        if value.as_str() is .Some(text) {
+            let plain = if keys.get(i) == "path" { plain_path(ws, text) } else if keys.get(i) == "patch" && tool == "patchFile" && split_patch(text).any({ file => is_other(ws, file.old_path) || is_other(ws, file.new_path) }) { plain_patch(ws, text) } else { text.clone() }
+            if plain != text {
+                is_changed = true
+                value = .Str(plain)
+            }
+        }
+        out.push(keys.get(i).clone(), value)
+    }
+    if is_changed { out.finish().encode() } else { arguments.clone() }
+}
+
+fn is_other(ws: Workspace, path: Option<str>) -> bool needs { std.sys.Fs } { if path is .Some(name) { plain_path(ws, name) != name } else { false } }

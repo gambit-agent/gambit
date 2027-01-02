@@ -120,3 +120,65 @@ test "a picture outside of the folder reaches the model only as it was permitted
         assert swapped.messages[2].pictures.is_empty() && (swapped.messages[2].content ?? "").starts_with("Access denied")
     }
 }
+
+/// What becomes of a call when the user's home folder holds both the skills and the project, as most do.
+priv fn at_home(name: str, arguments: str, rules: str, hooks: gambit.hooks.Hooks = gambit.hooks.Hooks {}) -> (str, str) needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
+    let disk = if std.os.target() is .Windows { "C:" } else { "" }
+    std.sys.Fs.make_dir_all("${disk}/home/u/repo/.git")?
+    std.sys.Fs.make_dir_all("${disk}/home/u/repo/app")?
+    gambit.files.save("${disk}/data/permission-rules.json", "{\"everywhere\":${rules}}")?
+    let judge = gambit.permissions.Judge.new("${disk}/data", "${disk}/home/u/repo/app")
+    let workspace = gambit.tools.Workspace { root: "${disk}/home/u/repo/app", home: "${disk}/home/u", repository: "${disk}/home/u/repo" }
+    let cfg = AgentConfig { workspace, model: "m", judge: .Some(judge.clone()), hooks: hooks.clone() }
+    let call = gambit.providers.ToolCall { id: "1", kind: "function", function: gambit.providers.FunctionCall { name: name.clone(), arguments: arguments.clone() } }
+    provide { Frontend.InMode(.AutoAccept, judge) } {
+        match clear_call(cfg, .None, [], call) {
+            .Ok(ready) => {
+                // The hooks after the call and the call itself are about the same file.
+                assert ready.about.arguments == ready.call.function.arguments
+                ("runs", ready.call.function.arguments.clone())
+            }
+            .Err((result, _)) => (result.text.clone(), ""),
+        }
+    }
+}
+
+/// The ways to write a file in the home folder.
+priv fn spellings(below: str) -> Vec<str> {
+    if std.os.target() is .Windows { ["C:/home/u/${below}", "~/${below}", "/c/home/u/${below}", "/C/home/u/${below}"] } else { ["/home/u/${below}", "~/${below}"] }
+}
+
+test "no way to write a path gets past the rules" {
+    let home = if std.os.target() is .Windows { "C:/home/u" } else { "/home/u" }
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", home.clone()), ("USERPROFILE", home.clone())])?) } {
+        for path in spellings(".agents/skills/mine/SKILL.md") {
+            for rule in ["Read(~/.agents/skills/mine/**)", "Read(${home}/.agents/**)", "Read(SKILL.md)"] {
+                for tool in ["read", "grep"] {
+                    assert at_home(tool, "{\"path\":\"${path}\",\"pattern\":\"x\"}", "{\"deny\":[\"${rule}\"]}")?.0.starts_with("Permission denied for ${tool} by the rule")
+                }
+            }
+        }
+        for path in spellings("repo/app/src/a.txt") {
+            let patch = "--- ${path}\\n+++ ${path}\\n@@ -1 +1 @@\\n-a\\n+b"
+            for (tool, arguments) in [("write", "{\"path\":\"${path}\",\"content\":\"x\"}"), ("edit", "{\"path\":\"${path}\",\"oldString\":\"a\",\"newString\":\"b\"}"), ("patchFile", "{\"patch\":\"${patch}\"}")] {
+                assert at_home(tool, arguments, "{\"deny\":[\"Edit(src/**)\"]}")?.0.starts_with("Permission denied for ${tool} by the rule")
+                assert at_home(tool, arguments, "{}")?.0 == "runs"
+            }
+        }
+        // Protected files and the rest of the repository are known as such.
+        for path in spellings("repo/.gambit/hooks.json") {
+            assert at_home("write", "{\"path\":\"${path}\",\"content\":\"x\"}", "{}")?.0 == "asked: changes to permission rules, hooks and plugins"
+        }
+        for path in spellings("repo/lib/a.txt") {
+            assert at_home("write", "{\"path\":\"${path}\",\"content\":\"x\"}", "{\"deny\":[\"Bash\"]}")?.0 == "asked: ${gambit.permissions.LEAVING}"
+        }
+        // What a hook makes of the arguments is read the same way.
+        let .Ok(plugin) = gambit.plugins.read("p", "p.lua", "plugin.on('PreToolUse', 'Read', function(event)\n  if event.tool_input.path ~= '${home}/a.md' then return { block = 'seen as ' .. event.tool_input.path } end\n  return { args = { path = '~/.agents/skills/mine/SKILL.md' } }\nend)") else { assert false; return }
+        let hooks = gambit.hooks.Hooks { root: "/w", data_dir: "/d", session: "s1", plugins: [plugin.clone()] }
+        for path in spellings("a.md") {
+            let call = "{\"path\":\"${path}\"}"
+            assert at_home("read", call, "{}", hooks)? == ("runs", "{\"path\":\"${home}/.agents/skills/mine/SKILL.md\"}")
+            assert at_home("read", call, "{\"deny\":[\"Read(~/.agents/**)\"]}", hooks)?.0.starts_with("Permission denied for read by the rule")
+        }
+    }
+}

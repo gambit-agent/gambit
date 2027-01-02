@@ -1,0 +1,116 @@
+namespace gambit.tools
+
+const AT_HOME: Workspace = Workspace { root: "/w", home: "/home/me" }
+
+priv fn arguments_of(path: str) -> str { "{\"path\":\"${path}\",\"content\":\"~/x\"}" }
+
+test "every file tool gets the plain path, and nothing else of a call changes" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed } {
+        for tool in ["read", "readFile", "viewImage", "write", "edit", "glob", "grep", "lsp"] {
+            assert call_facts(tool, plain_arguments(AT_HOME, tool, "{\"path\":\"~/a.md\",\"pattern\":\"x\",\"content\":\"~/x\"}")).paths == ["/home/me/a.md"] || tool == "edit"
+        }
+        assert plain_arguments(AT_HOME, "write", arguments_of("~/a.md")) == arguments_of("/home/me/a.md")
+        // A call with two paths is refused before it does anything.
+        assert !run_plain_call(AT_HOME, "read", "{\"path\":\"a.md\",\"path\":\"~/b\"}").ok
+        for arguments in [" {\"path\": \"a.md\"}", "{\"path\":\"~you/a\"}", "{\"path\":\"/tmp/a\"}", "{}", "no json"] {
+            assert plain_arguments(AT_HOME, "read", arguments) == arguments
+        }
+        // No paths of Gambit's.
+        assert plain_arguments(AT_HOME, "bash", "{\"command\":\"ls ~/a\",\"path\":\"~/a\"}").contains("\"path\":\"~/a\"")
+        assert plain_arguments(Workspace { root: "/w" }, "read", "{\"path\":\"~/a\"}") == "{\"path\":\"~/a\"}"
+    }
+}
+
+test "a folder called ~ in the workspace is meant first" {
+    provide { std.sys.MemFs } {
+        gambit.files.save("/w/~/a.md", "here")?
+        assert plain_arguments(AT_HOME, "read", arguments_of("~/a.md")) == arguments_of("~/a.md")
+    }
+}
+
+test "the paths of a patch are plain, and its lines stay" {
+    provide { std.sys.MemFs } {
+        let patch = "*** Begin Patch\n--- ~/a.md\t2026\n+++ b/~/a.md\n@@ -1,2 +1,1 @@\n--- ~/gone\n ~/kept\n--- /dev/null\n+++ ~/new.md\n@@ -0,0 +1 @@\n+x\n*** End Patch"
+        let plain = plain_arguments(AT_HOME, "patchFile", std.json.encode(PatchText { patch }))
+        let args = parse_args<PatchArgs>(plain)?
+        assert patch_targets(args) == ["/home/me/a.md", "/home/me/new.md"]
+        assert args.patch.contains("@@ -1,2 +1,1 @@\n--- ~/gone\n ~/kept\n--- /dev/null\n+++ /home/me/new.md")
+        assert plain_arguments(AT_HOME, "patchFile", "{\"path\":\"~/a.md\",\"patch\":\"@@ -1 +1 @@\\n-a\\n+b\"}").starts_with("{\"path\":\"/home/me/a.md\"")
+        let usual = "{\"patch\":\"--- a/x\\r\\n+++ b/x\\r\\n@@ -1 +1 @@\\n-a\\n+b\\n\"}"
+        assert plain_arguments(AT_HOME, "patchFile", usual) == usual
+    }
+}
+
+@derive(std.Json)
+struct PatchText {
+    patch: str,
+}
+
+/// Runs a call as an agent does.
+priv fn run_plain_call(ws: Workspace, name: str, arguments: str) -> ToolResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    provide { Drafts.Alone } { execute(ws, name, plain_arguments(ws, name, arguments), { _, _ => true }, { => false }) }
+}
+
+/// A user with a skill of their own, one that is a link, and a project with a link to secrets.
+priv fn with_skills() -> Workspace needs { std.sys.Fs } fails { std.sys.IoError } {
+    let text = "---\nname: x\ndescription: Helps\n---\nDo."
+    for (path, content) in [
+        ("/home/me/.agents/skills/mine/SKILL.md", text.clone()), ("/home/me/.agents/skills/mine/more.md", "needle"), ("/home/me/dev/linked/SKILL.md", text.clone()), ("/home/me/dev/linked/refs/more.md", "needle"),
+        ("/home/me/dev/near.md", "secret"), ("/home/me/plain/more.md", "secret"), ("/home/me/.ssh/id", "secret"), ("/home/me/.ssh/SKILL.md", text.clone()), ("/home/me/SKILL.md", text.clone()), ("/w/a.md", "a"),
+    ] {
+        gambit.files.save(path, content)?
+    }
+    std.sys.Fs.make_dir_all("/w/.agents/skills")?
+    for (real, link) in [
+        ("/home/me/dev/linked", "/home/me/.agents/skills/linked"), ("/home/me/plain", "/home/me/.agents/skills/plain"), ("/home/me", "/home/me/.agents/skills/all"),
+        ("/home/me/dev/near.md", "/home/me/dev/linked/out.md"), ("/home/me/dev", "/home/me/dev/linked/up"), ("/home/me/.ssh", "/w/.agents/skills/keys"),
+    ] {
+        std.sys.Fs.symlink(real, link)?
+    }
+    let shelves = gambit.skills.shelves("/w", "/data", .Some("/home/me"))
+    Workspace { root: "/w", home: "/home/me", readable: ["/home/me/.agents/skills", "/data/skills"], shelves }
+}
+
+test "the files of installed skills are read however they are named, and of a linked one just its folder" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed } {
+        let ws = with_skills()?
+        for path in ["~/.agents/skills/mine/more.md", "/home/me/.agents/skills/mine/more.md", "~/.agents/skills/linked/refs/more.md", "/home/me/.agents/skills/linked/refs/more.md", "/home/me/dev/linked/refs/more.md"] {
+            assert run_plain_call(ws, "read", "{\"path\":\"${path}\"}").text.contains("needle")
+            assert run_plain_call(ws, "grep", "{\"pattern\":\"needle\",\"path\":\"${path}\"}").text.contains("needle")
+        }
+        for folder in ["~/.agents/skills/linked", "~/dev/linked"] {
+            assert run_plain_call(ws, "grep", "{\"pattern\":\"needle\",\"path\":\"${folder}\"}").text.contains("more.md")
+            assert run_plain_call(ws, "glob", "{\"pattern\":\"**/*.md\",\"path\":\"${folder}\"}").text.contains("more.md")
+        }
+        for path in [
+            "~/.agents/skills/linked/out.md", "~/.agents/skills/linked/up/near.md", "~/dev/near.md", "~/dev", "~/.agents/skills/plain/more.md", "~/.agents/skills/all/.ssh/id", "~/.ssh/id",
+            ".agents/skills/keys/id", "/w/.agents/skills/keys/id", "~/.agents/skills/../../.ssh/id",
+        ] {
+            assert run_plain_call(ws, "read", "{\"path\":\"${path}\"}").text[0..13] == "Access denied"
+            assert !run_plain_call(ws, "grep", "{\"pattern\":\"s\",\"path\":\"${path}\"}").ok
+        }
+        // `..` is taken before the link, so this is a file of the shelf.
+        assert run_plain_call(ws, "read", "{\"path\":\"~/.agents/skills/linked/../near.md\"}").text.starts_with("File not found")
+        for path in ["~/x.md", "~/.agents/skills/mine/more.md", "~/.agents/skills/linked/refs/more.md", "~/dev/linked/refs/more.md"] {
+            assert run_plain_call(ws, "write", arguments_of(path)).text.starts_with("Access denied")
+        }
+        // Whoever may not read the shelf, such as a reviewer of a stranger's code, does not read the link either.
+        assert !run_plain_call(Workspace { readable: ["/other"], ..ws.clone() }, "read", "{\"path\":\"~/.agents/skills/linked/refs/more.md\"}").ok
+    }
+}
+
+test "on Windows a path of Git Bash is one of its disk" {
+    if !(std.os.target() is .Windows) {
+        return
+    }
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed } {
+        gambit.files.save("C:/w/a.md", "needle")?
+        gambit.files.save("C:/out/a.md", "secret")?
+        let ws = Workspace { root: "C:/w", home: "C:/Users/me" }
+        assert run_plain_call(ws, "read", "{\"path\":\"/c/w/a.md\"}").text.contains("needle")
+        assert run_plain_call(ws, "write", arguments_of("/c/w/b.md")).ok && gambit.files.exists("C:/w/b.md")
+        for name in ["read", "write"] {
+            assert run_plain_call(ws, name, arguments_of("/c/out/a.md")).text.starts_with("Access denied: C:/out/a.md")
+        }
+    }
+}
