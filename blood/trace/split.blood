@@ -1,7 +1,7 @@
 /// Cutting the body of a request into parts that come again in the next one.
 namespace gambit.trace
 
-/// Shorter ones stay where they are: naming one takes about as much room.
+/// Shorter ones are not kept apart: naming one takes about as much room.
 const LEAST_PART: u64 = 80
 
 /// What tells a provider up to where to cache. It wanders towards the end with every request, so it is
@@ -20,6 +20,8 @@ pub struct Mark {
 pub enum Piece {
     /// Text that stays in the request.
     Plain { text: str },
+    /// A short value of a list. It stands by itself, so that whoever reads the pieces sees what the list holds.
+    Small { text: str },
     /// A whole JSON value that is kept once, by its hash.
     Part { hash: str, text: str, marks: Vec<Mark> },
 }
@@ -50,7 +52,7 @@ fn is_list(open: Vec<u8>) -> bool {
     (depth == 2 || (depth == 3 && open[1] == '{')) && open[0] == '{' && open[depth - 1] == '['
 }
 
-/// Where the values are that are worth keeping once: long texts of the body, and what its lists hold.
+/// Where the long texts of the body are, and what its lists hold.
 fn cuts(body: [u8]) -> Vec<(u64, u64)> {
     let out: Vec<(u64, u64)> = []
     let open: Vec<u8> = []
@@ -77,7 +79,7 @@ fn cuts(body: [u8]) -> Vec<(u64, u64)> {
                 is_value = false
             }
             '}' | ']' => {
-                if is_list(open) && at - start >= LEAST_PART {
+                if is_list(open) && at > start {
                     out.push((start, at))
                 }
                 if !open.is_empty() {
@@ -86,7 +88,7 @@ fn cuts(body: [u8]) -> Vec<(u64, u64)> {
             }
             ',' => {
                 if is_list(open) {
-                    if at - start >= LEAST_PART {
+                    if at > start {
                         out.push((start, at))
                     }
                     start = at + 1
@@ -141,7 +143,7 @@ pub fn split(body: str) -> Vec<Piece> {
         if start > from {
             out.push(.Plain(body[from..start].clone()))
         }
-        out.push(part_of(body[start..end].clone()))
+        out.push(if end - start >= LEAST_PART { part_of(body[start..end].clone()) } else { .Small(body[start..end].clone()) })
         from = end
     }
     if from < body.len() {
@@ -164,10 +166,11 @@ pub fn with_marks(part: str, marks: Vec<Mark>) -> str {
     out
 }
 
-/// A piece as it is written down: a text, or an object that names a part.
+/// A piece as it is written down: a text, or an object that holds a value or names a part.
 fn Piece.json(piece: Piece) -> str {
     match piece {
         .Plain(text) => std.json.encode(text),
+        .Small(text) => "{\"value\":${std.json.encode(text)}}",
         .Part { hash, marks, .. } => {
             if marks.is_empty() {
                 return "{\"part\":\"${hash}\"}"

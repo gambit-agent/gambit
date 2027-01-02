@@ -42,3 +42,47 @@ test "damaged lines are left out and counted" {
         assert found.requests.len() == 2 && found.damaged == 2 && found.parts.is_empty() && recorded_at(folder).is_some()
     }
 }
+
+test "a page that would be too large keeps the beginning of long texts, and their size" {
+    let long = "é".repeat(5_000)
+    let parts: Vec<str> = []
+    for i in 0..10u64 {
+        parts.push(part_line("${i}", "{\"content\":${std.json.encode("${i} ${long}")},\"name\":\"n\"}").trim_end().clone())
+    }
+    let recorded = Recorded { requests: ["{\"kind\":\"start\"}"], parts }
+    let (same, none) = recorded.fitted(1_000_000)
+    assert same == recorded && none == 0
+    let (small, gone) = recorded.fitted(30_000)
+    let size: u64 = 0
+    for line in small.parts {
+        size += line.len()
+        let inner = std.json.Value.parse(std.json.Value.parse(line)?.get("text")?.as_str() ?? "")?
+        let text = inner.get("content")?.as_str() ?? ""
+        let at = text.find(CUT)?
+        // What is left and what is gone are all there was.
+        assert at + std.num.parse_u64(text[at + CUT.len()..])? == long.len() + 2 && inner.get("name")?.as_str() == .Some("n")
+    }
+    assert size <= 30_000 && size > 20_000 && gone > 60_000
+}
+
+test "keys stay out of a page, also those that Gambit has no more" {
+    let hidden = Hidden { secrets: ["mine-made-up"] }
+    let old = "ghp_Made0Up0Key0For0A0Test0Only"
+    for (text, wanted) in [
+        ("A=${old} b", "A=${HIDDEN} b"), ("\"${old}\\n${old}\"", "\"${HIDDEN}\\n${HIDDEN}\""), ("is mine-made-up.", "is ${HIDDEN}."),
+        ("sk-or-v1-${"0a".repeat(32)}", HIDDEN.clone()),
+        // Names and words that only begin like one.
+        ("npm_config_registry and task-Force1Something2Else and sk-short1A", "npm_config_registry and task-Force1Something2Else and sk-short1A"),
+    ] {
+        assert hidden.clean(text) == wanted
+    }
+}
+
+priv fn one_overview(title: str) -> Overview {
+    Overview { id: "a", title: title.clone(), project: "/p", requests: [Counted { at: 5, purpose: "conversation", model: "m", input: 9, cached: 1, output: 2, cost: 0.5 }, Counted { at: 6, purpose: "agent", model: "m", input: 9, cached: 1, output: 2, cost: 0.5 }] }
+}
+
+test "the page over all conversations says each name once and no more than titles" {
+    let text = overview_page(About { conversation: "", source: "overview" }, [one_overview("</script><b>"), one_overview("ghp_Made0Up0Key0For0A0Test0Only")], Hidden {})
+    assert times(text, "</script") == 2 && !text.contains("ghp_Made") && text.contains("\"names\":[\"conversation\",\"m\",\"agent\"]") && text.contains("[5,0,1,9,1,2,0.5],[6,2,1,9,1,2,0.5]")
+}

@@ -2,8 +2,8 @@
 // `textContent` or as a text node, never as HTML, a link or an address.
 "use strict"
 
-const PART = "\u0001part"
-const KINDS = [["tools", "Tools"], ["prompt", "Prompt"], ["docs", "Project docs and memories"], ["messages", "Messages"], ["results", "Tool results"]]
+const CUT = /\u0001cut:(\d+)$/
+const KINDS = [["unknown", "Prompt, tools and other, not recorded"], ["tools", "Tools"], ["prompt", "Prompt"], ["docs", "Project docs and memories"], ["messages", "Messages"], ["results", "Tool results"]]
 const PURPOSES = { conversation: "Step", agent: "Step", side: "Side step", summary: "Summary", recap: "Recap", review: "Auto-review", cache: "Keep the cache", search: "Search" }
 const IMAGE_TOKENS = 1500
 const SHOWN_AT_ONCE = 40000
@@ -11,7 +11,7 @@ const SHOWN_AT_ONCE = 40000
 // ---- What was recorded -------------------------------------------------------------------------
 
 const recorded = JSON.parse(document.getElementById("recorded").textContent)
-const partTexts = new Map(recorded.parts.map(one => [one.part, one.text]))
+const partTexts = new Map((recorded.parts || []).map(one => [one.part, one.text]))
 const encoder = new TextEncoder()
 const scratch = new Uint8Array(1 << 16)
 
@@ -29,34 +29,35 @@ const estimate = text => Math.ceil(bytesOf(text) / 4)
 
 function readRequests() {
   const out = [], bySpan = new Map()
-  for (const line of recorded.requests) {
+  for (const line of recorded.requests || []) {
     if (line.kind === "end") {
       const of = bySpan.get(line.span_id)
       if (of) of.end = { ...line.attributes, at: line.end_time_unix_nano / 1e6, status: line.status || {}, answer: line.answer || {} }
       continue
     }
     if (line.kind !== "start") continue
-    let pieces = line.pieces || [], lost = false
-    if (line.base) {
-      const base = bySpan.get(line.base.span_id)
-      if (base) pieces = base.pieces.slice(0, line.base.first).concat(pieces, line.base.last ? base.pieces.slice(-line.base.last) : [])
-      else lost = true
-    }
-    const a = line.attributes || {}
+    // The names of side conversations begin anew with every run.
+    const a = line.attributes || {}, run = a["gambit.run"] || "", agentId = a["gen_ai.agent.id"] || "", base = line.base ? bySpan.get(line.base.span_id) : null
     const one = {
-      span: line.span_id, at: line.start_time_unix_nano / 1e6, pieces, lost, attributes: a, model: a["gen_ai.request.model"] || "", provider: a["gen_ai.provider.name"] || "",
-      wire: a["gambit.wire"] || "", purpose: a["gambit.purpose"] || "", agent: a["gen_ai.agent.id"] || "", role: a["gen_ai.agent.name"] || "", step: a["gambit.step"] || 0,
-      resends: a["http.request.resend_count"] || 0, isCopy: !!a["gambit.is_copy"], end: null, number: out.length + 1,
+      span: line.span_id, at: line.start_time_unix_nano / 1e6, own: line.pieces || [], base, first: line.base?.first || 0, last: line.base?.last || 0, lost: !!line.base && !base,
+      attributes: a, model: a["gen_ai.request.model"] || "", provider: a["gen_ai.provider.name"] || "",
+      wire: a["gambit.wire"] || "", purpose: a["gambit.purpose"] || "", run, agent: agentId.startsWith("side-") && run ? `${agentId} ${run}` : agentId, role: a["gen_ai.agent.name"] || "", step: a["gambit.step"] || 0,
+      resends: a["http.request.resend_count"] || 0, isCopy: !!a["gambit.is_copy"], isMute: !!a["gambit.is_mute"], isSaved: a["gambit.source"] === "saved", numbers: a["gambit.numbers"] || "sure", end: null,
+      toolsEnd: a["gambit.tools_end_unix_nano"] / 1e6 || 0,
     }
+    one.length = base ? one.first + one.own.length + one.last : one.own.length
     out.push(one)
     bySpan.set(one.span, one)
   }
-  return out
+  // First all that others build on, and then by time.
+  for (const one of out) read(one)
+  return out.sort((a, b) => a.at - b.at)
 }
 
 /** A part with the marks for the cache where they were. */
 function textOf(piece) {
   if (typeof piece === "string") return piece
+  if (piece.value !== undefined) return piece.value
   const text = partTexts.get(piece.part)
   if (text === undefined) return "null"
   let out = "", from = 0
@@ -66,7 +67,16 @@ function textOf(piece) {
   }
   return out + text.slice(from)
 }
-const bodyOf = request => request.pieces.map(textOf).join("")
+
+/** All pieces of a request. They are put together only when they are needed: thousands of long requests would fill the memory. */
+function piecesOf(request) {
+  const chain = []
+  for (let one = request; one; one = one.base) { chain.push(one); if (!one.base) break }
+  let whole = chain.pop().own
+  while (chain.length) { const one = chain.pop(); whole = whole.slice(0, one.first).concat(one.own, one.last ? whole.slice(-one.last) : []) }
+  return whole
+}
+const bodyOf = request => piecesOf(request).map(textOf).join("")
 
 // ---- The forms of the providers, as one --------------------------------------------------------
 
@@ -77,7 +87,8 @@ function block(kind, role, text, more = {}) {
   const key = [kind, role, more.name || "", more.id || "", more.size || "", more.sealed || "", text].join("\0")
   let known = blocksByKey.get(key)
   if (!known) {
-    known = { kind, role, text, name: "", id: "", ...more, tokens: kind === "image" ? IMAGE_TOKENS : estimate(text) + (more.name ? estimate(more.name) : 0) }
+    const gone = text.match(CUT), shown = gone ? `${text.slice(0, gone.index)}\n\n[${count(+gone[1])} more bytes are left out of this page. With --whole they are in it.]` : text
+    known = { kind, role, text: shown, name: "", id: "", ...more, tokens: kind === "image" ? IMAGE_TOKENS : estimate(gone ? text.slice(0, gone.index) : text) + (gone ? Math.ceil(gone[1] / 4) : 0) + (more.name ? estimate(more.name) : 0) }
     blocksByKey.set(key, known)
   }
   return known
@@ -91,7 +102,7 @@ function plainText(content) {
 }
 const json = value => typeof value === "string" ? pretty(value) : JSON.stringify(value, null, 2)
 function pretty(text) { try { return JSON.stringify(JSON.parse(text), null, 2) } catch { return text } }
-const sizeText = bytes => bytes < 1000 ? `${bytes} bytes` : `${count(Math.round(bytes / 1000))} kB`
+const sizeText = bytes => bytes < 1000 ? `${bytes} bytes` : bytes >= 1e6 ? `${(bytes / 1e6).toFixed(1)} MB` : `${count(Math.round(bytes / 1000))} kB`
 const imageText = data => `[Image, ${sizeText(Math.round((data || "").length * 3 / 4))}. It is in the raw request.]`
 
 function resultBlocks(role, id, content) {
@@ -138,6 +149,7 @@ function messageBlocks(message) {
   if (thought || message.reasoning_details) out.push(block("thinking", role, thought || "", { sealed: message.reasoning_details ? JSON.stringify(message.reasoning_details).slice(-40) : "" }))
   out.push(...contentBlocks(message.content, role))
   for (const call of message.tool_calls || []) out.push(block("call", role, json(call.function?.arguments), { name: call.function?.name || "", id: call.id || "" }))
+  for (const image of message.pictures || []) out.push(block("image", role, `[Image ${image.name}, ${sizeText(image.bytes)}. It is saved with the conversation.]`))
   for (const image of message.images || []) out.push(block("image", role, imageText(image), { sealed: String(image) }))
   return out
 }
@@ -160,44 +172,145 @@ function once(name, make) {
   return known
 }
 
+const parse = text => { try { return JSON.parse(text) } catch { return null } }
+const valueOf = piece => piece.value !== undefined ? parse(piece.value) : once(`value ${piece.part}`, () => parse(partTexts.get(piece.part) ?? "null"))
+const nameOfPiece = piece => piece.part || `=${piece.value}`
+const isResult = part => part.kind === "result" || (part.kind === "image" && part.role === "tool")
+const isPrompt = part => part.role === "system" || part.role === "developer"
+
+/**
+ * The messages of requests that build on each other, once. Each request knows how many of them are its own, from
+ * the first on. So a conversation with thousands of steps costs no more than what was said in it.
+ */
+class Tape {
+  constructor(from, length) {
+    Object.assign(this, { from: from || null, shared: length || 0, names: [], blocks: [], ends: [], messages: [0], results: [0], lead: 0, sought: null, hit: Infinity })
+    if (!from) return
+    this.names = from.names.slice(0, length)
+    this.ends = from.ends.slice(0, length)
+    this.blocks = from.blocks.slice(0, length ? from.ends[length - 1] : 0)
+    this.messages = from.messages.slice(0, length + 1)
+    this.results = from.results.slice(0, length + 1)
+    this.lead = Math.min(from.lead, length)
+  }
+  add(piece) {
+    const name = nameOfPiece(piece), made = once(`message ${name}`, () => messageBlocks(valueOf(piece)))
+    if (this.lead === this.names.length && made.length && made.every(isPrompt)) this.lead++
+    const isLead = this.lead > this.names.length
+    this.names.push(name)
+    for (const one of made) this.blocks.push(one)
+    this.ends.push(this.blocks.length)
+    this.messages.push(this.messages.at(-1) + (isLead ? 0 : made.reduce((total, one) => total + (isResult(one) ? 0 : one.tokens), 0)))
+    this.results.push(this.results.at(-1) + (isLead ? 0 : made.reduce((total, one) => total + (isResult(one) ? one.tokens : 0), 0)))
+  }
+  /** How many blocks the first `length` messages have. */
+  end(length) { return length ? this.ends[length - 1] : 0 }
+  /** The place of the first block that has what is searched for. */
+  find(wanted) {
+    if (this.sought !== wanted) { this.sought = wanted; const at = this.blocks.findIndex(part => hasWord(part, wanted)); this.hit = at < 0 ? Infinity : at }
+    return this.hit
+  }
+}
+const hasWord = (part, wanted) => {
+  if (part.sought !== wanted) { part.sought = wanted; part.hit = part.text.toLowerCase().includes(wanted) || part.name.toLowerCase().includes(wanted) }
+  return part.hit
+}
+
+/** What stands around the messages: tools, prompt and settings. It is the same for most requests of a conversation. */
+function takeApart(frame) {
+  return once(`frame ${frame}`, () => {
+    const out = { tools: [], system: [], rest: {}, isBroken: false, listKey: "", sizes: { tools: 0, prompt: 0, docs: 0 } }
+    const { text, lists, values } = JSON.parse(frame)
+    let body = parse(text)
+    if (!isObject(body)) { out.isBroken = true; body = {} }
+    const whole = value => isObject(value) && "\u0001value" in value ? valueOf(values[value["\u0001value"]]) : value
+    const listOf = value => {
+      value = whole(value)
+      if (!Array.isArray(value)) return []
+      const at = value.length === 1 && isObject(value[0]) ? value[0]["\u0001list"] : undefined
+      return at === undefined ? value.map(one => ({ value: JSON.stringify(one) })) : lists[at]
+    }
+    const toolList = body.tools ?? body.toolConfig?.tools
+    for (const piece of listOf(toolList)) {
+      const tool = valueOf(piece)
+      if (isObject(tool) && !tool.cachePoint) out.tools.push(toolBlock(tool, bytesOf(piece.value ?? partTexts.get(piece.part) ?? "")))
+    }
+    for (const given of [body.system, body.instructions]) {
+      const value = whole(given)
+      if (typeof value === "string") out.system.push(block("text", "system", value))
+      else if (Array.isArray(value)) for (const piece of listOf(given)) out.system.push(...contentBlocks([valueOf(piece)], "system"))
+    }
+    for (const key of Object.keys(body)) if (!["tools", "system", "instructions", "messages", "input"].includes(key)) {
+      const { tools, ...other } = key === "toolConfig" ? body[key] : { other: whole(body[key]) }
+      if (key !== "toolConfig") out.rest[key] = other.other
+      else if (Object.keys(other).length) out.rest[key] = other
+    }
+    out.sizes.tools = sum(out.tools)
+    measurePrompt(out.system, out.sizes)
+    return out
+  })
+}
+function measurePrompt(system, sizes) { for (const one of system) for (const section of sectionsOf(one.text)) sizes[section.group === "prompt" ? "prompt" : "docs"] += section.tokens }
+
+/** Finds the list of messages in the pieces of a request, and puts a name for it into the rest. */
+function layOut(pieces) {
+  const lists = [], values = []
+  let text = "", messages = null
+  for (let at = 0; at < pieces.length; at++) {
+    const piece = pieces[at]
+    if (typeof piece === "string") { text += piece; continue }
+    if (!/\[\s*$/.test(text)) { text += `{"\\u0001value":${values.push(piece) - 1}}`; continue }
+    const start = at, held = [piece]
+    while (pieces[at + 1] === "," && typeof pieces[at + 2] === "object") held.push(pieces[at += 2])
+    if (/"(messages|input)"\s*:\s*\[\s*$/.test(text)) { messages = { start, end: at + 1, held }; text += '{"\\u0001list":-1}' }
+    else text += `{"\\u0001list":${lists.push(held) - 1}}`
+  }
+  return { frame: JSON.stringify({ text, lists, values }), messages }
+}
+
 /** Takes a request apart: its tools, its system prompt, what was said, and everything else it asks for. */
 function read(request) {
   if (request.read) return request.read
-  const out = { tools: [], system: [], blocks: [], rest: {}, broken: request.lost || request.pieces.some(piece => typeof piece !== "string" && !partTexts.has(piece.part)) }
-  let body
-  try {
-    body = JSON.parse(request.pieces.map((piece, at) => typeof piece === "string" ? piece : `{"\\u0001part":${at}}`).join(""))
-  } catch { body = null }
-  if (!isObject(body)) { out.broken = true; body = {} }
-  const partAt = value => isObject(value) && PART in value ? request.pieces[value[PART]] : null
-  const whole = value => { const piece = partAt(value); return piece ? once(`value ${piece.part}`, () => { try { return JSON.parse(partTexts.get(piece.part)) } catch { return null } }) : value }
-  const each = (list, kind, make) => (Array.isArray(whole(list)) ? whole(list) : []).flatMap(value => {
-    const piece = partAt(value)
-    return piece ? once(`${kind} ${piece.part}`, () => make(whole(value), bytesOf(partTexts.get(piece.part) || ""))) : make(value, bytesOf(JSON.stringify(value) || ""))
+  const { base, own } = request, out = request.read = { broken: request.lost || own.some(piece => piece.part && !partTexts.has(piece.part)) }
+  const before = base?.read, place = before?.place
+  // Nearly always a request is the one before it with more messages.
+  if (before && place && request.first >= place.start && request.first <= place.end && base.length - request.last === place.end && own.every(piece => piece === "," || typeof piece === "object")) {
+    const length = Math.ceil((request.first - place.start) / 2), added = own.filter(piece => piece !== ",")
+    let tape = before.tape
+    const isSame = tape.names.length >= length + added.length && added.every((piece, at) => tape.names[length + at] === nameOfPiece(piece))
+    if (!isSame && tape.names.length > length) tape = new Tape(tape, length)
+    if (!isSame) for (const piece of added) tape.add(piece)
+    Object.assign(out, { frame: before.frame, tape, length: length + added.length, broken: out.broken || before.broken })
+    out.place = { start: place.start, end: place.start + Math.max(0, out.length * 2 - 1) }
+  } else {
+    const { frame, messages } = layOut(piecesOf(request)), tape = new Tape(null, 0)
+    for (const piece of messages?.held || []) tape.add(piece)
+    Object.assign(out, { frame: takeApart(frame), tape, length: tape.names.length, place: messages })
+    out.broken = out.broken || !!before?.broken || (!request.isMute && out.frame.isBroken)
+  }
+  const { frame, tape, length } = out, lead = Math.min(tape.lead, length)
+  out.sizes = { unknown: 0, ...frame.sizes, messages: tape.messages[length], results: tape.results[length] }
+  if (lead) measurePrompt(tape.blocks.slice(0, tape.end(lead)), out.sizes)
+  out.seen = sizesOf(out.sizes)
+  // What a provider counted beyond the messages that are saved is everything else it was sent.
+  const counted = request.end?.["gen_ai.usage.input_tokens"]
+  out.total = out.seen
+  Object.defineProperties(out, {
+    tools: { get: () => frame.tools }, rest: { get: () => frame.rest },
+    system: { get: () => lead ? [...frame.system, ...tape.blocks.slice(0, tape.end(lead)).map(one => block(one.kind, "system", one.text))] : frame.system },
+    blocks: { get: () => tape.blocks.slice(tape.end(lead), tape.end(length)) },
+    // In this order a provider reads them, and keeps what it has read.
+    order: { get: () => [...out.tools, ...out.system, ...out.blocks] },
   })
-  out.tools = each(body.tools ?? body.toolConfig?.tools, "tool", (tool, size) => isObject(tool) && !tool.cachePoint ? [toolBlock(tool, size)] : [])
-  for (const given of [body.system, body.instructions]) {
-    const value = whole(given)
-    if (typeof value === "string") out.system.push(block("text", "system", value))
-    else if (Array.isArray(value)) out.system.push(...value.flatMap(one => contentBlocks([whole(one)], "system")))
-  }
-  out.blocks = each(body.messages ?? body.input, "message", value => messageBlocks(value))
-  let leading = 0
-  while (leading < out.blocks.length && (out.blocks[leading].role === "system" || out.blocks[leading].role === "developer")) leading++
-  out.system.push(...out.blocks.splice(0, leading).map(one => block(one.kind, "system", one.text)))
-  for (const key of Object.keys(body)) if (!["tools", "system", "instructions", "messages", "input"].includes(key)) {
-    const { tools, ...other } = key === "toolConfig" ? body[key] : { other: whole(body[key]) }
-    if (key !== "toolConfig") out.rest[key] = other.other
-    else if (Object.keys(other).length) out.rest[key] = other
-  }
-  // In this order a provider reads them, and keeps what it has read.
-  out.order = [...out.tools, ...out.system, ...out.blocks]
-  const sizes = { tools: sum(out.tools), prompt: 0, docs: 0, messages: 0, results: 0 }
-  for (const one of out.system) for (const section of sectionsOf(one.text)) sizes[section.group === "prompt" ? "prompt" : "docs"] += section.tokens
-  for (const one of out.blocks) sizes[one.kind === "result" || (one.kind === "image" && one.role === "tool") ? "results" : "messages"] += one.tokens
-  out.sizes = sizes
-  out.total = Object.values(sizes).reduce((a, b) => a + b, 0)
-  return request.read = out
+  return out
+}
+const sizesOf = sizes => Object.values(sizes).reduce((a, b) => a + b, 0)
+/** For a request that was not recorded: what the provider counted beyond what is saved. */
+function settleUnknown(request) {
+  if (!request.isSaved || request.input === null) return
+  const { sizes } = request.read
+  sizes.unknown = Math.max(0, request.input - sizes.messages - sizes.results)
+  request.read.total = sizesOf(sizes)
 }
 const sum = blocks => blocks.reduce((total, one) => total + one.tokens, 0)
 
@@ -275,16 +388,39 @@ function sameStart(a, b) {
 
 /** Where a request stops being the same as an earlier one. */
 function compare(before, now) {
-  const a = read(before).order, b = read(now).order
+  const a = read(before), b = read(now)
   let at = 0, tokens = 0
-  while (at < a.length && at < b.length && a[at] === b[at]) tokens += b[at++].tokens
-  let letters = 0
-  if (at < a.length && at < b.length && a[at].kind === b[at].kind && a[at].name === b[at].name) {
-    letters = sameStart(a[at].text, b[at].text)
-    tokens += b[at].tokens * letters / Math.max(b[at].text.length, 1)
+  const sides = [[a.tools, b.tools], [a.system, b.system]]
+  let isOver = false, x = null, y = null
+  for (const [old, own] of sides) {
+    if (old !== own || a.frame !== b.frame) for (let i = 0; !isOver && i < Math.max(old.length, own.length); i++) {
+      if (old[i] === own[i]) { tokens += own[i].tokens; at++ } else { isOver = true; x = old[i]; y = own[i] }
+    } else { tokens += sum(own); at += own.length }
+    if (isOver) break
   }
-  const total = read(now).total
-  return { at, letters, tokens, share: total ? Math.min(1, tokens / total) : 0, isLonger: at === a.length, isAll: at === a.length && at === b.length }
+  let isLonger = false, isAll = false
+  if (!isOver) {
+    // On the same tape the messages are the same as far as both go. A new one began as a copy of the other.
+    const most = Math.min(a.length, b.length), lead = Math.min(a.tape.lead, b.tape.lead, most)
+    let same = a.tape === b.tape ? most : b.tape.from === a.tape ? Math.min(b.tape.shared, most) : 0
+    while (same < most && a.tape.names[same] === b.tape.names[same]) same++
+    tokens += b.tape.messages[same] + b.tape.results[same]
+    at += Math.max(0, b.tape.end(same) - b.tape.end(lead))
+    // Within the next one some of its blocks can still be the same.
+    let i = b.tape.end(same), j = a.tape.end(same)
+    const enda = a.tape.end(a.length), endb = b.tape.end(b.length)
+    while (i < endb && j < enda && a.tape.blocks[j] === b.tape.blocks[i]) { tokens += b.tape.blocks[i].tokens; i++; j++; at++ }
+    isLonger = j === enda
+    isAll = isLonger && i === endb
+    x = a.tape.blocks[j < enda ? j : -1]
+    y = b.tape.blocks[i < endb ? i : -1]
+  }
+  let letters = 0
+  if (x && y && x.kind === y.kind && x.name === y.name) {
+    letters = sameStart(x.text, y.text)
+    tokens += y.tokens * letters / Math.max(y.text.length, 1)
+  }
+  return { at, x, y, letters, tokens, share: b.total ? Math.min(1, tokens / b.total) : 0, isLonger, isAll }
 }
 
 /** Lines that were added (1), removed (-1) or kept (0). */
@@ -327,10 +463,10 @@ function h(tag, given, ...children) {
 const number = new Intl.NumberFormat("en-US")
 const count = value => number.format(Math.round(value))
 const guess = value => `~${count(value)}`
-const short = value => value >= 1e6 ? `${+(value / 1e6).toFixed(1)}M` : value >= 9995 ? `${+(value / 1e3).toFixed(1)}k` : count(value)
+const short = value => value >= 1e9 ? `${+(value / 1e9).toFixed(2)}B` : value >= 1e6 ? `${+(value / 1e6).toFixed(1)}M` : value >= 9995 ? `${+(value / 1e3).toFixed(1)}k` : count(value)
 const percent = share => share > 0 && share < .001 ? "<0.1%" : `${(share * 100).toFixed(share < .1 && share > 0 ? 1 : 0)}%`
-const money = value => !value ? "$0" : value < .01 ? `$${value.toFixed(4)}` : value < 1 ? `$${value.toFixed(3)}` : `$${value.toFixed(2)}`
-const took = ms => ms < 1000 ? `${Math.round(ms)} ms` : ms < 60000 ? `${(ms / 1000).toFixed(1)} s` : `${Math.floor(ms / 60000)} min ${Math.round(ms % 60000 / 1000)} s`
+const money = value => !value ? "$0" : value < .01 ? `$${value.toFixed(4)}` : value < 1 ? `$${value.toFixed(3)}` : value < 1000 ? `$${value.toFixed(2)}` : `$${count(value)}`
+const took = ms => ms < 1000 ? `${Math.round(ms)} ms` : ms < 60000 ? `${(ms / 1000).toFixed(1)} s` : ms < 36e5 ? `${Math.floor(ms / 60000)} min ${Math.round(ms % 60000 / 1000)} s` : `${Math.floor(ms / 36e5)} h ${Math.round(ms % 36e5 / 60000)} min`
 const two = value => String(value).padStart(2, "0")
 const clock = at => { const d = new Date(at); return `${two(d.getHours())}:${two(d.getMinutes())}:${two(d.getSeconds())}` }
 const day = at => new Date(at).toLocaleDateString("en-GB", { day: "numeric", month: "long", year: "numeric" })
@@ -413,21 +549,25 @@ async function copy(text, button) {
 
 const requests = readRequests()
 const bySpan = new Map(requests.map(one => [one.span, one]))
+const isSavedPage = recorded.about.source === "saved"
 const state = { search: "", purpose: "", errors: false, chosen: null, tab: "prompt", against: null, visible: requests, view: "tree", rows: "time", closed: new Set(), zoom: null, thread: "", from: 0, to: 0 }
 const TABS = [["prompt", "Prompt"], ["tools", "Tools"], ["messages", "Messages"], ["changes", "Changes"], ["answer", "Answer"], ["raw", "Raw"]]
 
 {
   const last = new Map()
   for (const one of requests) {
-    const thread = `${one.agent} ${one.purpose === "cache" ? "conversation" : one.purpose}`
-    one.before = last.get(thread) || null
+    // Two Gambits can work in one conversation. Each goes on from its own last request, and begins from the other's.
+    const wide = `${one.agent} ${one.purpose === "cache" ? "conversation" : one.purpose}`, thread = `${wide} ${one.run}`
+    one.before = last.get(thread) || last.get(wide) || null
     one.input = one.end?.["gen_ai.usage.input_tokens"] ?? null
     one.cached = one.end?.["gen_ai.usage.cache_read.input_tokens"] ?? null
     one.output = one.end?.["gen_ai.usage.output_tokens"] ?? null
     one.cost = one.end?.["gambit.cost_usd"] ?? null
     one.failed = one.end?.status.code === "error"
+    if (one.isSaved && !one.input && !one.output) one.input = one.cached = one.output = one.cost = null
+    settleUnknown(one)
     // One that failed before it was read has left nothing in the cache.
-    if (!one.failed || one.input !== null || !one.before) last.set(thread, one)
+    if (!one.failed || one.input !== null || !one.before) { last.set(thread, one); last.set(wide, one) }
   }
 }
 /** What the user asked when a turn began, in one line. */
@@ -437,10 +577,12 @@ function askedIn(one) {
 }
 /** Whether the cache was of less use than it is when a request only gets longer. */
 function isBroken(one) {
+  // Of one that was not recorded only the numbers can tell: it read less than half of what the one before had sent.
+  if (one.isSaved) return !!one.before?.input && one.input > 4096 && one.cached < Math.min(one.before.input, one.input) / 2
   const same = /^(conversation|agent|side)$/.test(one.purpose) && sameAsBefore(one)
   return !!same && (!(same.isLonger || same.isAll) || (one.input !== null && same.share * one.input - one.cached > Math.max(2048, one.input * .1)))
 }
-const sameAsBefore = one => one.before ? one.same ||= compare(one.before, one) : null
+const sameAsBefore = one => one.before && !one.isSaved && !one.isMute ? one.same ||= compare(one.before, one) : null
 /** Tokens of a request: those the provider counted, or else the estimate. */
 const inputOf = one => one.input ?? read(one).total
 function purposeText(one) {
@@ -476,15 +618,20 @@ function buildTree() {
   // The conversation has turns. What is asked between two of them stands on its own.
   const requestNode = one => node("request", one.span, "", { one, start: one.at, end: endOf(one) })
   const grow = (home, list, hasTurns) => {
-    let turn = null, step = null
+    const turns = new Map(), steps = new Map(), nexts = new Map(), follows = []
+    for (let at = list.length - 1; at >= 0; at--) { follows[at] = nexts.get(list[at].run) || null; if (STEPS.test(list[at].purpose)) nexts.set(list[at].run, list[at]) }
     list.forEach((one, at) => {
-      const made = requestNode(one), next = list.slice(at + 1).find(other => STEPS.test(other.purpose))
+      const made = requestNode(one), next = follows[at]
+      let turn = turns.get(one.run) || null, step = steps.get(one.run) || null
       if (STEPS.test(one.purpose)) {
         if (hasTurns && (!turn || (one.step === 1 && !one.resends && !one.isCopy))) turn = put(home, node("turn", `turn-${one.span}`, askedIn(one) || "Turn"))
         put(hasTurns ? turn : home, made)
         // Until the next request of the same turn its tools are at work.
-        if (next && next.step > one.step && one.end?.answer.tool_calls?.length) made.toolsEnd = next.at
+        if (one.isSaved) made.toolsEnd = one.toolsEnd
+        else if (next && next.step > one.step && one.end?.answer.tool_calls?.length) made.toolsEnd = next.at
         step = made
+        turns.set(one.run, turn)
+        steps.set(one.run, step)
       } else if (one.purpose === "review" && step) put(step, made)
       else if (one.purpose === "summary" && turn && next && next.step > 1) put(turn, made)
       else if (one.purpose === "cache" && turn) put(turn, made)
@@ -530,10 +677,12 @@ function timeScale(zoomed) {
   return { long, of: one => { const start = (zoomed || topOf(one)).start; return time => Math.min(1, Math.max(0, (time - start) / long)) } }
 }
 const niceStep = rough => { const power = 10 ** Math.floor(Math.log10(Math.max(rough, 1e-9))), by = rough / power; return (by <= 1 ? 1 : by <= 2 ? 2 : by <= 5 ? 5 : 10) * power }
-const sinceText = ms => ms === 0 ? "0" : ms < 1000 ? `${Math.round(ms)} ms` : ms < 60000 ? `${+(ms / 1000).toFixed(1)} s` : `${+(ms / 60000).toFixed(1)} min`
+/** Seconds, minutes and hours that people count in. */
+const ROUND = [1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 900, 1800, 3600, 7200].map(one => one * 1000)
+const sinceText = ms => ms === 0 ? "0" : ms < 1000 ? `${Math.round(ms)} ms` : ms < 60000 ? `${+(ms / 1000).toFixed(1)} s` : ms < 36e5 ? `${+(ms / 60000).toFixed(1)} min` : `${+(ms / 36e5).toFixed(1)} h`
 
 function ticksOf({ long }, width) {
-  const step = niceStep(long / Math.max(1, Math.floor(width / 76))), out = []
+  const rough = long / Math.max(1, Math.floor(width / 76)), step = rough < 1000 ? niceStep(rough) : ROUND.find(one => one >= rough) || niceStep(rough / 36e5) * 36e5, out = []
   for (let t = 0; t <= long; t += step) out.push([t / long, sinceText(t)])
   return out.filter(([at], i) => i === 0 || at * width < width - 24)
 }
@@ -541,11 +690,12 @@ function ticksOf({ long }, width) {
 // ---- The list ----------------------------------------------------------------------------------
 
 function bar(one, most, isLarge) {
-  const { sizes, total } = read(one), width = total ? inputOf(one) / most * 100 : 0
+  const { sizes, total } = read(one), width = total || one.input ? inputOf(one) / most * 100 : 0
   const said = KINDS.filter(([kind]) => sizes[kind] > 0).map(([kind, name]) => `${name} ${percent(sizes[kind] / total)}`).join(", ")
-  const same = sameAsBefore(one)
-  return h("span", { class: `bar${isLarge ? " large" : ""}`, role: "img", "aria-label": `Made up of: ${said}${same ? `. The first ${percent(same.share)} is the same as in the request before` : ""}` },
-    h("span", { class: "parts", width: `${width}%` }, KINDS.filter(([kind]) => sizes[kind] > 0).map(([kind]) => h("span", { class: `seg k-${kind}`, width: `${sizes[kind] / total * 100}%` }))),
+  // What was recorded tells how much is the same as before. Otherwise there is what the provider read from its cache.
+  const isCounted = one.isSaved || one.isMute, same = isCounted ? one.input ? { share: one.cached / one.input } : null : sameAsBefore(one)
+  return h("span", { class: `bar${isLarge ? " large" : ""}`, role: "img", "aria-label": `Made up of: ${said}${same ? isCounted ? `. ${percent(same.share)} came from the cache` : `. The first ${percent(same.share)} is the same as in the request before` : ""}` },
+    h("span", { class: "parts", width: `${width}%` }, !total && one.input ? h("span", { class: "seg k-unknown", width: "100%" }) : null, KINDS.filter(([kind]) => sizes[kind] > 0).map(([kind]) => h("span", { class: `seg k-${kind}`, width: `${sizes[kind] / total * 100}%` }))),
     h("span", { class: "kept", width: `${width}%` }, h("span", { class: "same", width: `${(same ? same.share : 0) * 100}%` }), h("span", { class: "fresh", width: `${(same ? 1 - same.share : 1) * 100}%` })))
 }
 
@@ -591,9 +741,9 @@ function rowOf(one, scale, most) {
   const request = one.one, hasKids = one.shown.length > 0, whole = total => one.requests.reduce((sum, each) => sum + (each[total] || 0), 0)
   const input = request ? request.input : whole("input"), cached = request ? request.cached : whole("cached"), calls = request ? callsText(request) : ""
   const name = [one.kind === "turn" && h("span", { class: "asks", "aria-hidden": "true" }, "\u203a "), h("span", { class: "title" }, request ? purposeText(request) : pieces(one.name)), request && extraText(request) && h("span", { class: "note" }, extraText(request)),
-    request?.failed ? h("span", { class: "bad why" }, request.end.status.message || request.end["error.type"]) : calls ? h("span", { class: "note" }, calls) : request && !STEPS.test(request.purpose) ? null : !request ? h("span", { class: "note" }, one.note || plural(one.requests.length, "request")) : h("span", { class: "note" }, firstLine(request.end?.answer.text) || (request.end ? request.end["gambit.is_stopped"] ? "stopped by the user" : "" : "no end was recorded"))]
+    request?.failed ? h("span", { class: "bad why" }, request.end.status.message || request.end["error.type"]) : calls ? h("span", { class: "note" }, calls) : request && !STEPS.test(request.purpose) ? null : !request ? h("span", { class: "note" }, one.note || plural(one.requests.length, "request")) : h("span", { class: "note" }, firstLine(request.end?.answer.text) || (request.isMute ? "only the numbers are saved" : request.attributes["gambit.note"] ? "no answer is saved" : request.end ? request.end["gambit.is_stopped"] ? "stopped by the user" : "" : "no end was recorded"))]
   const broke = request && isBroken(request), cells = [
-    h("span", { class: "c in" }, input === null ? guess(read(request).total) : request ? count(input) : short(input)),
+    h("span", { class: "c in" }, input === null ? guess(read(request).total) : request ? `${request.numbers === "unsure" ? "?" : ""}${count(input)}` : one.requests.some(each => each.input !== null) ? short(input) : `~${short(one.requests.reduce((sum, each) => sum + read(each).total, 0))}`),
     h("span", { class: `c cached${broke ? " broke" : ""}` }, input ? percent(cached / input) : "")]
   if (state.rows === "time") cells.push(timeBar(one, scale))
   else if (state.rows === "input") cells.push(request ? bar(request, most) : h("span"))
@@ -614,12 +764,14 @@ function tipOf(one) {
   const request = one.one, calls = request ? callsText(request) : ""
   if (!request) return [[one.name], ["Requests", count(one.requests.length)], ["From start to end", took(one.end - one.start)], ["Cost", money(one.requests.reduce((sum, each) => sum + (each.cost || 0), 0))]]
   const words = wordsOf(request), out = [[`${purposeText(request)}, ${clock(request.at)}`]]
+  if (request.numbers === "unsure") out.push(["Whether these numbers belong to this step is not certain"])
   if (request.input !== null) out.push(["Input", count(request.input)], ["From the cache", `${count(request.cached)} (${percent(request.cached / Math.max(1, request.input))})`], ["New", count(request.input - request.cached)], ["Output", count(request.output)], ["Cost", money(request.cost)])
   if (words !== null) out.push(["Until the first word", took(words), "wait"], ["Writing", took(endOf(request) - request.at - words), "write"])
-  else if (request.end) out.push(["Until the answer", took(endOf(request) - request.at), "wait"])
+  else if (request.isMute && request.isSaved) out.push(["How long it took is not saved"])
+  else if (request.end) out.push([request.isSaved ? "Until the answer, at most" : "Until the answer", took(endOf(request) - request.at), "wait"])
   if (one.toolsEnd) out.push(["Tools at work", took(one.toolsEnd - endOf(request)), "run"])
   if (calls) out.push([`Calls ${calls}`])
-  if (isBroken(request)) out.push(["It could not use all that was sent before: see Changes"])
+  if (isBroken(request)) out.push([request.isSaved ? "It read less from the cache than the request before had sent" : "It could not use all that was sent before: see Changes"])
   return out
 }
 
@@ -656,7 +808,7 @@ function drawList() {
     ...(state.rows === "time" ? [track] : state.rows === "input" ? [h("span", { class: "c for" }, "What it is made of")] : ["New", "Output", "Cost", "Took"].map(name => h("span", { class: "c" }, name))))
   const lines = h("div", { class: "grid", "aria-hidden": "true" }, h("span", { class: "axis" }))
   if (state.rows === "time") { for (const tick of track.children) { const line = h("span", { class: "gridline" }); line.style.left = tick.style.left; lines.firstChild.append(line) } tree.prepend(lines) }
-  key.replaceChildren(...(state.rows === "time" ? [["wait", "Waiting for the model"], ["write", "Model writes"], ["run", "Tools at work"]].map(([name, text]) => h("li", null, h("span", { class: `dot ${name}` }), text)) : state.rows === "input" ? [...KINDS.map(([kind, name]) => h("li", null, h("span", { class: `dot k-${kind}` }), name)), h("li", null, h("span", { class: "dash same" }), "sent before"), h("li", null, h("span", { class: "dash fresh" }), "new, or behind a change")] : []))
+  key.replaceChildren(...(state.rows === "time" ? (isSavedPage ? [["wait", "Until the answer, at most"], ["run", "Tools at work"]] : [["wait", "Waiting for the model"], ["write", "Model writes"], ["run", "Tools at work"]]).map(([name, text]) => h("li", null, h("span", { class: `dot ${name}` }), text)) : state.rows === "input" ? [...KINDS.filter(([kind]) => isSavedPage ? /unknown|messages|results/.test(kind) : kind !== "unknown").map(([kind, name]) => h("li", null, h("span", { class: `dot k-${kind}` }), name)), h("li", null, h("span", { class: "dash same" }), isSavedPage ? "from the cache" : "sent before"), h("li", null, h("span", { class: "dash fresh" }), isSavedPage ? "not from the cache" : "new, or behind a change")] : []))
   counted.textContent = state.visible.length === requests.length ? "" : `${count(state.visible.length)} of ${count(requests.length)}`
   mark(false)
 }
@@ -669,13 +821,9 @@ function toggle(one) {
 function zoomTo(one) { state.zoom = state.zoom === one.id ? null : one.id; hint(); drawList(); document.getElementById(`r-${one.id}`)?.focus({ preventScroll: true }) }
 
 function finds(one, wanted) {
-  const { order } = read(one)
-  const has = part => {
-    if (part.sought !== wanted) { part.sought = wanted; part.hit = part.text.toLowerCase().includes(wanted) || part.name.toLowerCase().includes(wanted) }
-    return part.hit
-  }
+  const { tools, system, tape, length } = read(one)
   const answer = one.end?.answer || {}
-  return order.some(has) || [one.model, one.role, one.agent, one.end?.status.message, answer.text, answer.reasoning, ...(answer.tool_calls || []).map(call => `${call.name} ${call.arguments}`)].some(text => text && text.toLowerCase().includes(wanted))
+  return tape.find(wanted) < tape.end(length) || tools.some(part => hasWord(part, wanted)) || system.some(part => hasWord(part, wanted)) || [one.model, one.role, one.agent, one.end?.status.message, answer.text, answer.reasoning, ...(answer.tool_calls || []).map(call => `${call.name} ${call.arguments}`)].some(text => text && text.toLowerCase().includes(wanted))
 }
 
 function mark(isMoved) {
@@ -755,7 +903,7 @@ function chart(title, about, list, series, { height = 110, top, format = short, 
 
 function inputSeries(list) {
   // The provider's count, in the shares of the estimate.
-  return KINDS.map(([kind, name]) => ({ name, kind: `k-${kind}`, values: list.map(one => { const { sizes, total } = read(one); return total ? sizes[kind] / total * inputOf(one) : 0 }) })).filter(each => each.values.some(value => value > 0))
+  return KINDS.map(([kind, name]) => ({ name, kind: `k-${kind}`, values: list.map(one => { const { sizes, total } = read(one); return total ? sizes[kind] / total * inputOf(one) : kind === "unknown" ? one.input || 0 : 0 }) })).filter(each => each.values.some(value => value > 0))
 }
 
 function drawCharts() {
@@ -771,7 +919,9 @@ function drawCharts() {
   const fromCache = list.map(one => one.input ? one.cached / one.input : null), possible = list.map(one => { const same = sameAsBefore(one); return same ? same.share : null })
   charts.append(
     chart("Input", "tokens of each request, by what they are", list, inputSeries(list), { height: 150 }),
+    isSavedPage ? chart("Cache", "share of the input that was read from it", list, [{ name: "Read from the cache", kind: "line-cached", values: fromCache }], { kind: "line", top: 1, format: percent }) :
     chart("Cache", "share of the input. Where the two part, something was lost", list, [{ name: "Same as the request before", kind: "line-possible", values: possible }, { name: "Read from the cache", kind: "line-cached", values: fromCache }], { kind: "line", top: 1, format: percent }),
+    isSavedPage ? chart("Time", "seconds from what was saved last before it until the answer", list, [{ name: "Until the answer, at most", kind: "wait", values: list.map(one => (endOf(one) - one.at) / 1000) }], { format: value => `${+value.toFixed(value < 10 ? 2 : 0)} s` }) :
     chart("Time", "seconds for each request", list, [{ name: "Waiting for the model", kind: "wait", values: list.map(one => (wordsOf(one) ?? endOf(one) - one.at) / 1000) }, { name: "Model writes", kind: "write", values: list.map(one => wordsOf(one) === null ? 0 : (endOf(one) - one.at - wordsOf(one)) / 1000) }], { format: value => `${+value.toFixed(value < 10 ? 2 : 0)} s` }),
     chart("Output", "tokens of each answer", list, [{ name: "Output", kind: "write", values: list.map(one => one.output || 0) }], { height: 70 }),
     chart("Cost", `${money(costs.at(-1))} by the end, added up`, list, [{ name: "Spent so far", kind: "line-cost", values: costs }], { kind: "line", height: 70, format: money, hasTimes: true }))
@@ -787,14 +937,15 @@ function drawDetail() {
   const { total, sizes, broken } = read(one), same = sameAsBefore(one), end = one.end
   const facts = []
   const fact = (name, value, note) => value && facts.push(h("div", null, h("dt", null, name), h("dd", null, value, note && h("span", { class: "note" }, note))))
-  fact("Sent to", one.attributes["url.full"] || one.provider, one.end?.["gambit.host"] ? `answered by ${one.end["gambit.host"]}` : "")
+  fact("Sent to", one.attributes["url.full"] || definedProvider(one), one.end?.["gambit.host"] ? `answered by ${one.end["gambit.host"]}` : "")
   if (one.input !== null) {
-    fact("Input", `${count(one.input)} tokens`, `${count(one.cached)} from the cache, ${count(one.input - one.cached)} new`)
+    fact("Input", `${one.numbers === "unsure" ? "? " : ""}${count(one.input)} tokens`, `${count(one.cached)} from the cache, ${count(one.input - one.cached)} new`)
     fact("Output", `${count(one.output)} tokens`)
     fact("Cost", money(one.cost))
-  } else fact("Input", `${guess(total)} tokens`, "the provider did not count them")
+  } else fact("Input", one.isSaved ? "not known" : `${guess(total)} tokens`, one.isSaved ? "" : "the provider did not count them")
   const first = end?.["gen_ai.response.time_to_first_chunk"], byte = end?.["gambit.time_to_first_byte"]
-  fact("Time", end ? took(end.at - one.at) : "no end was recorded", first ? `first word after ${took(first * 1000)}` : byte && !one.failed ? `answer began after ${took(byte * 1000)}` : "")
+  if (one.isSaved) fact("Time", one.isMute ? "not saved" : `${took(end.at - one.at)} at most`, one.isMute ? "" : "from what was saved last before it")
+  else fact("Time", end ? took(end.at - one.at) : "no end was recorded", first ? `first word after ${took(first * 1000)}` : byte && !one.failed ? `answer began after ${took(byte * 1000)}` : "")
   const tabs = h("div", { class: "tabs", role: "tablist", "aria-label": "Parts of the request", onkeydown: event => {
     const step = { ArrowRight: 1, ArrowLeft: -1 }[event.key]
     if (!step) return
@@ -802,7 +953,7 @@ function drawDetail() {
     event.stopPropagation()
     openTab(TABS[(TABS.findIndex(tab => tab[0] === state.tab) + step + TABS.length) % TABS.length][0], true)
   } }, TABS.map(([name, title]) => {
-    const amount = { tools: read(one).tools.length, messages: read(one).blocks.length }[name], hit = state.search ? hitsIn(one, name) : 0
+    const amount = one.isMute || (one.isSaved && name === "tools") ? undefined : { tools: read(one).tools.length, messages: read(one).blocks.length }[name], hit = state.search ? hitsIn(one, name) : 0
     return h("button", { role: "tab", id: `t-${name}`, "aria-selected": String(state.tab === name), "aria-controls": "panel", tabindex: state.tab === name ? "0" : "-1", onclick: () => openTab(name) }, title, amount !== undefined && h("span", { class: "note" }, count(amount)), hit > 0 && h("span", { class: "flag", title: "The search was found here" }, `${count(hit)} found`))
   }))
   const panel = h("div", { class: "panel", id: "panel", role: "tabpanel", "aria-labelledby": `t-${state.tab}` })
@@ -813,10 +964,16 @@ function drawDetail() {
       h("h2", null, `${one.agent ? nodeName(one.agent) : "Conversation"}, ${purposeText(one).toLowerCase()}`, extraText(one) && `, ${extraText(one)}`),
       h("p", { class: "note" }, `${day(one.at)}, ${clock(one.at)}. ${one.model}, ${one.provider}.`),
       one.failed && h("p", { class: "problem" }, one.end.status.message || one.end["error.type"]),
+      one.isSaved && h("p", { class: "unknown" }, one.isMute ? "Only the numbers of this request are saved." : "This request was not recorded. It is put together from what is saved of the conversation, without the prompt and the tools."),
+      one.isSaved && one.numbers === "unsure" && h("p", { class: "unknown" }, "The numbers may belong to another step of this turn: answers and usage were saved in an order that does not tell."),
+      one.isSaved && one.numbers === "none" && h("p", { class: "unknown" }, "No usage is saved for this answer, so its tokens and its cost are not known. It can also be several answers in a row."),
+      one.attributes["gambit.note"] && h("p", { class: "unknown" }, one.attributes["gambit.note"]),
+      !one.isSaved && one.isMute && h("p", { class: "unknown" }, "Of side conversations only the numbers are recorded."),
       broken && h("p", { class: "problem" }, "A part of this request is missing from the files, so it cannot be shown whole."),
       h("dl", { class: "facts" }, facts),
       bar(one, inputOf(one), true),
       h("ul", { class: "legend" }, KINDS.filter(([kind]) => sizes[kind] > 0).map(([kind, name]) => h("li", null, h("span", { class: `dot k-${kind}` }), `${name} `, h("b", null, guess(sizes[kind])), h("span", { class: "note" }, percent(sizes[kind] / total))))),
+      one.isSaved && one.input && h("p", { class: "note" }, h("span", { class: "dash same" }), "from the cache", h("span", { class: "dash fresh" }), `not from the cache: ${percent(1 - one.cached / one.input)}`),
       same && h("p", { class: "note" }, h("span", { class: "dash same" }), "same as in the request before", h("span", { class: "dash fresh" }), `new, or behind a change: ${percent(1 - same.share)}`)),
     tabs, panel)
 }
@@ -837,7 +994,13 @@ function sectionTree(sections) {
   return tops.map(top => top.children.length === 1 ? { ...top.children[0], title: top.title, note: top.children[0].title === top.title ? "" : top.children[0].title } : top)
 }
 
+const lacks = (...said) => h("div", { class: "empty" }, said.map(text => h("p", null, text)))
+const HOW_TO = "To have it from now on, turn recording on: /settings trace on, or GAMBIT_TRACE=1 for one run."
+const definedProvider = one => one.isSaved ? "" : one.provider
+
 function promptView(one) {
+  if (one.isMute) return lacks("Only the numbers of this request are kept.")
+  if (one.isSaved) return lacks("The system prompt was not recorded, and Gambit saves it nowhere else.", one.input === null ? "" : `The provider counted ${count(one.input)} tokens. The messages that are saved make up ${guess(read(one).seen)} of them. The rest, ${guess(read(one).sizes.unknown)}, is the prompt, the tools, and whatever the estimate of the messages is off by.`, HOW_TO)
   const { system, total } = read(one)
   if (!system.length) return h("p", { class: "empty" }, "This request has no system prompt.")
   const old = one.before ? new Set(read(one.before).system.flatMap(part => sectionsOf(part.text)).map(part => part.text.trim())) : null
@@ -885,6 +1048,8 @@ function wholeButton(box, text) {
 }
 
 function toolsView(one) {
+  if (one.isMute) return lacks("Only the numbers of this request are kept.")
+  if (one.isSaved) return lacks("Which tools were offered was not recorded, and Gambit saves it nowhere else. The calls that were made are under Messages.", HOW_TO)
   const { tools: all, total } = read(one)
   if (!all.length) return h("p", { class: "empty" }, "This request offers no tools.")
   largest = Math.max(1, ...all.map(tool => tool.tokens))
@@ -920,13 +1085,13 @@ function callText(call) {
   return firstLine(call.text.replace(/\s+/g, " "))
 }
 const callsIn = blocks => new Map(blocks.filter(part => part.kind === "call" && part.id).map(part => [part.id, part]))
-const isResult = part => part.kind === "result" || (part.kind === "image" && part.role === "tool")
 function blockFold(part, calls, whole, flag, isOpen, name = "") {
   const [title, note] = nameOf(part, calls)
   return fold(sizedHead(title, part.tokens, whole, isResult(part) ? "results" : "messages", note, flag), () => textBox(part.text || (part.kind === "thinking" ? "The text of this is encrypted." : "Empty.")), isOpen, `${name} who-${part.kind === "text" ? part.role : part.kind}`)
 }
 
 function messagesView(one) {
+  if (one.isMute) return lacks("Only the numbers of this request are kept.")
   const { blocks, total } = read(one)
   if (!blocks.length) return h("p", { class: "empty" }, "This request has no messages.")
   largest = Math.max(1, ...blocks.map(part => part.tokens))
@@ -956,7 +1121,8 @@ function messagesView(one) {
   }
   draw(false)
   const fresh = h("button", { "aria-pressed": "false", onclick: () => { const is = fresh.getAttribute("aria-pressed") !== "true"; fresh.setAttribute("aria-pressed", String(is)); draw(is) } }, "Only new ones")
-  return [tools(`${plural(blocks.length, "part")} in order, ${guess(whole)} tokens, ${percent(whole / total)} of the input. Shares are of the messages.`, openAll(box, "details.leaf-fold"), old && fresh), box]
+  return [one.isSaved && h("p", { class: "unknown" }, "Put together from the saved conversation: this is what Gambit would send of it. Notes that Gambit adds for one request are missing, and very long results were shortened when they were saved. After a summary it can begin a step earlier or later than it did."),
+    tools(`${plural(blocks.length, "part")} in order, ${guess(whole)} tokens, ${percent(whole / total)} of the input. Shares are of the messages.`, openAll(box, "details.leaf-fold"), old && fresh), box]
 }
 
 function diffBox(before, now, titles) {
@@ -985,10 +1151,28 @@ function breakBox(before, now, letters) {
   return h("div", { class: "break" }, h("div", { class: "said before" }, from > 0 && "...", pieces(head), h("span", { class: "cut" }, "the same up to here")), show(before.slice(letters, letters + 161), "removed", "-"), show(now.slice(letters, letters + 161), "added", "+"))
 }
 
+/** Of two requests that were not recorded: the messages between them, and the numbers of the cache. */
+function savedChanges(one) {
+  const { before } = one
+  if (one.isMute) return lacks("Only the numbers of this request are kept.")
+  if (!before) return lacks("This is the first request here, so there is nothing to compare it with.")
+  const a = read(before), b = read(one), old = new Set(a.blocks), come = b.blocks.filter(part => !old.has(part)), gone = a.blocks.filter(part => !new Set(b.blocks).has(part)), calls = callsIn([...a.blocks, ...b.blocks]), whole = sum(b.blocks)
+  largest = Math.max(1, ...come.map(part => part.tokens))
+  return [h("div", { class: `verdict${isBroken(one) ? " broken" : ""}` }, h("h3", null, isBroken(one) ? "It read less from the cache than the request before had sent." : one.input === null || before.input === null ? "The numbers of one of the two are not known." : "The cache was used as far as the numbers tell."),
+    h("dl", { class: "facts" },
+      before.input !== null && h("div", null, h("dt", null, "Sent before"), h("dd", null, `${count(before.input)} tokens`)),
+      one.input !== null && h("div", null, h("dt", null, "From the cache"), h("dd", null, `${count(one.cached)} tokens`, h("span", { class: "note" }, `of ${count(one.input)}`))),
+      h("div", null, h("dt", null, "Time between"), h("dd", null, took(Math.max(0, one.at - before.end.at)), before.model !== one.model && h("span", { class: "note" }, "and another model")))),
+    h("p", null, "Whether the prompt or the tools changed is not known, because they were not recorded. So the place where the cache ends cannot be shown.")),
+    h("section", { class: "change" }, h("h3", null, "Messages", h("span", { class: "note" }, [come.length && `${count(come.length)} added`, gone.length && `${count(gone.length)} not sent any more, as after a summary`].filter(Boolean).join(", ") || "no change")), h("div", { class: "folds nested" }, come.slice(0, 400).map(part => blockFold(part, calls, whole, "added", false)), come.length > 400 && h("p", { class: "note" }, `${count(come.length - 400)} more are under Messages.`)))]
+}
+
 function changesView(one) {
+  if (one.isSaved) return savedChanges(one)
+  if (one.isMute) return lacks("Only the numbers of side conversations are recorded.")
   largest = Math.max(1, ...read(one).blocks.map(part => part.tokens))
-  const earlier = requests.filter(other => other !== one && other.at <= one.at && other.agent === one.agent)
-  if (!earlier.length) return h("p", { class: "empty" }, "This is the first request here, so there is nothing to compare it with. All of it is new to the provider.")
+  const earlier = requests.filter(other => other !== one && !other.isMute && other.at <= one.at && other.agent === one.agent)
+  if (!earlier.length) return lacks("This is the first request here, so there is nothing to compare it with.", one.cached ? `The provider read ${count(one.cached)} of its ${count(one.input)} tokens from the cache all the same: another request began like this one, such as that of another agent.` : one.input ? "The provider had nothing of it in its cache." : "")
   const before = earlier.find(other => other.span === state.against) || one.before || earlier.at(-1)
   const choose = h("select", { onchange: () => { state.against = choose.value; drawDetail() } }, earlier.toReversed().map(other => {
     const option = h("option", { value: other.span }, `${clock(other.at)}  ${purposeText(other)}${extraText(other) ? `, ${extraText(other)}` : ""}`)
@@ -997,7 +1181,7 @@ function changesView(one) {
   }))
   const a = read(before), b = read(one), same = before === one.before ? sameAsBefore(one) : compare(before, one), out = []
   const input = inputOf(one), could = same.share * input, pause = one.at - (before.end?.at ?? before.at)
-  const x = a.order[same.at], y = b.order[same.at], calls = callsIn([...a.blocks, ...b.blocks])
+  const { x, y } = same, calls = callsIn([...a.blocks, ...b.blocks])
   const settings = [...new Set([...Object.keys(a.rest), ...Object.keys(b.rest)])].filter(key => JSON.stringify(a.rest[key]) !== JSON.stringify(b.rest[key]))
   const place = part => part.kind === "tool" ? `in the tool ${part.name}` : a.system.includes(part) || b.system.includes(part) ? `in the prompt, ${sectionAt(b.system.includes(part) ? part : y || part, same.letters)}` : `in the messages, at "${nameOf(part, calls)[0]}"`
   const where = same.isAll ? "Both requests are the same." : same.isLonger ? "All of the earlier request is sent again without a change, and the rest comes after it. This is as good as it gets for the cache." : !y ? "This request ends where the earlier one goes on." : `The common start ends ${place(y)}.`
@@ -1040,15 +1224,18 @@ function sectionAt(part, letters) {
 
 function answerView(one) {
   const answer = one.end?.answer
-  if (!answer || (!answer.text && !answer.reasoning && !answer.tool_calls?.length)) return h("p", { class: "empty" }, one.end ? "No answer came." : "No end was recorded for this request, so its answer is not known.")
+  if (one.isMute) return lacks("Only the numbers of this request are kept.")
+  if (!answer || (!answer.text && !answer.reasoning && !answer.tool_calls?.length)) return h("p", { class: "empty" }, one.end ? one.isSaved ? "No answer is saved." : "No answer came." : "No end was recorded for this request, so its answer is not known.")
   const why = one.end["gen_ai.response.finish_reasons"]?.[0]
-  return [tools(`Kept as Gambit understood it, not as it came over the line.${why ? ` The model ended with "${why}".` : ""}`, answer.text && copyButton("Copy the text", () => answer.text)),
+  return [tools(`${one.isSaved ? "As it is saved with the conversation." : "Kept as Gambit understood it, not as it came over the line."}${why ? ` The model ended with "${why}".` : ""}`, answer.text && copyButton("Copy the text", () => answer.text)),
     answer.reasoning && h("section", { class: "said-part" }, h("h3", null, "Thinking"), textBox(answer.reasoning)),
     answer.text && h("section", { class: "said-part" }, h("h3", null, "Text"), textBox(answer.text)),
     (answer.tool_calls || []).map(call => h("section", { class: "said-part" }, h("h3", null, `Calls ${call.name}`), textBox(pretty(call.arguments))))]
 }
 
 function rawView(one) {
+  if (one.isMute) return lacks("Only the numbers of this request are kept.")
+  if (one.isSaved) return lacks("The request was not recorded, so there is nothing to show as it was sent.", HOW_TO)
   const body = bodyOf(one), box = h("div")
   const draw = isPretty => box.replaceChildren(textBox(isPretty ? pretty(body) : body, "text raw"))
   draw(true)
@@ -1133,7 +1320,19 @@ function oneOf(label, choices, now, take) {
 
 const columns = h("div", { class: "columns", "aria-hidden": "true" }), key = h("ul", { class: "legend key" })
 
+/** What everybody has to know who looks at the page, or passes it on. */
+function notices(about) {
+  const unsure = requests.filter(one => one.isSaved && one.numbers === "unsure").length, none = requests.filter(one => one.isSaved && one.numbers === "none").length
+  return h("div", { class: "notices" },
+    about.source === "saved" && h("p", { class: "unknown" }, h("b", null, "This conversation was not recorded."), " The page is made from what is saved of every conversation: messages, calls, results, times, tokens and costs are real. The system prompt, the tools and the exact requests are not saved anywhere, so they are missing.",
+      unsure > 0 && ` Of ${plural(unsure, "request")} it is not certain which step the numbers belong to: they have a ? before them.`, none > 0 && ` For ${plural(none, "answer")} no usage is saved.`),
+    about.missing > 0 && h("p", { class: "unknown" }, `${plural(about.missing, "request")} of this conversation ${about.missing === 1 ? "was" : "were"} not recorded and ${about.missing === 1 ? "is" : "are"} missing here. gambit trace ${about.conversation} --saved shows all of them, without prompt and tools.`),
+    about.left_out > 0 && h("p", { class: "unknown" }, `Long texts are cut: ${sizeText(about.left_out)} are left out to keep the page small. Their sizes still count. With --whole everything is in it.`),
+    h("p", { class: "note" }, about.source === "overview" ? "This page has the titles and the costs of your conversations. Look at it before you pass it on." : "This page holds the whole conversation, with what was read in files. Keys that Gambit knows are left out. Look at it before you pass it on."))
+}
+
 function start() {
+  if (recorded.overview) return startOverview()
   const about = recorded.about, total = name => requests.reduce((sum, one) => sum + (one[name] || 0), 0)
   document.title = `${about.title || "Conversation"}: what was sent`
   const search = h("input", { type: "search", id: "search", placeholder: "Search in everything that was sent", "aria-label": "Search in everything that was sent", autocomplete: "off", spellcheck: "false" })
@@ -1149,17 +1348,17 @@ function start() {
     document.documentElement.style.colorScheme = isDark ? "light" : "dark"
     look.textContent = isDark ? "Dark colours" : "Light colours"
   } }, matchMedia("(prefers-color-scheme: dark)").matches ? "Light colours" : "Dark colours")
-  const input = requests.reduce((sum, one) => sum + inputOf(one), 0), counts = total("input"), cached = total("cached"), isGuess = requests.some(one => one.input === null)
+  const input = total("input"), cached = total("cached"), uncounted = requests.filter(one => one.input === null), guessed = uncounted.reduce((sum, one) => sum + read(one).total, 0)
   const help = h("details", { class: "help" }, h("summary", null, "About the numbers, and keys"), h("div", null,
     h("p", null, "Input, cache and output are the provider's own counts. A ~ marks an estimate: a token for every four bytes of text, as in /context, and 1,500 for an image. Where the provider counted the whole request, a place in it is worked out as a share of that count."),
     h("p", null, "Under Time, a bar shows when a request was sent, how long the model took to begin, and how long it wrote. What follows is its tools at work, up to the next request. Every turn begins at 0, and all are drawn to the same scale. Under Input, a bar is as long as the input. The line below it is grey for what the request before had sent already, and red for what comes after the first change. A provider reads tools first, then the prompt, then the messages, and its cache is good up to the first letter that differs. Other providers than Anthropic do not say in which order they read, so there it is a good guess."),
     h("p", null, "Costs are the provider's, or worked out from list prices."),
     h("p", null, h("kbd", null, "j"), " ", h("kbd", null, "k"), ": next and previous request. Arrows: through the tree, and open or close. ", h("kbd", null, "z"), ": only the time of this turn or agent. ", h("kbd", null, "t"), " ", h("kbd", null, "c"), ": timeline and charts. ", h("kbd", null, "1"), " to ", h("kbd", null, "6"), ": the tabs. ", h("kbd", null, "/"), ": search. ", h("kbd", null, "o"), ": open or close all. ", h("kbd", null, "Esc"), ": back to the list.")))
   const head = h("header", { class: "top" },
-    h("div", { class: "name" }, h("h1", null, about.title || "Conversation"), h("p", { class: "note" }, `${about.project}. Recorded by Gambit ${about.version}.`)),
-    h("p", { class: "totals" }, `${plural(requests.length, "request")}, ${isGuess ? "~" : ""}${short(input)} tokens in, `, h("b", null, `${counts ? percent(cached / counts) : "0%"} from the cache`), `, ${short(total("output"))} out, ${money(total("cost"))}`, failed > 0 && h("span", { class: "bad" }, `, ${plural(failed, "error")}`)),
+    h("div", { class: "name" }, h("h1", null, about.title || "Conversation"), h("p", { class: "note" }, `${about.project}. Made by Gambit ${about.version}.`)),
+    h("p", { class: "totals" }, `${plural(requests.length, "request")}, ${short(input)} tokens in, `, h("b", null, `${input ? percent(cached / input) : "0%"} from the cache`), `, ${short(total("output"))} out, ${money(total("cost"))}`, failed > 0 && h("span", { class: "bad" }, `, ${plural(failed, "error")}`), uncounted.length > 0 && h("span", { class: "note uncounted" }, `The provider did not count ${plural(uncounted.length, "request")}${guessed ? `, about ${guess(guessed)} tokens` : ""}.`)),
     h("div", { class: "filters" }, search, purpose, errors, look, counted), help,
-    recorded.damaged > 0 && h("p", { class: "problem" }, `${plural(recorded.damaged, "line")} of the files could not be read and ${recorded.damaged === 1 ? "is" : "are"} left out.`))
+    notices(about), recorded.damaged > 0 && h("p", { class: "problem" }, `${plural(recorded.damaged, "line")} of the files could not be read and ${recorded.damaged === 1 ? "is" : "are"} left out.`))
   root = buildTree()
   const threads = [...new Set(requests.filter(one => STEPS.test(one.purpose)).map(one => one.agent))]
   const whose = h("select", { "aria-label": "Charts of", onchange: () => { state.thread = whose.value; drawCharts() } }, threads.map(agent => h("option", { value: agent }, agent ? nodeName(agent) : "Conversation")))
@@ -1219,8 +1418,82 @@ function start() {
     event.preventDefault()
   })
   // With room for both, a request is open from the beginning.
-  if (!bySpan.has(location.hash.slice(1).split("/")[0]) && requests.length && !matchMedia("(max-width: 1100px)").matches) history.replaceState(null, "", `#${(requests.findLast(one => one.purpose === "conversation" && !one.failed) || requests.at(-1)).span}/prompt`)
+  if (!bySpan.has(location.hash.slice(1).split("/")[0]) && requests.length && !matchMedia("(max-width: 1100px)").matches) history.replaceState(null, "", `#${(requests.findLast(one => one.purpose === "conversation" && !one.failed) || requests.at(-1)).span}/${isSavedPage ? "messages" : "prompt"}`)
   follow()
+}
+
+// ---- Many conversations ------------------------------------------------------------------------
+
+/** How large a request can be, in tokens, up to each of these. */
+const SIZES = [[10e3, "up to 10k"], [50e3, "10k to 50k"], [100e3, "50k to 100k"], [200e3, "100k to 200k"], [500e3, "200k to 500k"], [Infinity, "over 500k"]]
+const SPANS = [["", "All time"], ["30", "Last 30 days"], ["7", "Last 7 days"], ["1", "Last day"]]
+
+function startOverview() {
+  const { about, names } = recorded, pick = { days: "", only: null, search: "", sort: "cost" }
+  const all = recorded.overview.map(one => ({ ...one, name: one.title || "Without a title", requests: one.requests.map(([at, purpose, model, input, cached, output, cost]) => ({ at, purpose: names[purpose], model: names[model], input, cached, output, cost })) }))
+  const newest = all.reduce((last, one) => one.requests.reduce((a, b) => Math.max(a, b.at), last), 0)
+  document.title = `${about.title}: what it cost`
+  const place = h("div", { class: "overview" }), search = h("input", { type: "search", id: "search", placeholder: "Search titles and projects", "aria-label": "Search titles and projects" })
+  search.addEventListener("input", () => { pick.search = search.value.trim().toLowerCase(); draw() })
+  const days = h("select", { "aria-label": "Time", onchange: () => { pick.days = days.value; draw() } }, SPANS.map(([value, title]) => h("option", { value }, title)))
+  const totals = h("p", { class: "totals" })
+  document.body.classList.add("is-overview")
+  document.body.append(h("header", { class: "top" }, h("div", { class: "name" }, h("h1", null, about.title), h("p", { class: "note" }, `${about.project ? `${about.project}. ` : ""}Made by Gambit ${about.version}.`)), totals, h("div", { class: "filters" }, search, days), notices(about)), h("main", null, place), tip)
+
+  const add = list => { const out = { requests: list.length, input: 0, cached: 0, output: 0, cost: 0, largest: 0, last: 0 }; for (const one of list) { out.input += one.input; out.cached += one.cached; out.output += one.output; out.cost += one.cost; out.largest = Math.max(out.largest, one.input); out.last = Math.max(out.last, one.at) } return out }
+  const meter = (share, kind) => h("span", { class: "share wide", "aria-hidden": "true" }, h("span", { class: `fill ${kind}`, width: `${share * 100}%` }))
+  const split = (title, about, list, nameIt, order) => {
+    const groups = new Map(), whole = add(list)
+    for (const one of list) { const name = nameIt(one); if (!groups.has(name)) groups.set(name, []); groups.get(name).push(one) }
+    const rows = [...groups].map(([name, own]) => [name, add(own)]).sort(order || ((a, b) => b[1].cost - a[1].cost))
+    return h("section", { class: "split" }, h("h2", null, title), h("p", { class: "note" }, about), h("table", null, h("thead", null, h("tr", null, ["", "Requests", "", "From the cache", "Cost", ""].map((name, at) => h("th", { class: at ? "num" : "" }, name)))),
+      h("tbody", null, rows.map(([name, own]) => h("tr", null, h("th", { scope: "row" }, name), h("td", { class: "num" }, count(own.requests)), h("td", { class: "num note" }, percent(own.requests / Math.max(1, whole.requests))), h("td", { class: "num" }, own.input ? percent(own.cached / own.input) : ""), h("td", { class: "num" }, money(own.cost)), h("td", { class: "bar-cell" }, meter(whole.cost ? own.cost / whole.cost : 0, "k-prompt"), h("b", { class: "num pct" }, percent(whole.cost ? own.cost / whole.cost : 0))))))))
+  }
+  const daily = list => {
+    const byDay = new Map()
+    for (const one of list) { const d = new Date(one.at), key = new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime(); byDay.set(key, (byDay.get(key) || 0) + one.cost) }
+    if (byDay.size < 2) return null
+    const first = Math.min(...byDay.keys()), last = Math.max(...byDay.keys()), all = []
+    for (const d = new Date(first); d.getTime() <= last; d.setDate(d.getDate() + 1)) all.push([d.getTime(), byDay.get(d.getTime()) || 0])
+    const width = Math.max(300, place.clientWidth - 40), height = 110, inner = width - EDGE.left - EDGE.right, band = inner / all.length, most = Math.max(...all.map(one => one[1]), .01), step = niceStep(most / 3), ceiling = Math.ceil(most / step - 1e-9) * step, low = EDGE.top + height, y = value => low - value / ceiling * height
+    const svg = s("svg", { width, height: low + 24, role: "img", "aria-label": `Cost of each day, at most ${money(most)}` })
+    for (let value = 0; value <= ceiling + 1e-9; value += step) svg.append(s("line", { class: value ? "gridline" : "baseline", x1: EDGE.left, x2: width - EDGE.right, y1: y(value), y2: y(value) }), s("text", { class: "axis-text", x: EDGE.left - 8, y: y(value) + 4, "text-anchor": "end" }, money(value)))
+    let labelled = -Infinity
+    all.forEach(([at, cost], i) => {
+      const x = EDGE.left + band * i, wide = Math.max(1, Math.min(24, band - Math.min(2, band * .2))), name = new Date(at).toLocaleDateString("en-GB", { day: "numeric", month: "short" })
+      if (cost) svg.append(s("rect", { class: "k-prompt", x: x + (band - wide) / 2, y: y(cost), width: wide, height: low - y(cost) }))
+      if (x - labelled > 70 && x < width - 50) { svg.append(s("text", { class: "axis-text", x, y: low + 18 }, name)); labelled = x }
+      const hit = s("rect", { class: "hit", x, y: 0, width: band, height: low })
+      hit.addEventListener("pointermove", event => hint(event, [[name], ["Cost", money(cost)]]))
+      hit.addEventListener("pointerleave", () => hint())
+      svg.append(hit)
+    })
+    return h("section", { class: "chart" }, h("h2", null, "Cost of each day"), svg)
+  }
+  const draw = () => {
+    const since = pick.days ? newest - pick.days * 864e5 : 0
+    const shown = all.filter(one => !pick.search || `${one.name} ${one.project} ${one.id}`.toLowerCase().includes(pick.search)).map(one => { const own = since ? one.requests.filter(each => each.at > since) : one.requests; return { ...one, own, sums: add(own) } }).filter(one => one.own.length)
+    if (pick.only && !shown.some(one => one.id === pick.only)) pick.only = null
+    const list = (pick.only ? shown.filter(one => one.id === pick.only) : shown).flatMap(one => one.own), whole = add(list), only = shown.find(one => one.id === pick.only)
+    totals.replaceChildren(`${plural(only ? 1 : shown.length, "conversation")}, ${plural(whole.requests, "request")}, ${short(whole.input)} tokens in, `, h("b", null, `${whole.input ? percent(whole.cached / whole.input) : "0%"} from the cache`), `, ${money(whole.cost)}`)
+    const sorts = { cost: one => one.sums.cost, last: one => one.sums.last, requests: one => one.sums.requests, largest: one => one.sums.largest, input: one => one.sums.input }
+    shown.sort((a, b) => sorts[pick.sort](b) - sorts[pick.sort](a))
+    const most = Math.max(1e-9, ...shown.map(one => one.sums.cost)), head = (title, name) => h("th", { class: "num", "aria-sort": pick.sort === name ? "descending" : undefined }, h("button", { "aria-pressed": String(pick.sort === name), onclick: () => { pick.sort = name; draw() } }, title))
+    const sizeOf = one => SIZES.find(([top]) => one.input <= top)[1], rank = new Map(SIZES.map(([, name], at) => [name, at]))
+    place.replaceChildren(...[
+      only && h("p", { class: "unknown only" }, h("b", null, only.name), " only. ", h("button", { onclick: () => { pick.only = null; draw() } }, "Show all"), " ", copyButton("Copy the command for its page", () => `gambit trace ${only.id}`)),
+      shown.length ? null : h("p", { class: "empty" }, "No conversation fits. Clear the search or choose a longer time."),
+      h("div", { class: "splits" }, split("By size of the request", "How many tokens went in, and where the money went.", list, sizeOf, (a, b) => rank.get(a[0]) - rank.get(b[0])), split("By model", "The same by who answered.", list, one => one.model), split("By purpose", "What the requests were for.", list, one => ({ conversation: "Conversation", agent: "Agents", side: "Side conversations", summary: "Summaries", recap: "Recaps", review: "Auto-review", cache: "Keeping the cache", search: "Searches" }[one.purpose] || one.purpose))),
+      daily(list),
+      h("section", null, h("h2", null, "Conversations"), h("table", { class: "all" }, h("thead", null, h("tr", null, h("th", null, "Title"), !about.project && h("th", null, "Project"), head("Last used", "last"), head("Requests", "requests"), head("Largest", "largest"), head("Input", "input"), h("th", { class: "num" }, "Cached"), head("Cost", "cost"), h("th", null, ""))),
+        h("tbody", null, shown.map(one => h("tr", { class: one.id === pick.only ? "chosen" : "", tabindex: "0", title: "Show only this one above", onclick: () => { pick.only = pick.only === one.id ? null : one.id; draw(); scrollTo(0, 0) }, onkeydown: event => { if (event.key === "Enter") event.currentTarget.click() } },
+          h("td", { class: "title-cell" }, pieces(one.name), one.isRecorded && h("span", { class: "flag is-new" }, " recorded")), !about.project && h("td", { class: "note project-cell" }, one.project.split(/[\\/]/).pop() || "not known"), h("td", { class: "num note" }, new Date(one.sums.last).toLocaleDateString("en-GB", { day: "numeric", month: "short", year: "numeric" })), h("td", { class: "num" }, count(one.sums.requests)), h("td", { class: "num" }, short(one.sums.largest)), h("td", { class: "num" }, short(one.sums.input)), h("td", { class: "num" }, one.sums.input ? percent(one.sums.cached / one.sums.input) : ""), h("td", { class: "num" }, money(one.sums.cost)), h("td", { class: "bar-cell" }, meter(one.sums.cost / most, "k-prompt"))))))),
+    ].filter(Boolean))
+  }
+  draw()
+  let waiting
+  addEventListener("resize", () => { clearTimeout(waiting); waiting = setTimeout(draw, 120) })
+  addEventListener("keydown", event => { if (event.key === "/" && event.target !== search) { event.preventDefault(); search.focus() } })
 }
 
 start()

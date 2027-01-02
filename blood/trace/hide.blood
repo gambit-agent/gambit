@@ -1,0 +1,73 @@
+/// Keys in what gets into a page. A page is a file that people pass on, and an old conversation has whatever
+/// was in the files that were read.
+///
+/// This is the one place for it: everything of a conversation goes through `Hidden.clean` before it is
+/// written into a page.
+namespace gambit.trace
+
+/// How keys of well-known services begin.
+const KEY_STARTS: [str; 14] = ["sk-", "sk_live_", "rk_live_", "ghp_", "gho_", "ghu_", "ghs_", "github_pat_", "glpat-", "xoxb-", "xoxp-", "npm_", "AIza", "AKIA"]
+/// Shorter than this it is a name that only begins like one.
+const LEAST_KEY: u64 = 20
+
+/// What has to stay out: the keys Gambit has now. Those it had once are known by how they look.
+@derive(std.Eq)
+pub struct Hidden {
+    pub secrets: Vec<str> = [],
+}
+
+fn is_key_letter(c: u8) -> bool { std.text.is_ascii_alnum(c) || c == '-' || c == '_' }
+
+/// Whether it looks like a key and not like the name of a program, which has no digits and capitals at once.
+/// Keys of OpenRouter have no capitals, but always one form.
+fn looks_like_key(word: str) -> bool {
+    if word.starts_with("sk-or-v1-") && word.len() >= 60 {
+        return true
+    }
+    let (digits, capitals) = (false, false)
+    for i in 0..word.len() {
+        let c = word.byte(i)
+        digits = digits || (c >= '0' && c <= '9')
+        capitals = capitals || (c >= 'A' && c <= 'Z')
+    }
+    word.len() >= LEAST_KEY && digits && capitals
+}
+
+/// `text` without what looks like a key of a well-known service.
+fn without_lookalikes(text: str) -> str {
+    let places: Vec<(u64, u64)> = []
+    for start in KEY_STARTS {
+        let from: u64 = 0
+        loop {
+            let at = text.find_from(start, from) ?? break
+            let end = at
+            while end < text.len() && is_key_letter(text.byte(end)) {
+                end += 1
+            }
+            from = std.num.max(end, at + start.len())
+            // Behind a letter it is the middle of a word. A backslash before it can be the `\n` of JSON.
+            let is_inside = at > 0 && is_key_letter(text.byte(at - 1)) && !(at > 1 && text.byte(at - 2) == '\\')
+            if !is_inside && looks_like_key(text[at..end]) {
+                places.push((at, end))
+            }
+        }
+    }
+    if places.is_empty() {
+        return text.clone()
+    }
+    places.sort_by { a, b => a.0.cmp(b.0) }
+    let out = ""
+    let from: u64 = 0
+    for (at, end) in places {
+        if at >= from {
+            out.push(text[from..at])
+            out.push(HIDDEN)
+            from = end
+        }
+    }
+    out.push(text[from..])
+    out
+}
+
+/// `text`, which may be JSON, as it can go into a page.
+pub fn Hidden.clean(hidden: Hidden, text: str) -> str { without_lookalikes(without(text, hidden.secrets)) }
