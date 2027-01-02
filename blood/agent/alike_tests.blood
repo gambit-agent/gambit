@@ -288,3 +288,22 @@ test "a model for summaries whose window nobody knows gets no more than before, 
         assert sizes.all { size => size < 30_000 }
     }
 }
+
+test "a cached request for a summary is measured with all the tools it has" {
+    let sent = std.sync.Mutex.new(Sent {})
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Capture, Outside.Nothing, Frontend.Thrifty, Model.Cached(sent, 4, 90, written(INSIDE_NOTE)) } {
+        assert with_live_board({ board =>
+            let cfg = AgentConfig { compact: gambit.config.CompactRules {}, ..early("s") }
+            let done = run_prompt(cfg, .Some(board), [], "Read it.")
+            let fresh = AgentConfig { keys: gambit.accounts.Keys { data_dir: "/g2" }, ..cfg.clone() }
+            // As `/compact` has it, which does not know the tools from outside.
+            let room = Room { window: 200_000, overhead: 0, beginning: board.beginning(cfg) }
+            let spent = gambit.providers.Usage {}
+            assert summarize(fresh, .Some(board), room, 200_000, done.messages, 12_000, .Full, "", mut spent).messages.is_some()
+            // The provider counts as Gambit does here.
+            let like = fresh.keys.counted_like(cfg.model, 10_000)
+            assert fresh.keys.has_counted(cfg.model) && like > 9_990 && like < 10_010
+        })
+    }
+    assert !std.sync.Mutex.into_inner(move sent).notes[0].tools.is_empty()
+}
