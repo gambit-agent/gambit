@@ -1,0 +1,100 @@
+/// The page that shows what was recorded: one file without a server, a network or anything from elsewhere.
+///
+/// It has text of web pages, files and programs in it. So nothing of that is ever part of the HTML: it is
+/// JSON that cannot end its element, and the script puts it on the page as text. The policy lets only the
+/// one script and the one style sheet of Gambit in, by their hashes, and nothing be loaded or sent.
+namespace gambit.trace
+
+/// How a page begins. Only a file that begins like this is replaced by a new one.
+pub const PAGE_START: str = "<!doctype html>\n<!-- gambit trace -->\n"
+
+/// What the page is made of, in `page` beside this file.
+pub const PAGE_FILES: [str; 2] = ["page.css", "page.js"]
+
+/// What is said about the conversation as a whole.
+@derive(std.Eq, std.Show, std.Json)
+pub struct About {
+    pub conversation: str,
+    pub title: str = "",
+    pub project: str = "",
+    /// Of Gambit.
+    pub version: str = "",
+    /// Wall clock, in milliseconds.
+    pub made: i64 = 0,
+}
+
+/// What was recorded for a conversation: lines of JSON.
+@derive(std.Eq, std.Show)
+pub struct Recorded {
+    pub requests: Vec<str> = [],
+    pub parts: Vec<str> = [],
+    /// Lines that cannot be read, as when Gambit was killed while it wrote one.
+    pub damaged: u64 = 0,
+}
+
+/// When something was recorded last, or `.None` when nothing was.
+pub fn recorded_at(folder: str) -> Option<i64> needs { std.sys.Fs } {
+    let stat = std.sys.Fs.stat(gambit.paths.join(folder, REQUESTS)) ?? return .None
+    if stat.len == 0 { .None } else { .Some(stat.modified.ns) }
+}
+
+fn good_lines(path: str, mut damaged: u64) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<str> = []
+    if !std.sys.Fs.exists(path)? {
+        return out
+    }
+    let bytes = std.bytes.Bytes.new()
+    std.sys.Fs.read_into(path, mut bytes)?
+    for line in std.text.from_utf8_lossy(bytes.view_of()).split("\n") {
+        if line.trim().is_empty() {
+            continue
+        }
+        if (try std.json.Value.parse(line)) is .Ok(value) && value.is_object() {
+            out.push(line.clone())
+        } else {
+            damaged += 1
+        }
+    }
+    out
+}
+
+pub fn read(folder: str) -> Recorded needs { std.sys.Fs } fails { std.sys.IoError } {
+    let damaged: u64 = 0
+    let requests = good_lines(gambit.paths.join(folder, REQUESTS), mut damaged)?
+    let parts = good_lines(gambit.paths.join(folder, PARTS), mut damaged)?
+    Recorded { requests, parts, damaged }
+}
+
+/// JSON that can stand in an element of a page. A `<` is always inside of a text there, and without one
+/// nothing can end the element or begin another.
+fn in_page(json: str) -> str { json.replace("<", "\\u003c") }
+
+fn policy_hash(text: str) -> str { "'sha256-${std.enc.base64_str(std.crypto.sha256(std.bytes.of_str(text)), .Standard)}'" }
+
+pub fn page(about: About, recorded: Recorded) -> str {
+    let (style, script) = (asset("page.css"), asset("page.js"))
+    let out = std.bytes.Bytes.new()
+    out.push_str(PAGE_START)
+    out.push_str("<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n")
+    out.push_str("<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; script-src ${policy_hash(script)}; style-src ${policy_hash(style)}; base-uri 'none'; form-action 'none'\">\n")
+    out.push_str("<meta name=\"referrer\" content=\"no-referrer\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>Gambit trace</title>\n<style>")
+    out.push_str(style)
+    out.push_str("</style>\n</head>\n<body>\n<noscript>This page needs JavaScript. It loads nothing and sends nothing.</noscript>\n")
+    out.push_str("<script type=\"application/json\" id=\"recorded\">{\"about\":${in_page(std.json.encode(about))},\"damaged\":${recorded.damaged},\"requests\":[\n")
+    push_lines(mut out, recorded.requests)
+    out.push_str("],\"parts\":[\n")
+    push_lines(mut out, recorded.parts)
+    out.push_str("]}</script>\n<script>")
+    out.push_str(script)
+    out.push_str("</script>\n</body>\n</html>\n")
+    out.into_str_lossy()
+}
+
+fn push_lines(mut out: std.bytes.Bytes, lines: Vec<str>) {
+    for i in 0..lines.len() {
+        if i > 0 {
+            out.push_str(",\n")
+        }
+        out.push_str(in_page(lines[i]))
+    }
+}
