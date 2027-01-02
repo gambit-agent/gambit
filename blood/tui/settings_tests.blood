@@ -346,3 +346,34 @@ test "the gauge and the dialog go by the window that a model proved to have" {
         assert real_window(s) == 0
     }
 }
+
+test "the gauge, the dialog and the list of models go by the window that was set" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let s = at_summaries(200_000)
+        let file = "{\"models\":{\"${s.model}\":{\"contextWindow\":60000},\"custom:local\":{\"contextWindow\":\"32k\"}}}"
+        let rules = gambit.config.compact_rules_in(file) ?? gambit.config.CompactRules {}
+        apply_msg(mut s, .Summaries { rules, model: s.model.clone(), learned: 0 })
+        s.context = 52_000
+        assert window_size(s) == 60_000 && status_pieces(s, 0).1.any { piece => piece.text.contains("52.0k/60.0k") && piece.ink == Ink.Error }
+        assert screen(mut s, 100, 50).contains("85%, 51k for this model") && describe_model(s, s.models[0]).contains("window 60k, set by you")
+        // The worker gets what the list says, because it reads the file itself.
+        assert listed_window(s) == (200_000, 0)
+        apply_msg(mut s, .Summaries { rules: s.compact.clone(), model: s.model.clone(), learned: 55_000 })
+        assert real_window(s) == 55_000
+        // Also for a model that is in no list.
+        s.model = "custom:local"
+        assert real_window(s) == 32_000
+    }
+}
+
+test "a window for a model of Ollama is shown up to what the model takes, and clears the warning" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let s = with_settings()
+        s.models.push(gambit.providers.ModelInfo { id: "ollama:m", name: "m", context_length: 4_096, largest: 40_000, warning: "window too small (4096 tokens)" })
+        let model = s.models[s.models.len() - 1].clone()
+        assert describe_model(s, model).contains("warning: window too small")
+        s.compact.windows = [("ollama:m", 90_000)]
+        s.model = "ollama:m"
+        assert window_size(s) == 40_000 && describe_model(s, model).contains("window 40k, set by you") && !describe_model(s, model).contains("warning")
+    }
+}

@@ -85,7 +85,7 @@ test "images, kept thinking, the provider's count and servers nobody asked are t
             assert problem.is_empty()
         }
         gambit.files.save(ready.agent.mcp_file, "{\"servers\":{\"files\":{\"command\":\"x\"},\"off\":{\"command\":\"x\",\"enabled\":false}}}")?
-        let text = measure(ready, session, .None, 100_000).details()
+        let text = measure(ready, session, .None, 100_000, 0).details()
         assert text.contains("The provider counted 9.5k tokens for the last request")
         assert text.contains("The tools of the MCP server files are not included")
     }
@@ -106,5 +106,25 @@ test "/context says from when on older messages are summarized, and why" {
         ready.agent.compact = gambit.config.CompactRules { all: .Some(.Share { percent: 70.0 }) }
         ready.agent.model = "another"
         assert take_apart(ready, [], [], 1_000_000).compact_at == 700_000
+    }
+}
+
+test "/context says where the window comes from" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", "/home/u")])?), std.sys.Process.Test, std.sys.Clock.Fixed } {
+        let ready = ready_in("/w")
+        let unknown = take_apart(ready, [], [], 0)
+        assert unknown.window == 128_000 && unknown.report().contains("so 128k is assumed. To set it") && unknown.report().contains(gambit.config.window_line(ready.agent.model))
+        assert take_apart(ready, [], [], 200_000).report().contains("The window of 200k is what the provider or the list of models says.")
+        ready.agent.compact.windows = [(ready.agent.model.clone(), 40_000)]
+        let set = take_apart(ready, [], [], 200_000)
+        assert set.window == 40_000 && set.compact_at == 34_000 && set.report().contains("The window of 40k is set by you: `models.${ready.agent.model}.contextWindow` in config.json.")
+        assert take_apart(ready, [], [], 20_000, 32_000).report().contains("says 40k, but the model takes no more than 32k")
+        ready.agent.keys.narrow_window(ready.agent.model, 30_000, 45_000)
+        let learned = take_apart(ready, [], [], 0)
+        assert learned.window == 30_000 && learned.report().contains("is set by you") && learned.report().contains("held to be 30k and not 40k")
+        // With the variable, also when it is brought to what the model can take.
+        ready.agent.model = "ollama:m"
+        ready.agent.keys.variables = [("GAMBIT_OLLAMA_CONTEXT_LENGTH", "50000")]
+        assert take_apart(ready, [], [], 50_000, 90_000).report().contains("The window of 50k is set by you: GAMBIT_OLLAMA_CONTEXT_LENGTH.")
     }
 }
