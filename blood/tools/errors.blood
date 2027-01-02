@@ -1,23 +1,27 @@
-/// Finds the lines of a log that look like errors. No list of words is complete, so whoever uses this has
-/// to say how many lines it did not show, and where they are.
+/// Finds lines of a log that look like errors. This is a help and no proof: no list of words is complete,
+/// so nobody may conclude that there is no error because nothing was found.
 namespace gambit.tools
 
 /// Words of errors as whole words: not in `-Werror`, `test_errors` or `src/error.c`.
-const ERROR_WORDS: str = r"(?i)(?:^|[^\w./-]|\x1b\[[0-9;]*m)(?:errors?|fail(?:ed|ures?|s)?|fatal|panic(?:ked)?|traceback|exceptions?|segmentation fault|segfault|core dumped|undefined (?:reference|symbol)|unresolved (?:reference|external|import)|command not found|no such file|permission denied|timed out|aborted|killed|cannot find)\b"
-/// What compilers and test programs write instead: `ValueError`, `npm ERR!`, `not ok 3`, `✕ adds`,
-/// `undefined: x`, `E   assert 1 == 2`.
-const ERROR_SIGNS: str = r"\w(?:Error|Exception)\b|\bERR!|^\s*not ok\b|(?:^|\s)[✕✗✘×]\s|\bundefined: |^E\s\s+\S"
+const ERROR_WORDS: str = r"(?i)(?:^|[^\w./-])(?:errors?|fail(?:ed|ures?|s)?|fatal|panic(?:ked)?|traceback|exceptions?|segmentation fault|core dumped|undefined (?:reference|symbol)|command not found|no such file|permission denied|timed out|aborted|killed|cannot find)\b"
+/// What compilers and test programs write instead: `ValueError: bad`, `npm ERR!`, `make: *** No rule`,
+/// `not ok 3`, `✕ adds`, `undefined: x`, `E   assert 1 == 2`.
+const ERROR_SIGNS: str = r"\w(?:Error|Exception)\s*:|^\s*[\w.]+(?:Error|Exception)\s*$|: not found\b|\bERR!|: \*\*\* |^\s*not ok\b|(?:^|\s)[✕✖✗✘×]\s|\bundefined: |^E\s\s+\S"
 /// A place in a file with a message, as Go has it without any such word.
 const ERROR_PLACE: str = r"^\s*(?:[A-Za-z]:)?[^\s:]+\.\w+:\d+:\d+: "
 const ONLY_WARNING: str = r"(?i)\b(?:warning|note|info|hint|remark)\b"
-/// `no errors`, `0 failed` and `errors: 0`. Behind a name the 0 is a number, as in `worker 0 failed`.
+/// `no errors`, `0 failed`, `errors: 0` and `fail 0`. Behind a name the 0 is a number, as in
+/// `worker 0 failed`.
 const NONE_BEFORE: str = r"(?i)(?:\b(?:no|zero|without)\s+(?:\w+\s+)?|(?:^|[^\w\s.]\s*)0\s+)(?:errors?|fail(?:ed|ures?|s)?|exceptions?)$|\b0\s+(?:\w+\s+)?(?:errors|failures|exceptions)$"
-const NONE_AFTER: str = r#"(?i)^["']?\s*[:=]\s*(?:0(?:$|[^\w.])|(?:null|false|none|""|''|\[\]|\{\})\s*(?:$|[,;}\])]))"#
-/// A test that has passed can be about errors.
-const HAS_PASSED: str = r"^\s*[✓✔√]\s|^\s*ok \d|PASSED(?:\s*\[ *\d+%\])?\s*$|\.\.\. ok\s*$|^\s*(?:--- )?PASS\b"
+const NONE_AFTER: str = r#"(?i)^(?:["']?\s*[:=]\s*(?:null|false|none|""|''|\[\]|\{\})\s*(?:$|[,;}\])])|["']?\s*[:=]?\s*0(?:$|[^\w.]))"#
+/// How far these two look.
+const NEAR: u64 = 40
+/// A test that begins or has passed can be about errors. Its state stands in front, in brackets or not, or
+/// at the end: `=== RUN`, `[ OK ]`, `[gw0] [ 3%] PASSED`, `✔`, `ok 12`, `... ok`.
+const NOT_FAILED: str = r"^\s*(?:\[[^\]]*\]\s*)*(?:[✓✔√▶]\s|(?:--- |=== )?(?:PASS|PASSED|RUN|PAUSE|CONT|NAME)\b|ok \d|# Subtest)|^\s*\[\s*(?:RUN|OK|PASSED|-+|=+)\s*\]|(?:^|[^\d\s]\s+)PASSED(?:\s*\[ *\d+%\])?\s*$|\.\.\. ok\s*$"
 
 /// Is in every row that can look like an error, and quick to find: a log can have a million rows.
-const HINT: str = r"(?i)error|fail|fatal|panic|traceback|exception|segmentation|segfault|dumped|undefined|unresolved|not found|no such file|denied|timed out|aborted|killed|cannot find|err!|not ok|[✕✗✘×]|E\s\s|:[0-9]+:[0-9]+: "
+const HINT: str = r"(?i)error|fail|fatal|panic|traceback|exception|segmentation|dumped|undefined|not found|no such file|denied|timed out|aborted|killed|cannot find|err!|not ok|\*\*\* |[✕✖✗✘×]|E\s\s|:[0-9]+:[0-9]+: "
 
 pub struct ErrorSearch {
     hint: regex.Matcher,
@@ -27,7 +31,7 @@ pub struct ErrorSearch {
     warning: regex.Matcher,
     none_before: regex.Matcher,
     none_after: regex.Matcher,
-    passed: regex.Matcher,
+    not_failed: regex.Matcher,
 }
 
 /// Fails only when one of the patterns here is wrong.
@@ -42,7 +46,7 @@ pub fn error_search() -> ErrorSearch fails { ToolError } {
             warning: regex.Matcher.compile(ONLY_WARNING, options)?,
             none_before: regex.Matcher.compile(NONE_BEFORE, options)?,
             none_after: regex.Matcher.compile(NONE_AFTER, options)?,
-            passed: regex.Matcher.compile(HAS_PASSED, options)?,
+            not_failed: regex.Matcher.compile(NOT_FAILED, options)?,
         }
     } catch {
         refused => fail ToolError { message: "Invalid pattern: ${std.text.show(refused.why)}" }
@@ -67,7 +71,10 @@ fn hit_in(s: ErrorSearch, search: regex.Matcher, text: [u8]) -> Option<u64> {
     let from: u64 = 0
     while from < text.len() {
         let hit = search.find_bytes_at(text, from) ?? return .None
-        if !goes_on(text, hit.hi) && !regex.is_match_bytes(s.none_before, text[..hit.hi]) && !regex.is_match_bytes(s.none_after, text[hit.hi..]) {
+        // Not the whole row: it can have a hundred hits.
+        let before = text[hit.lo - std.num.min(hit.lo, NEAR)..hit.hi]
+        let after = text[hit.hi..std.num.min(text.len(), hit.hi + NEAR)]
+        if !goes_on(text, hit.hi) && !regex.is_match_bytes(s.none_before, before) && !regex.is_match_bytes(s.none_after, after) {
             return .Some(hit.hi)
         }
         from = std.num.max(hit.hi, from + 1)
@@ -78,16 +85,38 @@ fn hit_in(s: ErrorSearch, search: regex.Matcher, text: [u8]) -> Option<u64> {
 /// From `from` on, no row that ends before this place looks like an error. `.None` when none does any more.
 pub fn ErrorSearch.skip(s: ErrorSearch, text: [u8], from: u64) -> Option<u64> { if s.hint.find_bytes_at(text, from) is .Some(hit) { .Some(hit.lo) } else { .None } }
 
+/// `row` with spaces in the place of its colour codes, so that every letter stays where it is.
+fn without_colours(row: [u8]) -> Vec<u8> {
+    let out = row.to_vec()
+    let at = std.bytes.find_byte(row, 0, row.len(), 0x1b)
+    while at < row.len() {
+        let end = at + 1
+        if end < row.len() && row[end] == '[' {
+            end += 1
+            while end < row.len() && ((row[end] >= '0' && row[end] <= '9') || row[end] == ';') {
+                end += 1
+            }
+            end = std.num.min(end + 1, row.len())
+        }
+        for i in at..end {
+            out[i] = ' '
+        }
+        at = std.bytes.find_byte(row, end, row.len(), 0x1b)
+    }
+    out
+}
+
 /// Where a row looks like an error, or `.None`. Progress that was written over with `\r` counts piece by
 /// piece.
-pub fn ErrorSearch.find(s: ErrorSearch, row: [u8]) -> Option<u64> {
+pub fn ErrorSearch.find(s: ErrorSearch, coloured: [u8]) -> Option<u64> {
+    let row = without_colours(coloured)
     let from: u64 = 0
     while from < row.len() {
         let end = std.bytes.find_byte(row, from, row.len(), '\r')
         let piece = row[from..end]
         let words = hit_in(s, s.words, piece)
         let at: Option<u64> = if words.is_some() { words } else if hit_in(s, s.signs, piece) is .Some(sign) { .Some(sign) } else if regex.is_match_bytes(s.place, piece) && !regex.is_match_bytes(s.warning, piece) { .Some(0) } else { .None }
-        if at is .Some(place) && !regex.is_match_bytes(s.passed, piece) {
+        if at is .Some(place) && !regex.is_match_bytes(s.not_failed, piece) {
             return .Some(from + place)
         }
         from = end + 1

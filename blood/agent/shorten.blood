@@ -43,6 +43,9 @@ const FAILED_TAIL: u64 = 7_000
 /// `pytest | tee log` ends well. And of each of these lines.
 const ERRORS: u64 = 2_500
 const ERROR_LINE: u64 = 300
+/// So much of a text is looked through for them at its beginning, and as much at its end, counting only
+/// lines in which one could be. No output may hold up the work.
+const SEARCHED: u64 = 500_000
 /// The beginning of a page. Its end is rarely worth anything, its headings are.
 const PAGE_HEAD: u64 = 6_000
 const PAGE_HEADINGS: u64 = 1_500
@@ -63,7 +66,7 @@ struct Cut {
     from: u64,
     to: u64,
     total: u64,
-    /// How many of the rows left out look like errors, and some of these with their numbers.
+    /// How many of the rows left out were found to look like errors, and some of these with their numbers.
     errors: u64 = 0,
     listed: str = "",
 }
@@ -165,10 +168,15 @@ fn cut_rows(text: str, parts: Parts) -> Option<Cut> {
     let found: Vec<Suspect> = []
     // Before this place nothing can look like an error.
     let hint: Option<u64> = if search is .Some(known) { known.skip(text, at) } else { .None }
+    let looked: u64 = 0
+    let last_part = text.len() - std.num.min(text.len(), parts.tail + SEARCHED)
     while text.len() - at > parts.tail {
         let end = gambit.tools.row_end(text, at)
         rows += 1
-        if hint is .Some(near) && near < end && search is .Some(known) {
+        if looked >= SEARCHED && end <= last_part && hint.is_some() {
+            hint = .Some(at)
+        } else if hint is .Some(near) && near < end && search is .Some(known) {
+            looked += end - at
             if known.find(text[at..end]) is .Some(place) {
                 found.push(Suspect { row: rows, from: at, at: place })
             }
@@ -192,17 +200,17 @@ fn Cut.way(cut: Cut, path: str) -> str {
 
 fn with_line_end(text: str) -> str { if text.is_empty() || text.ends_with("\n") { text.clone() } else { "${text}\n" } }
 
-/// The whole of it, without its middle. How many errors there seem to be stands there always, also when it
-/// is none: the model has to see that it may have to look. The path comes last, because a summary of the
-/// conversation keeps the end of a result, and not its middle.
+/// The whole of it, without its middle. It says what was found, and never that there is nothing: that would
+/// be a promise no list of words can keep. The path comes last, because a summary of the conversation keeps
+/// the end of a result, and not its middle.
 fn Cut.text(cut: Cut, path: str, notes: str = "") -> str {
     let count = cut.to - cut.from + 1
     let errors = match cut.errors {
-        0 => "None of them has a word that looks like an error.]\n",
-        1 => "One of them looks like an error:]\n${cut.listed}[The end:]\n",
-        many => "${many} of them look like errors:]\n${cut.listed}[The end:]\n",
+        0 => "]\n",
+        1 => " At least one of them looks like an error:]\n${cut.listed}[The end:]\n",
+        many => " At least ${many} of them look like errors:]\n${cut.listed}[The end:]\n",
     }
-    "${with_line_end(cut.head)}[${count} lines are left out here. ${errors}${with_line_end("${cut.tail.trim_end()}${notes}")}${cut.way(path)}"
+    "${with_line_end(cut.head)}[${count} lines are left out here.${errors}${with_line_end("${cut.tail.trim_end()}${notes}")}${cut.way(path)}"
 }
 
 /// Saves all of it and answers with what is left. `.None` when it cannot be saved: then nothing may be lost.
@@ -260,7 +268,8 @@ fn prints_what_was_asked(command: str) -> bool {
             "git" => is_in(GIT_PRINTS, first_plain(args, "Cc").0),
             "gh" => {
                 let (topic, place) = first_plain(args, "R")
-                is_in(GH_PRINTS, topic) || (place < args.len() && is_in(GH_PRINTS, first_plain(args[place + 1..], "R").0))
+                // What a run has printed is a log.
+                topic != "run" && (is_in(GH_PRINTS, topic) || place < args.len() && is_in(GH_PRINTS, first_plain(args[place + 1..], "R").0))
             }
             _ => is_in(PRINTERS, program) || gambit.permissions.is_read_only(program),
         }
@@ -280,10 +289,13 @@ fn shorten_command(cfg: AgentConfig, command: str, text: str, by_hook: bool, roo
         return .None
     }
     let link: Option<str> = if by_hook { .None } else { link_in(cfg, text) }
-    if link.is_none() && text.len() <= std.num.min(room, WHOLE_LOOK) && prints_what_was_asked(command) {
+    let prints = prints_what_was_asked(command)
+    if link.is_none() && text.len() <= std.num.min(room, WHOLE_LOOK) && prints {
         return .None
     }
-    let parts = (if has_failed { OF_FAILED } else { USUAL }).within(room)
+    let usual = if has_failed { OF_FAILED } else { USUAL }
+    // A source file is full of words for errors, and none of them has happened.
+    let parts = (if prints { Parts { errors: 0, ..usual } } else { usual }).within(room)
     let .Some(saved) = link else { return shorten_text(cfg, text, parts) }
     // The file has all the command printed, in its order. `text` has lost its middle already.
     let path = path_in(saved) ?? return .None

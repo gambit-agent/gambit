@@ -56,7 +56,7 @@ test "a long log keeps its ends, the user sees all, and read and grep find the r
         let bash = call_of("bash", "{\"command\":\"make all\"}")
         let text = printed(0, log_of(400, 200, "the needle"))
         let got = told(saver(), bash, gambit.tools.ToolResult { text: text.clone(), ok: true })
-        assert got.text.len() < 6_500 && got.text.starts_with("exit_code: 0\n\nstdout:\nline 1 of") && got.text.contains("line 400 of what this command had to tell us today\n\n\nstderr: <empty>\n[Lines ") && got.text.contains("None of them has a word that looks like an error.]")
+        assert got.text.len() < 6_500 && got.text.starts_with("exit_code: 0\n\nstdout:\nline 1 of") && got.text.contains("line 400 of what this command had to tell us today\n\n\nstderr: <empty>\n[Lines ") && got.text.contains(" lines are left out here.]\n")
         assert got.shown == .Some(text.clone()) && !got.text.contains("needle")
         let (path, from) = (path_told(got.text)?, number_after(got.text, "[Lines ")?)
         // The next line after the last one that is there.
@@ -82,7 +82,7 @@ test "what failed shows its errors from the middle, also of a log that was saved
         let bash = call_of("bash", "{\"command\":\"make all\"}")
         let all = log_of(2_000, 900, "src/a.c:7: error: expected a semicolon")
         let got = told(saver(), bash, gambit.tools.ToolResult { text: printed(2, log_of(800, 200, "src/a.c:7: error: expected a semicolon")), ok: true })
-        assert got.text.starts_with("exit_code: 2\n") && got.text.contains("One of them looks like an error:]\n203: src/a.c:7: error: expected a semicolon\n204: line 201 of what this command had to tell us today\n[The end:]\n") && got.text.len() < 13_000
+        assert got.text.starts_with("exit_code: 2\n") && got.text.contains("At least one of them looks like an error:]\n203: src/a.c:7: error: expected a semicolon\n204: line 201 of what this command had to tell us today\n[The end:]\n") && got.text.len() < 13_000
         // As `carry_out` does it.
         let path = gambit.paths.join(output_folder("/data", "s"), "${new_id()?}.txt")
         gambit.files.save(path, all)?
@@ -132,7 +132,7 @@ test "errors are shown also of a command that ends well, and the last line names
     provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Process.Test, std.sys.Stdio.Capture, Outside.Nothing, Frontend.Print } {
         let text = printed(0, log_of(600, 300, "FAILED tests/test_a.py::test_b"))
         let got = told(saver(), call_of("bash", "{\"command\":\"pytest 2>&1 | tee log\"}"), gambit.tools.ToolResult { text, ok: true })
-        assert got.text.contains(" lines are left out here. One of them looks like an error:]\n303: FAILED tests/test_a.py::test_b\n")
+        assert got.text.contains(" lines are left out here. At least one of them looks like an error:]\n303: FAILED tests/test_a.py::test_b\n")
         // A summary of the conversation takes the middle out of a result, and the path has to stay.
         let kept = gambit.compaction.cut_middle(got.text, 2_000)
         assert path_told(kept)? == path_told(got.text)? && kept.ends_with("or grep with that path.]")
@@ -159,12 +159,26 @@ test "of many errors the first and the last are shown, with the line after each,
     assert cut.listed.contains("more, in lines ") && cut.listed.contains("\n1500: x.c:1500: error: number 1500\n1501: gcc") && cut.listed.contains("fatal: disk full\n1601: gcc") && !cut.listed.contains("100%")
     let shown = cut.listed.lines().filter({ line => line.contains(": error: number ") }).len() + 2
     assert number_after(cut.listed, "\n(")? == 903 - shown
-    assert cut.text("/p").contains("[${cut.to - cut.from + 1} lines are left out here. 903 of them look like errors:]")
+    assert cut.text("/p").contains("[${cut.to - cut.from + 1} lines are left out here. At least 903 of them look like errors:]")
+}
+
+test "a printed source file has no errors, however long, and the search in a log has an end" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Process.Test, std.sys.Stdio.Capture, Outside.Nothing, Frontend.Print } {
+        let text = printed(0, log_of(1_000, 500, "if x { throw error: bad }"))
+        let source = told(saver(), call_of("bash", "{\"command\":\"cat a.c\"}"), gambit.tools.ToolResult { text: text.clone(), ok: true })
+        assert source.text.contains(" lines are left out here.]\n") && !source.text.contains("error") && source.text.len() < 7_000
+        assert told(saver(), call_of("bash", "{\"command\":\"make\"}"), gambit.tools.ToolResult { text, ok: true }).text.contains("error: bad")
+    }
+    // Every row could have an error in it, and none has. One at the end is found all the same.
+    let rows = "${"{\"error\":null},".repeat(130)}\n"
+    let started = std.perf.now_ns()
+    let .Some(cut) = cut_rows("${rows.repeat(5_000)}disk error: full\n${rows.repeat(20)}", OF_FAILED) else { assert false; return }
+    assert cut.errors == 1 && cut.listed.starts_with("5001: disk error: full\n") && std.perf.now_ns() - started < 10_000_000_000
 }
 
 test "commands that print what was asked for" {
     let prints: Vec<str> = ["gh pr diff 12", "gh api repos/a/b", "git -C x diff", "git -c a=b -C x log -p", "curl -s https://a.example | jq .", "awk '{print $$1}' a.txt", "A=1 curl $$B", "cd x && git stash show -p", "cat a b"]
-    let logs: Vec<str> = ["make", "cargo build | tail -500", "gh pr checkout 12", "git -C x commit -m diff", "npm test", "curl x && make", "bash diff", ""]
+    let logs: Vec<str> = ["make", "cargo build | tail -500", "gh pr checkout 12", "gh run view 7 --log", "git -C x commit -m diff", "npm test", "curl x && make", "bash diff", ""]
     assert prints.filter({ command => !prints_what_was_asked(command) }) == []
     assert logs.filter({ command => prints_what_was_asked(command) }) == []
 }
