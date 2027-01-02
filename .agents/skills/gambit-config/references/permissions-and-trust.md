@@ -57,8 +57,8 @@ A rule that is there with another action is replaced. `A` in a permission questi
 
 Only commands, typed text, files, agents and `WebFetch` take a limit.
 
-- **Commands:** `allow` covers one simple command, without pipes, redirects, `&&` or `$(...)`. `deny` and `ask` also find the command in chains, behind `sudo` and the like, and in nested shells.
-- **Files:** a pattern without a slash fits the name in any folder, as in `.gitignore`. Others start in the workspace, at `~/` or at the root of the disk. `**` is any depth, and a folder covers what is in it. `allow` needs every file of a call to fit; `deny` and `ask` need one.
+- **Commands:** `allow` covers one simple command, without pipes, redirects, `&&`, `$(...)` or `${X:-y}`; a plain `$X` is fine. `deny` and `ask` also find the command in chains, behind `sudo` and the like, and in nested shells.
+- **Files:** a pattern without a slash fits the name in any folder, as in `.gitignore`. Others start in the workspace, at `~/` or at the root of the disk. `**` is any depth, and a folder covers what is in it. `allow` needs every file of a call to fit; `deny` and `ask` need one. `deny` and `ask` hold for a file under each of its names: through links, and in any capitals. With `**/` at the start, as in `Read(**/private.md)`, they also hold outside of the workspace. On Windows, `/c/x` is `C:/x`.
 - **Sites:** for `allow`, `example.com` is only that host and `*.example.com` only those below it. `deny` and `ask` always cover those below, too.
 - **Several agents in one call:** `allow` needs all to fit, `deny` and `ask` need one.
 
@@ -73,7 +73,7 @@ Rules are guard rails, not a sandbox: a script can still do what a rule forbids 
 | Normal | asks | asks | asks | asks | asks |
 | Plan | yes | only the plan | yes | no | yes |
 
-In the workspace, reading and searching never ask, and skills, the todo list and following up on background work do nowhere. Outside of it `read`, `grep`, `glob` and `viewImage` ask in Auto-accept and Plan, too, where commands are not free, such as with a rule about all of them; `viewImage` always asks in Plan. No file tool shows or changes the files with keys of Gambit, such as `config.json` and `mcp-servers.json`. Other tools, such as `webFetch`, ask in every mode but Auto-accept.
+In the workspace, the rest of a trusted repository, installed skills and saved memories, reading and searching never ask. Skills, the todo list and following up on background work never ask either. Elsewhere `read`, `grep`, `glob` and `viewImage` ask in Auto-accept and Plan, too, where commands are not free, such as with a rule about all of them; `viewImage` always asks in Plan. No file tool shows or changes the files with keys of Gambit, such as `config.json` and `mcp-servers.json`. Other tools, such as `webFetch`, ask in every mode but Auto-accept.
 
 ## Trust
 
