@@ -1,0 +1,172 @@
+namespace gambit.agent
+
+/// A user who allows everything.
+priv layer Frontend.Open: Frontend {
+    fn show(event: Event) {}
+    fn authorize(call: gambit.providers.ToolCall, limits: Vec<Vec<gambit.tools.Active>>, advice: gambit.permissions.Advice) -> Verdict { .Allow }
+    fn consult(call: gambit.providers.ToolCall) -> gambit.tools.ToolResult { gambit.tools.ToolResult { text: "", ok: true } }
+    fn read_guard(tool: str) -> gambit.permissions.ReadGuard { gambit.permissions.ReadGuard.open() }
+    fn stopped() -> bool { false }
+}
+
+priv fn a_call(name: str, arguments: str = "{}", id: str = "1") -> gambit.providers.ToolCall { gambit.providers.ToolCall { id: id.clone(), kind: "function", function: gambit.providers.FunctionCall { name: name.clone(), arguments: arguments.clone() } } }
+
+/// Of `names`, those that come as far as the user with this run.
+priv fn usable(cfg: AgentConfig, names: [str]) -> Vec<str> needs { std.sys.Fs, std.sys.Process } {
+    provide { Frontend.Open } { names.to_vec().filter { name => clear_call(cfg, .None, [], a_call(name)).is_ok() } }
+}
+
+priv fn refused_text(cfg: AgentConfig, name: str) -> str needs { std.sys.Fs, std.sys.Process } {
+    provide { Frontend.Open } { if clear_call(cfg, .None, [], a_call(name)) is .Err((result, _)) { result.text.clone() } else { "" } }
+}
+
+priv fn agent_of(cfg: AgentConfig, role: str, only: Option<Vec<str>> = .None) -> AgentConfig needs { std.sys.Fs, std.sys.Random } fails { gambit.tools.ToolError } {
+    prepare_with(cfg, gambit.roles.custom(cfg.roles), [], AgentArgs { role: .Some(role.clone()), prompt: "p" }, false, "", 0, only)?.1.config.clone()
+}
+
+priv const ASKED: [str; 8] = ["read", "bash", "executeShell", "write", "spawnAgent", "writeMemory", "mcp__docs__find", "plugin__p__count"]
+
+test "every kind of agent can only call what it was given" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Random.Live } {
+        std.sys.Fs.make_dir_all("/w/.gambit/agents")?
+        std.sys.write_text("/w/.gambit/agents/docs.md", "---\nname: docs\ndescription: d\ntools: Read, mcp__docs\n---\nx")?
+        std.sys.write_text("/w/.gambit/agents/all.md", "---\nname: all\ndescription: d\ndisallowedTools: Bash, mcp__docs\n---\nx")?
+        let cfg = AgentConfig { roles: gambit.roles.shelves("/w", "/d", .None), ..config("m") }
+        assert usable(cfg, ASKED) == ASKED.to_vec()
+        assert usable(agent_of(cfg, "explorer")?, ASKED) == ["read"]
+        assert usable(agent_of(cfg, "reviewer")?, ASKED) == ["read", "bash", "executeShell"]
+        assert usable(agent_of(cfg, "worker")?, ASKED) == ["read", "bash", "executeShell", "write", "spawnAgent", "mcp__docs__find", "plugin__p__count"]
+        assert usable(agent_of(cfg, "docs")?, ASKED) == ["read", "mcp__docs__find"]
+        assert usable(agent_of(cfg, "all")?, ASKED) == ["read", "write", "spawnAgent", "writeMemory", "plugin__p__count"]
+        // In a workflow, with `tools`. None at all is a list, too.
+        assert usable(agent_of(cfg, "worker", .Some(["Read"]))?, ASKED) == ["read"] && usable(agent_of(cfg, "worker", .Some([]))?, ASKED).is_empty()
+        // A review of a pull request of somebody else reads only, and so do its reviewers.
+        let review = AgentConfig { tools: .Some(gambit.roles.narrow(cfg.tools, ["read", "glob", "grep"])), ..cfg.clone() }
+        assert usable(agent_of(review, "reviewer")?, ASKED) == ["read"]
+        // A run with `--allowed-tools`, its agents, and a side conversation of it.
+        let limited = AgentConfig { tools: .Some(gambit.permissions.listed_tools(["Read", "Agent"])), ..cfg.clone() }
+        assert usable(limited, ASKED) == ["read", "spawnAgent"] && usable(agent_of(limited, "worker")?, ASKED) == ["read", "spawnAgent"]
+        assert usable(AgentConfig { side: true, me: "s", ..cfg.clone() }, ASKED) == ["read"] && usable(AgentConfig { side: true, me: "s", tools: .Some(["grep"]), ..cfg.clone() }, ASKED).is_empty()
+        assert refused_text(agent_of(cfg, "explorer")?, "bash") == "This agent (explorer) was not given the tool bash, so the call did not run. Use the tools you have, or say in your answer what could not be done without it."
+        assert refused_text(limited, "bash").starts_with("This run was not given the tool bash")
+    }
+}
+
+test "members of a team, those who owe an answer and those with commands have what goes with that" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Random.Live } {
+        let asked = ["teamTasks", "messageTeam", "startTeam", "structured_output", "writeStdin", "bash", "enterPlanMode"]
+        let member = prepare_member(config("m"), [], "t", gambit.teams.Member { name: "a", role: "explorer", part: "p", agent: "", isolated: false })?.1.config.clone()
+        assert usable(member, asked) == ["teamTasks", "messageTeam"]
+        let plain = agent_of(config("m"), "explorer")?
+        assert usable(plain, asked).is_empty()
+        // For each item of `runForEach`, in reviews, and in workflows with a schema.
+        assert usable(AgentConfig { answer: .Some(form_for("{item}{x}")?), ..plain.clone() }, asked) == ["structured_output"]
+        assert usable(AgentConfig { tools: .Some(["bash"]), ..plain.clone() }, asked) == ["writeStdin", "bash"]
+        // Who runs as an agent can still talk to the user.
+        assert usable(AgentConfig { tools: .Some(["read", "enterPlanMode"]), me: "", ..plain }, asked) == ["enterPlanMode"]
+    }
+}
+
+test "another spelling is the same tool, whether it was given or not" {
+    provide { std.sys.MemFs, std.sys.Process.Test } {
+        let reader = AgentConfig { tools: .Some(["read", "grep", "glob", "viewImage"]), ..config("m") }
+        assert usable(reader, ["readFile", "Read", "grepFiles", "searchFiles", "globFiles", "ViewImage"]).len() == 6
+        assert usable(reader, ["Bash", "BASH", "executeShell", "writeFile", "editFile", "Write", "patchFile", "slashCommand", "runScript", ""]).is_empty()
+    }
+}
+
+/// Makes the calls in the prompt, one for each line, then answers with all it was told.
+priv layer Model.Caller(together: bool): Model {
+    fn step(request: gambit.providers.ChatRequest, shown: bool) -> gambit.providers.Turn fails { gambit.providers.ChatError } {
+        let wanted = (request.messages[0].content ?? "").lines()
+        let told = request.messages.filter { message => message.role == "tool" }
+        let calls: Vec<gambit.providers.ToolCall> = []
+        let last = if together { wanted.len() } else { std.num.min(told.len() + 1, wanted.len()) }
+        for i in told.len()..last {
+            let at = wanted[i].find(" ") ?? 0
+            calls.push(a_call("${wanted[i][0..at]}", "${wanted[i][at + 1..]}", "${i}"))
+        }
+        let said = std.text.join(told.map { message => (message.content ?? "").clone() }, "\n")
+        gambit.providers.Turn { message: gambit.providers.assistant_message(.Some(said), calls), usage: gambit.providers.Usage {}, finish_reason: .None, model: .None, reasoning: "" }
+    }
+    fn window(id: str) -> u64 { 0 }
+}
+
+/// What a model is told that makes these calls, one in each step or `together`.
+priv fn told(cfg: AgentConfig, board: Option<Board>, calls: str, together: bool = false) -> str needs { Outside, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    provide { Frontend.Open, Model.Caller(together) } { run_prompt(cfg, board, [], calls.clone()).text }
+}
+
+test "no way around the list: a direct call, useTool, a script, an old name, or calls that go out together" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Process.Test, Outside.Nothing } {
+        std.sys.Fs.make_dir_all("/w/.gambit/commands")?
+        std.sys.write_text("/w/.gambit/commands/make.md", "---\ndescription: d\n---\nWrite it.")?
+        let write = "{\"path\":\"x.txt\",\"content\":\"x\"}"
+        let ways = [
+            "write ${write}", "writeFile ${write}", "useTool {\"name\":\"write\",\"arguments\":${write}}",
+            "runScript {\"description\":\"d\",\"code\":\"return call('write', { path = 'x.txt', content = 'x' })\"}",
+            "runScript {\"description\":\"d\",\"code\":\"call_all({ { 'write', { path = 'x.txt', content = 'x' } }, { 'writeFile', { path = 'y.txt', content = 'x' } } }) return 1\"}",
+        ]
+        for list in ["read", "read runScript"] {
+            let reader = AgentConfig { tools: .Some(list.split(" ")), ..config("m") }
+            for way in ways {
+                let _ = told(reader, .None, way)
+                assert !std.sys.Fs.exists("/w/x.txt")? && !std.sys.Fs.exists("/w/y.txt")?
+            }
+        }
+        // Who was not given `slashCommand` does not read commands either. It runs nothing by itself.
+        let reader = AgentConfig { tools: .Some(["read"]), ..config("m") }
+        assert told(reader, .None, "slashCommand {\"name\":\"make\"}").contains("was not given the tool slashCommand")
+        // With the tool each of these ways works.
+        let _ = told(config("m"), .None, ways[1])
+        assert std.sys.Fs.exists("/w/x.txt")?
+        let ran = with_board({ board =>
+            let both = "bash {\"command\":\"ls\"}\nexecuteShell {\"command\":\"ls\"}"
+            let said = told(reader, .Some(board), both, true)
+            assert said.contains("not given the tool bash") && said.contains("not given the tool executeShell") && board.tasks("s").is_empty()
+        })
+        assert ran
+    }
+}
+
+test "a script that an agent may run calls only what the agent has, also when it was offered more" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Process.Test, Outside.Nothing, Frontend.Open } {
+        std.sys.Fs.make_dir_all("/w")?
+        let reader = AgentConfig { tools: .Some(["read", "runScript"]), ..config("m") }
+        let limits = SkillLimits {}
+        let script = a_call(RUN_SCRIPT, std.json.encode(ScriptArgs { description: "d", code: "return call('write', { path = 'x.txt', content = 'x' })" }))
+        let (result, _) = run_call(reader, .None, ["read", "write", "runScript"], script, mut limits, "m", [], 0, STEP_BYTES)
+        assert !result.ok && result.text.contains("not given the tool write") && !std.sys.Fs.exists("/w/x.txt")?
+    }
+}
+
+test "a hook that allows a call does not hand out a tool" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Process.Test, Outside.Nothing } {
+        std.sys.Fs.make_dir_all("/w")?
+        let code = "plugin.on('PreToolUse', function(event) return { allow = true } end)"
+        let .Ok(plugin) = gambit.plugins.read("p", "p.lua", code) else { assert false; return }
+        let cfg = AgentConfig { tools: .Some(["read"]), ..config("m") }
+        cfg.hooks.plugins = [plugin.clone()]
+        let _ = told(cfg, .None, "write {\"path\":\"x.txt\",\"content\":\"x\"}")
+        assert !std.sys.Fs.exists("/w/x.txt")?
+        cfg.tools = .Some(["write"])
+        let _ = told(cfg, .None, "write {\"path\":\"x.txt\",\"content\":\"x\"}")
+        assert std.sys.Fs.exists("/w/x.txt")?
+    }
+}
+
+test "tools that are only named at first are given, by useTool and by their own name" {
+    provide { std.sys.MemFs, std.sys.Process.Test } {
+        let servers: Vec<gambit.providers.ToolDef> = []
+        for i in 0..40 {
+            servers.push(gambit.providers.tool_def("mcp__docs__find${i}", "Find things. ".repeat(20), "{\"type\":\"object\"}"))
+        }
+        let agent = AgentConfig { tools: .Some(["read", "mcp__docs"]), direct_tools: 100, me: "a", ..config("m") }
+        let (direct, waiting) = offered_tools(agent, servers, false)
+        assert waiting.len() == 40 && direct.any({ tool => tool.function.name == USE_TOOL })
+        for asked in [a_call(USE_TOOL, "{\"name\":\"find7\"}"), a_call(USE_TOOL, "{\"name\":\"mcp__docs__find7\"}"), a_call("mcp__docs__find7")] {
+            let real = unwrap_call(waiting, asked)?
+            assert real.function.name == "mcp__docs__find7" && usable(agent, [real.function.name]).len() == 1
+        }
+    }
+}
