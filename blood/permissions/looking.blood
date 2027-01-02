@@ -1,14 +1,11 @@
 /// A rule for `Read` in commands. It stops what names the file, wherever that stands: nothing of the command is
-/// understood, its text is cut into pieces and compared. A program that puts the name together, or that reads a whole
-/// folder by itself, is not stopped.
+/// understood, its text is cut into pieces and compared. Besides, a few programs that print or copy whole folders are
+/// stopped when such a file is in one, see `folders.blood`. Any other program that reads a folder by itself, or puts
+/// the name together, is not.
 namespace gambit.permissions
 
-/// The files and folders that a longer command names are not looked up.
+/// The arguments of a longer command are not looked up.
 const LONG: u64 = 10_000
-/// More than this is not looked through for a file that a rule protects.
-const MAX_ENTRIES: u64 = 50_000
-/// They show nothing of the files in a folder they are given. `find` is one as long as it starts nothing.
-const ONLY_NAMES: [str; 9] = ["[", "cd", "echo", "find", "git", "ls", "mkdir", "pushd", "test"]
 
 /// A rule for `Read` as the text of commands is compared with it.
 struct NameRule {
@@ -23,6 +20,8 @@ struct NameRule {
     /// The longest part of the last that has no signs, in small letters.
     fixed: str,
 }
+
+fn is_letter(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') }
 
 /// Whether `c` can be in a piece of a command that names a file. Everything else cuts it, and bytes of other
 /// alphabets do not.
@@ -82,12 +81,10 @@ fn NameRule.is_in(rule: NameRule, text: str, pieces: Vec<str>) -> bool {
         return false
     }
     // A name with a space in it, for instance, is never one piece.
-    let is_cut = false
     for i in 0..rule.fixed.len() {
-        is_cut = is_cut || !names_files(rule.fixed.byte(i))
-    }
-    if is_cut {
-        return true
+        if !names_files(rule.fixed.byte(i)) {
+            return true
+        }
     }
     pieces.any { piece =>
         if !piece.contains(rule.fixed) {
@@ -137,82 +134,50 @@ fn pieces_of(text: str, root: str) -> Vec<str> {
     out
 }
 
-/// What the rules of one kind say about the arguments of a command that are there: a file, which can be a link, and
-/// a folder with all that is in it.
-fn argument_ruling(from: Place, rules: Vec<Rule>, command: str, base: str) -> Option<Ruling> needs { std.sys.Fs } {
-    let guard = ReadGuard.new(from, rules.map { rule => Rule { action: .Deny, ..rule.clone() } }, "read")
-    let root = gambit.paths.locate(from.root, ".").real
-    let count: u64 = 0
-    for words in simple_commands(read_command(command)) {
-        let starts_others = words.any { word => word.starts_with("-exec") || word.starts_with("-ok") }
-        let only_names = one_of(program_name(words[0]), ONLY_NAMES) && !starts_others
-        for word in words.slice(1, words.len()) {
-            let named = word[(if (try word.find("=")) is .Ok(sign) { sign + 1 } else { 0 })..].clone()
-            let at = gambit.paths.locate(base, named, from.folders())
-            if named.is_empty() || !at.refused.is_empty() {
-                continue
-            }
-            if !is_folder(at.real) {
-                if !guard.allows(at.full, at.real) && evaluate(from, rules, gambit.tools.CallFacts { tool: "read", paths: [at.full.clone()] }) is .Some(found) {
-                    return .Some(found)
-                }
-                continue
-            }
-            if only_names || !gambit.paths.contains(root, at.real) {
-                continue
-            }
-            let files = walk.Walk.new(walk.Options { hidden: true, no_ignore: true, sorted: false, ..walk.Options.new([std.path.OsPath.from_str(at.real)]) })
-            while files.next() is .Some(entry) {
-                count += 1
-                if count > MAX_ENTRIES {
-                    return .Some(Ruling { action: .Ask, rule: "${rules[0].text}: too many files in the folders that this command names" })
-                }
-                let path = entry.path.to_str() ?? continue
-                let real = if entry.kind is .Symlink { gambit.paths.locate(root, path).real } else { path.clone() }
-                if !(entry.kind is .Dir) && !guard.allows(path, real) {
-                    let said = evaluate(from, rules, gambit.tools.CallFacts { tool: "read", paths: [path.clone()] })
-                    return .Some(Ruling { action: rules[0].action, rule: if said is .Some(found) { found.rule.clone() } else { rules[0].text.clone() }, is_for_folder: true })
-                }
-            }
-        }
-    }
-    .None
-}
-
-fn is_folder(path: str) -> bool needs { std.sys.Fs } { if (try std.sys.Fs.stat(path)) is .Ok(found) { found.kind is .Dir } else { false } }
-
 /// `said`, which is what the rules say about a command, together with what they say about the files it names.
-/// What only looks at files of the folder that was opened is allowed, as it is for the tools that do the same.
 fn Judge.heed_files(judge: Judge, rules: Vec<Rule>, call: gambit.tools.CallFacts, said: Option<Ruling>) -> Option<Ruling> needs { std.sys.Fs } {
     if said is .Some(found) && found.action == Action.Deny {
         return said.clone()
     }
-    let from = place(judge)
-    let base = gambit.paths.locate(if from.start.is_empty() { from.root } else { from.start }, if call.folder.is_empty() { "." } else { call.folder }).full
-    let is_typed = call.tool == "writeStdin"
     let about: Vec<NameRule> = []
-    // Rules for all files, or that name none: what they mean for a command is not known here.
-    let is_vague = false
     for rule in rules {
         if NameRule.new(rule) is .Some(one) {
             about.push(one.clone())
-        } else if rule.action != Action.Allow && names_tool(split_rule(rule.text).0, "read") {
-            is_vague = true
         }
     }
-    if !about.is_empty() {
-        let text = bare_text("${call.folder} ${if is_typed { std.text.join(typed_texts(call), "\n") } else { call.command.clone() }}")
-        let pieces = pieces_of(text, judge.root)
-        for action in [Action.Deny, .Ask] {
-            let own = about.filter { one => one.rule.action == action }
-            let found: Option<Ruling> = if own.is_empty() { .None } else if own.find({ one => one.is_in(text, pieces) }) is .Some(one) { .Some(Ruling { action, rule: one.rule.text.clone() }) } else if is_typed || text.len() > LONG { .None } else { argument_ruling(from, own.map { one => one.rule.clone() }, call.command, base) }
-            if found is .Some(ruling) && (ruling.action == Action.Deny || said.is_none() || (said is .Some(own_said) && own_said.action == Action.Allow)) {
-                return .Some(ruling)
+    if about.is_empty() {
+        return said.clone()
+    }
+    let is_typed = call.tool == "writeStdin"
+    let commands = if is_typed || call.command.len() > LONG { [] } else { simple_commands(read_command(call.command)) }
+    let uses = uses_in(call.command, commands)
+    let words: Vec<str> = []
+    for command in commands {
+        words.append_move(command.slice(1, command.len()))
+    }
+    let text = bare_text("${call.folder} ${if is_typed { std.text.join(typed_texts(call), "\n") } else { call.command.clone() }}")
+    for one in uses {
+        // Who leaves a file out names it as well.
+        for filter in one.filters {
+            let written = std.text.lower(filter.written)
+            if filter.leaves_out && (try text.find(written)) is .Ok(at) {
+                text = "${text[0..at]} ${text[at + written.len()..]}"
+                words.retain { word => word != filter.written && !filter.written.ends_with(" ${word}") }
             }
         }
     }
-    if said.is_some() || is_typed || is_vague || call.command.len() > LONG || !surely_looks(call.command, base, if judge.folder.is_empty() { judge.root } else { judge.folder }) {
-        return said.clone()
+    let pieces = pieces_of(text, judge.root)
+    let from = place(judge)
+    let base = gambit.paths.locate(if from.start.is_empty() { from.root } else { from.start }, if call.folder.is_empty() { "." } else { call.folder }).full
+    for action in [Action.Deny, .Ask] {
+        let own = about.filter { one => one.rule.action == action }
+        if own.is_empty() {
+            continue
+        }
+        let found: Option<Ruling> = if own.find({ one => one.is_in(text, pieces) }) is .Some(one) { .Some(Ruling { action, rule: one.rule.text.clone() }) } else { look_up(from, own, uses, words, base) }
+        if found is .Some(ruling) && (ruling.action == Action.Deny || said.is_none() || (said is .Some(own_said) && own_said.action == Action.Allow)) {
+            return .Some(ruling)
+        }
     }
-    .Some(Ruling { action: .Allow, rule: "it only looks at files of the folder that was opened" })
+    said.clone()
 }
