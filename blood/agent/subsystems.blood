@@ -219,8 +219,10 @@ fn load_defs(waiting: Vec<gambit.providers.ToolDef>, window: u64 = 0) -> Vec<gam
     let known = if names.is_empty() { "" } else { " There are: ${std.text.join(names, ", ")}." }
     let listed = if others.is_empty() { "" } else { "\n\nSingle tools, by their names:\n${list_names(others)}" }
     if is_small(window) {
+        // What takes much is not named, but works.
+        let more = if held_in(waiting).len() > names.len() { " And more: ask for what you need." } else { "" }
         return [
-            def<FindToolsArgs>(FIND_TOOLS, "Load more tools by name, only what you need: it takes room.${known}${listed}"),
+            def<FindToolsArgs>(FIND_TOOLS, "Load more tools by name, only what you need: it takes room.${known}${more}${listed}"),
             def<UseToolArgs>(USE_TOOL, "Call a tool that ${FIND_TOOLS} has loaded."),
         ]
     }
@@ -353,9 +355,16 @@ fn of_server(tools: Vec<gambit.providers.ToolDef>, name: str) -> Vec<gambit.prov
     if word.is_empty() { [] } else { tools.filter { tool => std.text.lower(tool.function.name).starts_with("mcp__${word}__") } }
 }
 
+/// Those of `hidden`, for which the window has no room, that somebody asks for, or nothing.
+fn hidden_called(hidden: Vec<str>, text: str) -> str {
+    let words = words_in(text)
+    let asked = subsystems().filter { one => hidden.contains(one.name) && (has_word(one.tools, text.trim()) || words.any({ word => has_word(one.words, word) || one.name == word || one.name == "${word}s" || (one.name == "teams" && word == SWARM) })) }
+    std.text.join(asked.map { one => one.name.clone() }, " and ")
+}
+
 /// What `findTools` answers: whole subsystems by their names, those of their tools or everyday words, and
 /// single tools of servers. What servers have is always looked through as well, and named when it is not shown.
-fn load_tools(waiting: Vec<gambit.providers.ToolDef>, args: FindToolsArgs, window: u64 = 0) -> str {
+fn load_tools(waiting: Vec<gambit.providers.ToolDef>, args: FindToolsArgs, window: u64 = 0, hidden: Vec<str> = []) -> str {
     let of_servers = waiting.filter { tool => subsystem_of(tool.function.name).is_none() }
     let loads: Vec<str> = []
     let singles: Vec<gambit.providers.ToolDef> = []
@@ -376,7 +385,8 @@ fn load_tools(waiting: Vec<gambit.providers.ToolDef>, args: FindToolsArgs, windo
                 let same = of_server(of_servers, name[0..name.rfind("__") ?? 0])
                 let similar = search_tools(if same.is_empty() { of_servers } else { same }, name)
                 similar.truncate(MAX_FOUND)
-                notes.push("There is no tool \"${name}\".${if similar.is_empty() { "" } else { " Similar: ${names_of(similar)}." }}")
+                let missing = hidden_called(hidden, name)
+                notes.push("${if missing.is_empty() { "There is no tool \"${name}\"." } else { "There is no room for ${missing} in this window." }}${if similar.is_empty() { "" } else { " Similar: ${names_of(similar)}." }}")
             }
             singles.append_move(server)
             found
@@ -396,7 +406,8 @@ fn load_tools(waiting: Vec<gambit.providers.ToolDef>, args: FindToolsArgs, windo
             notes.push("There is also, by these names: ${std.text.join(named, ", ")}.")
         }
         if matches.is_empty() && named.is_empty() {
-            notes.push("Nothing matches \"${query}\".")
+            let missing = hidden_called(hidden, query)
+            notes.push(if missing.is_empty() { "Nothing matches \"${query}\"." } else { "There is no room for ${missing} in this window." })
         }
         if is_server || named.is_empty() {
             for i in 0..std.num.min(matches.len(), MAX_FOUND) {

@@ -54,7 +54,43 @@ test "LM Studio is asked where it says with what window a model is loaded" {
                 let size = mine.served_window("lmstudio:a/b")
                 (size, std.tasks.Task.join_ok(move server))
             }
-            assert size == 9_000 && asked.len() == 1 && asked[0].contains("/api/v0/models")
+            assert size == 9_000 && asked.len() == 1 && asked[0].contains("GET /api/v0/models")
+        }
+    }
+}
+
+/// Answers each request after `wait_ms`, until nothing is left to say.
+priv fn serve_slowly(listener: std.os.Fd, bodies: Vec<str>, wait_ms: u64) needs { std.sys.Net, std.sys.Clock } {
+    for body in bodies {
+        let fd = std.sys.Net.accept(listener) catch { std.sys.IoError { .. } => return }
+        let _ = read_http(fd)
+        std.sys.Clock.sleep(std.time.millis(wait_ms.to_i64()))
+        std.sys.Net.send(fd, std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n${body}")) ?? ()
+        std.sys.Net.close_quiet(move fd)
+    }
+}
+
+test "a slow server is waited for when nothing else is known, and otherwise the saved list will do" {
+    provide { crypto.Unaudited, std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Unaudited, http.tls.Live } {
+        for (id, variable) in [("custom:a", "GAMBIT_CUSTOM_BASE_URL"), ("lmstudio:a", "LMSTUDIO_BASE_URL")] {
+            let dir = std.r#test.TempDir.with_prefix("gambit-slow")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+            defer std.sys.Net.close_quiet(move listener)
+            let mine = Keys { data_dir: dir.path().clone(), variables: [(variable.clone(), "http://127.0.0.1:${std.sys.Net.local_port(listener)?}/v1")] }
+            // Another run knows only what is on the disk.
+            let next = Keys { cache: new_image_cache(), ..mine.clone() }
+            let list = "{\"data\":[{\"id\":\"a\",\"context_length\":32000,\"loaded_context_length\":32000}]}"
+            let (first, second, waited) = scope {
+                let server = fork { serve_slowly(listener, [list.clone(), list.clone(), list.clone()], 1_500) }
+                let first = mine.served_window(id)
+                let begun = std.perf.now_ns()
+                let second = next.served_window(id)
+                let waited = std.perf.now_ns() - begun
+                std.tasks.Task.cancel(move server)
+                (first, second, waited)
+            }
+            assert first == 32_000 && second == 0 && next.saved_window(id) == 32_000 && waited < 1_450_000_000
         }
     }
 }
@@ -91,6 +127,11 @@ test "a server of the user's own says its window once for some time, and is wait
         assert studio.served_window("lmstudio:b") == 0
         let silent = std.perf.now_ns()
         assert studio.window("lmstudio:b") == 7_000 && std.perf.now_ns() - silent < 1_000_000_000
+        // An answer holds for ten minutes, and that none came only for one.
+        for (age, has_answered, holds) in [(61_000u64, false, false), (50_000, false, true), (61_000, true, true), (601_000, true, false)] {
+            mine.keep_served(Served { id: "custom:c", wished: 0, at: wall_ms() - age, size: 9_000, has_answered })
+            assert mine.served_lately("custom:c").is_some() == holds
+        }
         // Others are not asked at all.
         assert mine.served_window("openai:gpt-5") == 0
     }
