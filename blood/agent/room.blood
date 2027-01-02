@@ -84,9 +84,10 @@ pub fn Board.running_lines(board: Board, session: str) -> Vec<str> {
 }
 
 const TODOS: str = "Todo list, as last set with updateTodos:\n"
+const PLAN: str = "Plan for this conversation ("
 
-/// The todo list as the last call set it, which can be in an earlier summary by now.
-fn todo_lines(messages: Vec<gambit.providers.Message>) -> str {
+/// The todo list as the last call set it, a line each. It can be in an earlier summary by now.
+fn todo_lines(messages: Vec<gambit.providers.Message>) -> Vec<str> {
     let list: Vec<gambit.tools.Todo> = []
     let is_set = false
     for message in messages {
@@ -98,13 +99,14 @@ fn todo_lines(messages: Vec<gambit.providers.Message>) -> str {
         }
     }
     if !is_set {
-        // Up to the empty line that ends it.
+        // Before the plan, which can say anything, and up to the empty line that ends it.
         let state = gambit.compaction.last_state(messages)
-        let at = state.find(TODOS) ?? return ""
+        state = state[0..state.find(PLAN) ?? state.len()].clone()
+        let at = state.find(TODOS) ?? return []
         let rest = state[at + TODOS.len()..]
-        return rest[0..rest.find("\n\n") ?? rest.len()].trim().clone()
+        return rest[0..rest.find("\n\n") ?? rest.len()].lines().filter { line => line.starts_with("[") }
     }
-    let lines: Vec<str> = list.map { todo =>
+    list.map { todo =>
         let mark = match todo.status {
             .completed => "[x]",
             .in_progress => "[~]",
@@ -112,25 +114,61 @@ fn todo_lines(messages: Vec<gambit.providers.Message>) -> str {
         }
         "${mark} ${gambit.files.one_line(todo.content)}"
     }
-    std.text.join(lines, "\n")
 }
 
-/// What a summary has to say that is not in the messages.
-fn session_state(cfg: AgentConfig, board: Option<Board>, messages: Vec<gambit.providers.Message>) -> str needs { std.sys.Fs } {
+/// A todo list in at most `most` letters. What is done goes first, and then each line gets shorter: what is open
+/// has to stay.
+fn fit_todos(lines: Vec<str>, most: u64) -> str {
+    let all = std.text.join(lines, "\n")
+    if all.len() <= most {
+        return all
+    }
+    let open = lines.filter { line => !line.starts_with("[x]") }
+    let done = lines.len() - open.len()
+    // One line can also be the count of an earlier summary.
+    let note = if done == 0 { "" } else if done == 1 { gambit.files.shorten(lines.find { line => line.starts_with("[x]") } ?? "", 60) } else { "[x] ${done} done" }
+    let room = most - std.num.min(note.len() + 1, most)
+    let count = std.num.max(open.len(), 1)
+    // Every line ends with a line feed, and an ellipsis takes three letters.
+    let share = std.num.max(room / count, 24) - 4
+    let kept: Vec<str> = []
+    let used: u64 = 0
+    for line in open {
+        let short = gambit.files.shorten(line, share)
+        if used + short.len() + 1 > room {
+            kept.push("[ ] ${open.len() - kept.len()} more")
+            break
+        }
+        used += short.len() + 1
+        kept.push(short)
+    }
+    if !note.is_empty() {
+        kept.push(note)
+    }
+    std.text.join(kept, "\n")
+}
+
+/// What a summary has to say that is not in the messages, in at most `most` letters. Each part is cut by
+/// itself, so that none takes the room of another.
+fn session_state(cfg: AgentConfig, board: Option<Board>, messages: Vec<gambit.providers.Message>, most: u64) -> str needs { std.sys.Fs } {
     let parts: Vec<str> = []
     if board is .Some(shared) && cfg.me.is_empty() {
         let running = shared.running_lines(cfg.session)
         if !running.is_empty() {
-            parts.push("Background tasks still running (do not start them again; agents report to you when they finish):\n${std.text.join(running, "\n")}")
+            parts.push(gambit.compaction.cut_middle("Background tasks still running (do not start them again; agents report to you when they finish):\n${std.text.join(running, "\n")}", most / 4))
         }
     }
     let todos = todo_lines(messages)
     if !todos.is_empty() {
-        parts.push("${TODOS}${todos}")
+        parts.push("${TODOS}${fit_todos(todos, most * 2 / 5)}")
     }
     let plan = gambit.tools.read_plan(cfg.workspace)
     if !plan.is_empty() {
-        parts.push("Plan for this conversation (${cfg.workspace.plan}):\n${plan}")
+        let used: u64 = 0
+        for part in parts {
+            used += part.len() + 2
+        }
+        parts.push(gambit.compaction.cut_middle("${PLAN}${cfg.workspace.plan}):\n${plan}", most - std.num.min(used, most)))
     }
     std.text.join(parts, "\n\n")
 }
@@ -180,7 +218,7 @@ fn summarize(
     let trouble: Option<str> = .None
     let now = cause == Cause.Asked
     let trigger = if now { "manual" } else { "auto" }
-    let done = gambit.compaction.compact(messages, limit, now, focus, session_state(cfg, board, messages), { request =>
+    let done = gambit.compaction.compact(messages, limit, now, focus, session_state(cfg, board, messages, gambit.compaction.state_room(limit)), { request =>
         let before = run_hooks(cfg, gambit.hooks.Occasion {
             event: "PreCompact", subject: trigger.clone(),
             data: [("trigger", gambit.hooks.text_value(trigger)), ("custom_instructions", gambit.hooks.text_value(focus))],

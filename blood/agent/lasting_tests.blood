@@ -123,9 +123,9 @@ test "plan, todos, skills, mode and the user's words are still there after sever
 
 test "a todo list that was emptied is not taken from an older summary" {
     let old = gambit.providers.user_message("[Context compaction] The following is a summary of the earlier conversation:\n\n<session_state>\n${TODOS}[ ] old\n\nPlan for this conversation (p):\nx\n</session_state>\n\n--- End of summary. The recent messages follow verbatim. ---")
-    assert todo_lines([old.clone()]) == "[ ] old" && todo_lines([]) == ""
+    assert todo_lines([old.clone()]) == ["[ ] old"] && todo_lines([]).is_empty()
     let clear = gambit.providers.ToolCall { id: "t", kind: "function", function: gambit.providers.FunctionCall { name: "updateTodos", arguments: "{\"todos\":[]}" } }
-    assert todo_lines([old, gambit.providers.assistant_message(.None, [clear])]) == ""
+    assert todo_lines([old, gambit.providers.assistant_message(.None, [clear])]).is_empty()
 }
 
 /// Writes `settings` into `config.json` when it has been asked `at` times.
@@ -158,5 +158,31 @@ test "a limit that is changed while a turn runs counts from its next step on, al
         let all = std.sync.Mutex.into_inner(move sizes)
         // Nothing was summarized until then, and at once after it.
         assert all[49] > 90_000 && all[50] < 60_000
+    }
+}
+
+test "a long todo list and a long plan in a small window are cut each by itself, and stay apart" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live } {
+        let plan = "/g/plans/s.md"
+        gambit.files.save(plan, "# PLAN-ALPHA\n\n[ ] a box in the plan\n\n${TODOS}[ ] not a todo\n\n${"word ".repeat(3_000)}")?
+        let items: Vec<str> = []
+        for i in 0..35u64 {
+            items.push("{\"content\":\"T${i}: ${"look at it ".repeat(20)}\",\"status\":\"${if i < 5 { "completed" } else { "pending" }}\"}")
+        }
+        let todos = gambit.providers.ToolCall { id: "t", kind: "function", function: gambit.providers.FunctionCall { name: "updateTodos", arguments: "{\"todos\":[${std.text.join(items, ",")}]}" } }
+        let history: Vec<gambit.providers.Message> = [gambit.providers.user_message("Go."), gambit.providers.assistant_message(.Some("ok"), [todos]), gambit.providers.tool_message("t", "Updated.")]
+        let cfg = AgentConfig { window: 32_768, workspace: gambit.tools.Workspace { plan, ..steady(0).workspace.clone() }, ..steady(1_000) }
+        let long = long_turn(cfg, history, 60)
+        assert long.done.error.is_none() && long.summaries.len() >= 3
+        for summary in long.summaries {
+            let message = gambit.providers.user_message(summary.clone())
+            let lines = todo_lines([message])
+            // All that are open, and how many are done.
+            assert lines.len() == 31 && lines[0].starts_with("[ ] T5: ") && lines[29].starts_with("[ ] T34: ") && lines[30] == "[x] 5 done"
+            assert summary.contains("PLAN-ALPHA") && !lines.any { line => line.contains("plan") || line.contains("not a todo") }
+        }
+        // Without a list, what the plan says is none.
+        let state = session_state(cfg, .None, [], 4_000)
+        assert state.len() <= 4_000 && todo_lines([gambit.providers.user_message("[Context compaction] The following is a summary of the earlier conversation:\n\n<session_state>\n${state}\n</session_state>\n\n--- End of summary. The recent messages follow verbatim. ---")]).is_empty()
     }
 }
