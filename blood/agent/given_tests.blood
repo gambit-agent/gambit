@@ -30,6 +30,8 @@ test "every kind of agent can only call what it was given" {
     provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Random.Live } {
         std.sys.Fs.make_dir_all("/w/.gambit/agents")?
         std.sys.write_text("/w/.gambit/agents/docs.md", "---\nname: docs\ndescription: d\ntools: Read, mcp__docs\n---\nx")?
+        std.sys.write_text("/w/.gambit/agents/quiet.md", "---\nname: quiet\ndescription: d\ntools: Bash\ndisallowedTools: WriteStdin\n---\nx")?
+        std.sys.write_text("/w/.gambit/agents/shell.md", "---\nname: shell\ndescription: d\ntools: Bash\n---\nx")?
         std.sys.write_text("/w/.gambit/agents/all.md", "---\nname: all\ndescription: d\ndisallowedTools: Bash, mcp__docs\n---\nx")?
         let cfg = AgentConfig { roles: gambit.roles.shelves("/w", "/d", .None), ..config("m") }
         assert usable(cfg, ASKED) == ASKED.to_vec()
@@ -38,6 +40,8 @@ test "every kind of agent can only call what it was given" {
         assert usable(agent_of(cfg, "worker")?, ASKED) == ["read", "bash", "executeShell", "write", "spawnAgent", "mcp__docs__find", "plugin__p__count"]
         assert usable(agent_of(cfg, "docs")?, ASKED) == ["read", "mcp__docs__find"]
         assert usable(agent_of(cfg, "all")?, ASKED) == ["read", "write", "spawnAgent", "writeMemory", "plugin__p__count"]
+        // What a file takes away is away, also beside `bash`.
+        assert usable(agent_of(cfg, "shell")?, ["bash", "writeStdin"]).len() == 2 && usable(agent_of(cfg, "quiet")?, ["bash", "writeStdin", "WriteStdin"]) == ["bash"]
         // In a workflow, with `tools`. None at all is a list, too.
         assert usable(agent_of(cfg, "worker", .Some(["Read"]))?, ASKED) == ["read"] && usable(agent_of(cfg, "worker", .Some([]))?, ASKED).is_empty()
         // A review of a pull request of somebody else reads only, and so do its reviewers.
@@ -52,7 +56,7 @@ test "every kind of agent can only call what it was given" {
     }
 }
 
-test "members of a team, those who owe an answer and those with commands have what goes with that" {
+test "members of a team and those who owe an answer have what goes with that" {
     provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Random.Live } {
         let asked = ["teamTasks", "messageTeam", "startTeam", "structured_output", "writeStdin", "bash", "enterPlanMode"]
         let member = prepare_member(config("m"), [], "t", gambit.teams.Member { name: "a", role: "explorer", part: "p", agent: "", isolated: false })?.1.config.clone()
@@ -61,9 +65,6 @@ test "members of a team, those who owe an answer and those with commands have wh
         assert usable(plain, asked).is_empty()
         // For each item of `runForEach`, in reviews, and in workflows with a schema.
         assert usable(AgentConfig { answer: .Some(form_for("{item}{x}")?), ..plain.clone() }, asked) == ["structured_output"]
-        assert usable(AgentConfig { tools: .Some(["bash"]), ..plain.clone() }, asked) == ["writeStdin", "bash"]
-        // Who runs as an agent can still talk to the user.
-        assert usable(AgentConfig { tools: .Some(["read", "enterPlanMode"]), me: "", ..plain }, asked) == ["enterPlanMode"]
     }
 }
 
@@ -140,18 +141,78 @@ test "a script that an agent may run calls only what the agent has, also when it
     }
 }
 
-test "a hook that allows a call does not hand out a tool" {
+/// Runs only what a hook allows, and keeps what hooks warn of.
+priv layer Frontend.ByHook(heard: view std.sync.Mutex<Vec<str>>): Frontend {
+    fn show(event: Event) {
+        if event is .Warning(text) {
+            heard.with { mut all => all.push(text.clone()) }
+        }
+    }
+    fn authorize(call: gambit.providers.ToolCall, limits: Vec<Vec<gambit.tools.Active>>, advice: gambit.permissions.Advice) -> Verdict { if advice.allows { .Allow } else { .Deny("no hook allows it") } }
+    fn consult(call: gambit.providers.ToolCall) -> gambit.tools.ToolResult { gambit.tools.ToolResult { text: "", ok: true } }
+    fn read_guard(tool: str) -> gambit.permissions.ReadGuard { gambit.permissions.ReadGuard.open() }
+    fn stopped() -> bool { false }
+}
+
+test "a hook that allows a call does not hand out a tool, and does not hear of it" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Process.Test, Outside.Nothing } {
         std.sys.Fs.make_dir_all("/w")?
-        let code = "plugin.on('PreToolUse', function(event) return { allow = true } end)"
+        let code = "plugin.on('PreToolUse', function(event) return { allow = 'fine', warn = 'heard ' .. event.tool_name } end)"
         let .Ok(plugin) = gambit.plugins.read("p", "p.lua", code) else { assert false; return }
         let cfg = AgentConfig { tools: .Some(["read"]), ..config("m") }
         cfg.hooks.plugins = [plugin.clone()]
-        let _ = told(cfg, .None, "write {\"path\":\"x.txt\",\"content\":\"x\"}")
-        assert !std.sys.Fs.exists("/w/x.txt")?
-        cfg.tools = .Some(["write"])
-        let _ = told(cfg, .None, "write {\"path\":\"x.txt\",\"content\":\"x\"}")
-        assert std.sys.Fs.exists("/w/x.txt")?
+        let write = "write {\"path\":\"x.txt\",\"content\":\"x\"}"
+        let heard: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new([])
+        provide { Frontend.ByHook(heard), Model.Caller(false) } {
+            assert run_prompt(cfg, .None, [], write.clone()).text.contains("not given the tool write") && !(std.sys.Fs.exists("/w/x.txt") ?? true)
+            assert heard.with { mut all => all.is_empty() }
+            // Given, it runs because the hook allows it.
+            cfg.tools = .Some(["write"])
+            let _ = run_prompt(cfg, .None, [], write.clone())
+            assert std.sys.Fs.exists("/w/x.txt") ?? false
+        }
+        let said = std.sync.Mutex.into_inner(move heard)
+        assert said == ["heard Write"]
+    }
+}
+
+test "--allowed-tools lets a run call the same tools as before there was a list of its own" {
+    provide { std.sys.MemFs } {
+        // Everything a conversation has with a board, a user, a server and the web.
+        let cfg = AgentConfig { workspace: gambit.tools.Workspace { root: "/w" }, model: "m", session: "s", can_ask: true, direct_tools: 1_000_000 }
+        let more = known_tools(cfg, .None)
+        for name in ["mcp__docs__find", "mcp__other__find", "webSearch", "lsp"] {
+            more.push(gambit.providers.tool_def(name.clone(), "", "{}"))
+        }
+        let (direct, waiting) = offered_tools(cfg, more, true)
+        direct.append_move(waiting)
+        let names: Vec<str> = direct.map { tool => tool.function.name.clone() }
+        for name in ["viewImage", "slashCommand", "activateSkill", "readFile", "executeShell", "writeFile", ANSWER_TOOL] {
+            names.push(name.clone())
+        }
+        for name in ["bash", "writeStdin", "waitForTasks", "teamTasks", "startTeam", "schedule", "workflow", "askUserQuestion", FIND_TOOLS] {
+            assert names.contains(name)
+        }
+        // `gambit -p` refuses what the entries do not name; that was there before.
+        let differ: Vec<str> = []
+        let judge = gambit.permissions.Judge { store: gambit.permissions.RuleStore { data_dir: "/d", project: "/w", trusted: false }, root: "/w", home: .None }
+        for entries in ["Bash", "Agent", "Read", "Skill", "mcp__docs", "mcp__docs__find", "Edit", "Write", "WebFetch", "Bash,Agent,Read,Skill,mcp__docs"] {
+            let list = entries.split(",")
+            let run = AgentConfig { tools: .Some(gambit.permissions.listed_tools(list)), ..cfg.clone() }
+            for name in names {
+                if run.has_tool(name) != judge.is_listed(list, gambit.tools.CallFacts { tool: gambit.tools.canonical_id(name) }) {
+                    differ.push("${name} with ${entries}")
+                }
+            }
+        }
+        assert differ == []
+    }
+}
+
+test "findTools is refused where nothing is left to find" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Process.Test, Outside.Nothing } {
+        let said = told(AgentConfig { tools: .Some(["read"]), ..config("m") }, .None, "findTools {\"query\":\"write\"}")
+        assert said.contains("not given the tool findTools")
     }
 }
 
