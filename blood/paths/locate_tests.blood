@@ -257,3 +257,31 @@ test "a decision looks at each folder once, and the next one sees what has chang
         provide { std.sys.Fs.Once } { assert std.sys.Fs.stat("/w/a.md")?.kind is .Symlink && std.sys.Fs.resolve("/w/a.md")? == "/w" }
     }
 }
+
+/// What `.env` in `C:/w` or `//srv/share/app` links to, and whether it may be read. `local` there is a link to a folder
+/// of this computer, and `remote` one to another.
+const LINKS: [(str, str, bool); 32] = [
+    ("C:/w", "near", true), ("C:/w", "sub/near", true), ("C:/w", "../out/near", true), ("C:/w", "/out/near", true), ("C:/w", "\\out\\near", true), ("C:/w", "C:/out/near", true), ("C:/w", "\\\\?\\C:\\out\\near", true), ("C:/w", "local/near", true),
+    ("C:/w", "gone", true), ("C:/w", "sub/back", true), ("C:/w", "sub/far", false), ("C:/w", ".env", false), ("C:/w", "console", true), ("C:/w", "//192.0.2.11/share/.env", false), ("C:/w", "\\\\192.0.2.11\\share\\.env", false), ("C:/w", "\\\\?\\UNC\\192.0.2.11\\share\\.env", false), ("C:/w", "\\\\.\\pipe\\x", false),
+    ("C:/w", "remote/.env", false), ("C:/w", "local/../remote/.env", false), ("C:/w", "C:/w/local/../remote/.env", false), ("C:/w", "sub/../near", false), ("C:/w", "C:near", false), ("C:/w", "CON", false), ("C:/w", "sub/nul", false), ("C:/w", "com1", false),
+    ("C:/w", "con.", false), ("C:/w", "near:x", false), ("//srv/share/app", "//srv/share/app/near", true), ("//srv/share/app", "//SRV/Share/App/near", true), ("//srv/share/app", "near", true), ("//srv/share/app", "//srv/share/other/near", false), ("//srv/share/app", "//192.0.2.11/share/.env", false),
+]
+
+test "a link of a project is followed only where its target says plainly that it stays" {
+    for (root, target, may_read) in LINKS {
+        provide { std.sys.MemFs } {
+            for path in ["C:/w/near", "C:/w/sub/near", "C:/out/near", "//srv/share/app/near", "//srv/share/other/near", "//192.0.2.11/share/.env"] {
+                put(path)?
+            }
+            std.sys.Fs.symlink("C:/out", "C:/w/local")?
+            std.sys.Fs.symlink("//192.0.2.11/share", "C:/w/remote")?
+            std.sys.Fs.symlink("../near", "C:/w/sub/back")?
+            std.sys.Fs.symlink("../remote/.env", "C:/w/sub/far")?
+            std.sys.Fs.symlink(target, "${root}/.env")?
+            let why = locate_in(.Windows, root, ".env", []).refused
+            // Files in memory have no number by which two names of one could be told.
+            let is_fine = why.is_empty() || why == "leads to another place than its links say"
+            assert "${target} ${is_fine}" == "${target} ${may_read}"
+        }
+    }
+}
