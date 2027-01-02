@@ -30,6 +30,8 @@ pub struct Saving {
 struct Room {
     /// Tokens the model takes in; 0 until known.
     window: u64,
+    /// What `config.json` said about it when it was looked up.
+    wished: u64 = 0,
     /// Tokens of the system prompt and the tools.
     overhead: u64,
     last: Option<u64> = .None,
@@ -207,20 +209,28 @@ enum Cause {
 @derive(std.Eq, std.Show)
 pub struct CompactReach {
     pub rules: gambit.config.CompactRules,
-    /// What the model takes in, or less once it has turned down a request.
+    /// What the user set for the model, or else what is said about it.
+    pub said: u64,
+    /// The same, or less once the model has turned down a request.
     pub window: u64,
     pub limit: u64,
 }
 
-/// What counts for `model` now, whose window is said to be `window`. Whoever shows or uses the limit asks here.
-/// The file is read again each time, so that a change counts from the next step on. One that is being written
-/// just now changes nothing.
-pub fn AgentConfig.reach(cfg: AgentConfig, model: str, window: u64) -> CompactReach needs { std.sys.Fs } {
+/// What `config.json` says about windows and summaries. It is read again each time, so that a change counts from
+/// the next step on. A file that is being written just now changes nothing.
+fn AgentConfig.rules(cfg: AgentConfig) -> gambit.config.CompactRules needs { std.sys.Fs } {
     let now: Option<gambit.config.CompactRules> = if cfg.data_dir.is_empty() { .None } else { gambit.config.compact_rules(cfg.data_dir) }
-    let rules = now ?? cfg.compact.clone()
-    let real = cfg.keys.proven_window(model, window)
+    now ?? cfg.compact.clone()
+}
+
+/// What counts for `model` now, whose window its list says to be `window`, and `most` at most where that is
+/// known. Whoever shows the window or the limit asks here.
+pub fn AgentConfig.reach(cfg: AgentConfig, model: str, window: u64, most: u64 = 0) -> CompactReach needs { std.sys.Fs } {
+    let rules = cfg.rules()
+    let said = rules.window_of(model, window, most)
+    let real = cfg.keys.proven_window(model, said)
     let limit = rules.of(model).limit(real)
-    CompactReach { rules, window: real, limit }
+    CompactReach { rules, said, window: real, limit }
 }
 
 /// Replaces older messages with a summary and tells the front end.
@@ -297,18 +307,32 @@ fn Room.counted(room: Room, step: u64, reported: u64) -> u64 {
 /// The window for one step, settled before the messages are fitted and sent. It is looked up when
 /// the model is a local one, which is told the window in every request, or once a conversation
 /// could fill a small one. `size` is the larger of the estimate and what the provider counted.
-fn Room.settle_window(mut room: Room, cfg: AgentConfig, model: str, size: u64) -> u64 needs { Model } {
+fn Room.settle_window(mut room: Room, cfg: AgentConfig, model: str, size: u64) -> u64 needs { Frontend, Model, std.sys.Fs } {
+    let set = cfg.set_window(model)
+    if set > 0 {
+        return set
+    }
     let is_usual = model == cfg.model
+    // Of a changed wish, its server has to say how much counts.
+    let wished = cfg.rules().window(model)
     let known = if is_usual { room.window } else { 0 }
-    if known > 0 {
+    if known > 0 && wished == room.wished {
         return known
     }
     if size < ASK_ABOVE && gambit.providers.model_name(model).provider != gambit.providers.Provider.Ollama {
         return 0
     }
-    let found = window_of(model)
+    let found = Model.window(model)
+    if found == 0 {
+        found = DEFAULT_WINDOW
+        // An agent's words are read by nobody, and its conversation may use the same model.
+        if cfg.me.is_empty() && cfg.keys.proven_window(model, 0) == 0 && cfg.keys.first_assumed(model) {
+            Frontend.show(Event.Notice { text: "Nothing says how many tokens ${model} takes in, so Gambit assumes ${gambit.config.short_tokens(DEFAULT_WINDOW)}. If it is another number, ${cfg.rules().window_hint(model)} (usually in ~/.gambit)." })
+        }
+    }
     if is_usual {
         room.window = found
+        room.wished = wished
     }
     found
 }
@@ -334,7 +358,7 @@ fn Room.fit(
     if room.given_up || window == 0 {
         return messages
     }
-    let wanted = cfg.reach(model, window).limit
+    let wanted = cfg.rules().of(model).limit(window)
     // What is usual holds when what is wanted does not work, and says from when on room gets scarce.
     let most = std.num.max(wanted, gambit.config.usual_compact_at().limit(window))
     let limit = if room.is_only_window { most } else { wanted }
@@ -418,7 +442,7 @@ pub fn compact_now(cfg: AgentConfig, board: Option<Board>, move messages: Vec<ga
 } {
     let usage = gambit.providers.Usage {}
     let window = cfg.window_for(cfg.model)
-    let limit = cfg.reach(cfg.model, window).limit
+    let limit = cfg.rules().of(cfg.model).limit(window)
     let left = std.num.max(limit / 4, limit - std.num.min(request_overhead(cfg), limit))
     let room = Room { window, overhead: request_overhead(cfg) }
     if board is .Some(shared) {

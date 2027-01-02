@@ -98,12 +98,17 @@ pub fn read_compact_at(text: str) -> Result<CompactAt, str> {
     .Ok(.Tokens { count: tokens })
 }
 
-/// What `config.json` says for all models and for single ones, and what in it cannot be used.
+/// What `config.json` says about summaries and windows, for all models and for single ones, and what in it cannot be used.
 @derive(std.Eq, std.Show)
 pub struct CompactRules {
     pub all: Option<CompactAt> = .None,
     /// By the id that `/model` shows.
     pub models: Vec<(str, CompactAt)> = [],
+    /// See `CompactRules.window`.
+    pub windows: Vec<(str, u64)> = [],
+    /// The ids of all entries in `models`, and whether there is `models` at all.
+    pub ids: Vec<str> = [],
+    pub has_models: bool = false,
     pub problems: Vec<str> = [],
 }
 
@@ -126,7 +131,7 @@ fn read_rule(value: std.json.Value, place: str, mut problems: Vec<str>) -> Optio
     }
 }
 
-/// Reads the rules from the text of `config.json`: `compactAt`, and `compactAt` in the entries of `models`. What
+/// Reads the rules from the text of `config.json`: `compactAt`, and `compactAt` and `contextWindow` in the entries of `models`. What
 /// is wrong there is noted and costs nothing else. `.None` when the text is no settings.
 pub fn compact_rules_in(text: str) -> Option<CompactRules> {
     let settings = std.json.Value.parse(text) ?? return .None
@@ -137,10 +142,15 @@ pub fn compact_rules_in(text: str) -> Option<CompactRules> {
     if settings.get_view("compactAt") is .Some(value) {
         rules.all = read_rule(value, "`compactAt`", mut rules.problems)
     }
+    rules.has_models = settings.get_view("models").is_some()
     if settings.get_view("models") is .Some(models) && models.to_owned() is .Object { keys, values } {
         for i in 0..keys.len() {
+            rules.ids.push(keys.get(i).clone())
             if values.get(i).get_view("compactAt") is .Some(value) && read_rule(value, "`models.${keys.get(i)}.compactAt`", mut rules.problems) is .Some(rule) {
                 rules.models.push((keys.get(i).clone(), rule))
+            }
+            if values.get(i).get_view("contextWindow") is .Some(value) && read_window(value, "`models.${keys.get(i)}.contextWindow`", mut rules.problems) is .Some(size) {
+                rules.windows.push((keys.get(i).clone(), size))
             }
         }
     }
@@ -153,14 +163,45 @@ pub fn compact_rules(gambit_dir: str) -> Option<CompactRules> needs { std.sys.Fs
 /// What counts for a model.
 pub fn CompactRules.of(rules: CompactRules, model: str) -> CompactAt { rules.own(model) ?? (rules.all ?? usual_compact_at()) }
 
-/// What was set for this model alone.
-pub fn CompactRules.own(rules: CompactRules, model: str) -> Option<CompactAt> {
-    for (id, rule) in rules.models {
-        if id == model {
-            return .Some(rule)
+/// The ids an entry of `models` can have to count for `model`, the exact one first: `m` and `m:latest` of Ollama are
+/// one model, and endings of OpenRouter that only say how a host is found make no other. The same as in
+/// `gambit.providers.find_listed`, which a package that may not use the network cannot call; a test in
+/// `gambit.accounts` keeps both alike.
+pub fn names_of(model: str) -> Vec<str> {
+    let names: Vec<str> = [model.clone()]
+    let parts: Vec<str> = model.split(":").map { part => part.clone() }
+    if model.starts_with("ollama:") {
+        let has_tag = parts.len() > 2 && !parts[parts.len() - 1].contains("/")
+        if !has_tag {
+            names.push("${model}:latest")
+        } else if model.ends_with(":latest") {
+            names.push(model[0..model.len() - ":latest".len()].clone())
+        }
+    } else if parts[0].contains("/") && !model.starts_with("codex/") && !model.starts_with("openai-codex/") {
+        let plain = std.text.join(parts.filter { part => part != "nitro" && part != "floor" && part != "exacto" && part != "online" }, ":")
+        if plain != model {
+            names.push(plain)
+        }
+    }
+    names
+}
+
+/// The entry that counts for a model, with its id.
+fn entry_for<T: std.Clone>(entries: Vec<(str, T)>, model: str) -> Option<(str, T)> {
+    for name in names_of(model) {
+        for (id, value) in entries {
+            if id == name {
+                return .Some((id.clone(), value.clone()))
+            }
         }
     }
     .None
+}
+
+/// What was set for this model alone.
+pub fn CompactRules.own(rules: CompactRules, model: str) -> Option<CompactAt> {
+    let .Some((_, rule)) = entry_for<CompactAt>(rules.models, model) else { return .None }
+    .Some(rule)
 }
 
 /// What it comes to in a window of `window` tokens, and why, for the user.
@@ -168,9 +209,10 @@ pub fn CompactRules.explain(rules: CompactRules, model: str, window: u64) -> str
     let rule = rules.of(model)
     let limit = rule.limit(window)
     let share = if rule is .Share(_) { "${rule.text()} of the window" } else { rule.text() }
-    let source = if rules.own(model).is_some() { "`models.${model}.compactAt` in config.json" } else if rules.all.is_some() { "`compactAt` in config.json" } else { "the usual value" }
+    let source = if entry_for<CompactAt>(rules.models, model) is .Some((id, _)) { "`models.${id}.compactAt` in config.json" } else if rules.all.is_some() { "`compactAt` in config.json" } else { "the usual value" }
     let wanted = rule.wanted(window)
-    let bound = if wanted > limit { ", which is more than fits into this window with an answer" } else if wanted < limit { ", which is raised because less would mean summarizing all the time" } else { "" }
+    // In a small window the usual share and the most that fits are the same, but for the rounding.
+    let bound = if wanted > limit { ", which is more than fits into this window with an answer" } else if wanted + 1 < limit { ", which is raised because less would mean summarizing all the time" } else { "" }
     let wrong = rules.problems.map { problem => " ${problem}" }
     "Older messages are summarized from ${short_tokens(limit)} tokens on: ${share} (${source})${bound}.${std.text.join(wrong, "")}"
 }

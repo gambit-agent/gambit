@@ -118,6 +118,10 @@ const checks = {
     assert.match(all.say(".totals"), /\$3\.00.*2 requests have no known price/)
     assert.match(all.say(".all"), /one.*unknown/)
   },
+  "a page that is too large all the same says so"() {
+    assert.match(open(ask("a", ["one"], { input: 1 }), [], { too_large: 31e6 }).say(".notices"), /This page has 31\.0 MB, which is more than it should have/)
+    assert.doesNotMatch(open(ask("a", ["one"], { input: 1 }), [], { too_large: 0 }).say(".notices"), /more than it should/)
+  },
   "undone turns and failed tries are not passed over"() {
     const { look, say } = open([...ask("a", ["one"], { input: 1000, more: { "gambit.source": "saved", "gambit.numbers": "unsure", "gambit.note": "It may belong to a turn that was undone." } })], [], { source: "saved" })
     assert.match(say(".notices"), /tries that failed/)

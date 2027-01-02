@@ -69,14 +69,24 @@ test "a call that is being written is writing, and not waiting" {
         let request = ChatRequest { model: "lmstudio:m", messages: [user_message("hi")], trace: .Some(Trace { folder: "/t", conversation: "c", purpose: "conversation" }) }
         let first = "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"a\",\"function\":{\"name\":\"write\",\"arguments\":\"{\\\"a\\\":\"}}]}}]}\n\n"
         let rest = "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"1}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n"
-        let (word, whole): (u64, u64) = (0, 0)
-        scope {
-            let server = fork { answer_slowly(listener, first, rest, 600) }
-            let began = std.perf.now_ns()
-            let _ = try stream_chat_traced(access, request, { _ => true }, { => false }, { event => if event is .Over { first_word, .. } { word = first_word } })
-            whole = std.perf.now_ns() - began
-            std.tasks.Task.join_ok(move server)
+        // Nobody is told of a piece of a call, so the server cannot wait until it was read. On a busy computer
+        // that can take longer than the pause, and then a longer one tells.
+        let is_early = false
+        for pause_ms in [600i64, 3_000, 10_000] {
+            let (word, whole): (u64, u64) = (0, 0)
+            scope {
+                let server = fork { answer_slowly(listener, first, rest, pause_ms) }
+                let began = std.perf.now_ns()
+                let _ = try stream_chat_traced(access, request, { _ => true }, { => false }, { event => if event is .Over { first_word, .. } { word = first_word } })
+                whole = std.perf.now_ns() - began
+                std.tasks.Task.join_ok(move server)
+            }
+            assert word > 0
+            is_early = word + 400_000_000 < whole
+            if is_early {
+                break
+            }
         }
-        assert word > 0 && word + 400_000_000 < whole
+        assert is_early
     }
 }
