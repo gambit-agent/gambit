@@ -122,11 +122,14 @@ pub struct Place {
     /// Where paths in a call start, when that is not `root`.
     pub start: str = "",
     pub home: Option<str>,
+    /// Where skills are installed. A rule that stops something holds for the folder that one is a link to.
+    pub shelves: Vec<gambit.skills.Shelf> = [],
 }
 
-/// Only Linux tells `.ENV` from `.env`.
-fn parse_glob(text: str) -> walk.Glob {
-    if std.os.target() is .Linux { walk.Glob.parse(text) } else { walk.Glob.parse_case_insensitive(text) }
+/// Linux tells `.ENV` from `.env`, but not on every disk: those of Windows do not. So a rule that `stops` something
+/// does not go by that.
+fn parse_glob(text: str, stops: bool) -> walk.Glob {
+    if std.os.target() is .Linux && !stops { walk.Glob.parse(text) } else { walk.Glob.parse_case_insensitive(text) }
 }
 
 /// A path rule, ready to compare many files with it.
@@ -138,9 +141,9 @@ struct PathRule {
 }
 
 /// A pattern without a slash matches the name in any folder, as in a `.gitignore`. Others start at
-/// the project, at `~/` or at the root of the disk. A folder covers what is in it. With `is_anywhere` a pattern
-/// that begins with `**/` holds outside of the project, too.
-fn PathRule.new(home: Option<str>, pattern: str, is_anywhere: bool = false) -> Option<PathRule> {
+/// the project, at `~/` or at the root of the disk. A folder covers what is in it. In a rule that `stops`
+/// something, a pattern that begins with `**/` holds outside of the project, too.
+fn PathRule.new(home: Option<str>, pattern: str, stops: bool = false) -> Option<PathRule> {
     if pattern.trim().is_empty() {
         return .None
     }
@@ -163,7 +166,7 @@ fn PathRule.new(home: Option<str>, pattern: str, is_anywhere: bool = false) -> O
     let is_anchored = is_absolute || written[0..written.len() - 1].contains("/")
     // A leading slash ties a glob to where the path starts.
     let glob = if is_anchored { if base.starts_with("/") { base.clone() } else { "/${base}" } } else { "**/${base}" }
-    .Some(PathRule { itself: parse_glob(glob), inside_it: parse_glob("${glob}/**"), is_absolute, is_anchored: is_anchored && !(is_anywhere && written.starts_with("**/")) })
+    .Some(PathRule { itself: parse_glob(glob, stops), inside_it: parse_glob("${glob}/**", stops), is_absolute, is_anchored: is_anchored && !(stops && written.starts_with("**/")) })
 }
 
 /// All that a pattern can mean. One that allows means what a call would mean by it. One that denies or asks
@@ -291,10 +294,21 @@ fn names_of(place: Place, target: str) -> Names needs { std.sys.Fs } {
     for folder in place.beyond {
         names.beyond.append_move(names_from(folder, at))
     }
+    // Nothing in the project is a skill that is installed as a link.
+    if !place.shelves.is_empty() && !gambit.paths.contains(place.root, at.real) {
+        for name in names_on_shelf(gambit.skills.linked_folders(place.shelves), at.real) {
+            names.beyond.push(FileName.new(place.root, name))
+        }
+    }
     if !place.start.is_empty() {
         names.usual = .Some(names_from(place.root, gambit.paths.locate(place.root, target, place.folders())))
     }
     names
+}
+
+/// The names of a file in the skills that are links to the folder it is in.
+fn names_on_shelf(linked: Vec<(str, str)>, real: str) -> Vec<str> {
+    linked.filter({ one => gambit.paths.contains(one.1, real) }).map { one => gambit.paths.join(one.0, gambit.paths.display(one.1, real)) }
 }
 
 /// The folders the user works in; see `gambit.paths.locate`.
@@ -308,8 +322,9 @@ fn Place.folders(place: Place) -> Vec<str> {
 }
 
 /// Whether a path rule covers a file. `stops` tells rules that deny or ask from those that allow.
-fn is_named(place: Place, pattern: str, names: Names, stops: bool) -> bool needs { std.sys.Fs } {
-    let rules = PathRule.all(place, pattern, stops)
+fn is_named(place: Place, pattern: str, names: Names, stops: bool) -> bool needs { std.sys.Fs } { are_named(PathRule.all(place, pattern, stops), names, stops) }
+
+fn are_named(rules: Vec<PathRule>, names: Names, stops: bool) -> bool {
     let is_near = names.own.any({ file => rules.any { rule => rule.matches(file) } })
     let is_far = names.beyond.any({ file => rules.any { rule => rule.matches(file) } })
     if stops {
@@ -352,8 +367,9 @@ fn rule_names(place: Place, rule: Rule, call: gambit.tools.CallFacts, files: Vec
     if !call.roles.is_empty() {
         return if stops { call.roles.contains(argument) } else { !call.roles.any({ role => role != argument }) }
     }
+    let rules = if files.is_empty() { [] } else { PathRule.all(place, argument, stops) }
     for names in files {
-        if is_named(place, argument, names, stops) == stops {
+        if are_named(rules, names, stops) == stops {
             return stops
         }
     }
@@ -459,6 +475,8 @@ pub struct ReadGuard {
     /// Folders that rules are measured from, as written and after following links.
     roots: Vec<(str, str)> = [],
     denied: Vec<PathRule> = [],
+    /// Skills that are links, and where each really is.
+    linked: Vec<(str, str)> = [],
     is_shut: bool = false,
 }
 
@@ -477,7 +495,7 @@ fn ReadGuard.new(place: Place, rules: Vec<Rule>, tool: str) -> ReadGuard needs {
             denied.append_move(PathRule.all(place, pattern, true))
         }
     }
-    let guard = ReadGuard { start: if place.start.is_empty() { place.root.clone() } else { place.start.clone() }, denied }
+    let guard = ReadGuard { start: if place.start.is_empty() { place.root.clone() } else { place.start.clone() }, denied, linked: if denied.is_empty() { [] } else { gambit.skills.linked_folders(place.shelves) } }
     if !guard.denied.is_empty() {
         let folders = place.beyond.clone()
         folders.push(place.root.clone())
@@ -499,6 +517,9 @@ pub fn ReadGuard.allows(guard: ReadGuard, name: str, real: str) -> bool {
     for (root, real_root) in guard.roots {
         names.push(FileName.new(root, full))
         names.push(FileName.new(real_root, real))
+    }
+    for other in names_on_shelf(guard.linked, real) {
+        names.push(FileName.new(guard.start, other))
     }
     !guard.denied.any { rule => names.any { file => rule.matches(file) } }
 }
