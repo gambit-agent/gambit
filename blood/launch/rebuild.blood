@@ -24,6 +24,8 @@ struct Found {
     step: u64 = 0,
     is_sure: bool = true,
     has_said: bool = false,
+    /// The step that its calls were made in, as it was saved, or 0.
+    tool_step: u64 = 0,
 }
 
 /// Nanoseconds since 1970, or 0.
@@ -129,6 +131,8 @@ struct Weaver {
     epoch: u64 = 0,
     /// The messages of each epoch.
     shown: Vec<Vec<str>> = [[]],
+    /// The thinking in each of `messages` that is shown with it, and its tokens.
+    thoughts: Vec<(str, u64)> = [],
     /// The request whose answer is being read.
     is_open: bool = false,
     last: i64 = 0,
@@ -153,6 +157,7 @@ fn Weaver.close(mut w: Weaver, mut pages: gambit.trace.Pages) {
         }
     }
     for i in 0..made.len() {
+        w.thoughts.push(if i == 0 { (thinking.clone(), thought) } else { ("", 0) })
         w.shown[w.epoch].push(pages.message(if i == 0 { message_json(made[i], thinking, thought) } else { message_json(made[i]) }))
     }
     w.messages.append_move(made)
@@ -183,10 +188,12 @@ fn Weaver.take(mut w: Weaver, mut pages: gambit.trace.Pages, record: gambit.sess
     let at = moment_of(record.timestamp)
     if is_answer(record) {
         let is_tool = record.role == "tool"
+        let tool_step = if record.metadata is .Some(data) { data.toolStep ?? 0 } else { 0 }
         let is_new = if !w.is_open { true } else {
             let now = w.found[w.found.len() - 1]
             // Another text or thought is another answer. So is anything more once the numbers are known, where those come last.
-            (!is_tool && (now.tools_end > 0 || (now.has_said && !record.content.trim().is_empty()))) || (w.is_late && now.entry.is_some())
+            // Calls of two steps are of two answers, also where the usage of the second could not be saved.
+            (!is_tool && (now.tools_end > 0 || (now.has_said && !record.content.trim().is_empty()))) || (w.is_late && now.entry.is_some()) || (is_tool && tool_step > 0 && now.tool_step > 0 && tool_step != now.tool_step)
         }
         if is_new {
             // The first answer of a turn, and no usage yet.
@@ -194,6 +201,9 @@ fn Weaver.take(mut w: Weaver, mut pages: gambit.trace.Pages, record: gambit.sess
             w.open(mut pages, .None, at)
         }
         let own = w.found.len() - 1
+        if w.found[own].records.is_empty() {
+            w.found[own].before = w.shown[w.epoch].len()
+        }
         if !is_tool {
             if w.found[own].entry.is_some() && at - w.found[own].ended > AT_ONCE_NS {
                 w.found[own].is_sure = false
@@ -201,6 +211,8 @@ fn Weaver.take(mut w: Weaver, mut pages: gambit.trace.Pages, record: gambit.sess
             w.found[own].has_said = w.found[own].has_said || !record.content.trim().is_empty()
         } else {
             w.found[own].tools_end = std.num.max(at, w.found[own].tools_end)
+            // A record without one says nothing about it.
+            w.found[own].tool_step = if tool_step > 0 { tool_step } else { w.found[own].tool_step }
         }
         w.found[own].records.push(record.clone())
         w.last = std.num.max(w.last, at)
@@ -210,7 +222,17 @@ fn Weaver.take(mut w: Weaver, mut pages: gambit.trace.Pages, record: gambit.sess
         w.close(mut pages)
         w.messages = gambit.compaction.restore(w.messages, record.content, kept)
         w.epoch += 1
-        w.shown.push(w.messages.map { message => pages.message(message_json(message)) })
+        // Answers are only among the last ones, which are kept as they were. They go back with their thinking.
+        let shown: Vec<str> = []
+        let thoughts: Vec<(str, u64)> = []
+        for i in 0..w.messages.len() {
+            let from_end = w.messages.len() - i
+            let (thinking, thought): (str, u64) = if w.messages[i].role == "assistant" && from_end <= w.thoughts.len() { w.thoughts[w.thoughts.len() - from_end].clone() } else { ("", 0) }
+            shown.push(pages.message(message_json(w.messages[i], thinking, thought)))
+            thoughts.push((thinking, thought))
+        }
+        w.thoughts = thoughts
+        w.shown.push(shown)
         w.last = std.num.max(w.last, at)
         return
     }
@@ -218,8 +240,14 @@ fn Weaver.take(mut w: Weaver, mut pages: gambit.trace.Pages, record: gambit.sess
     if made.is_empty() {
         return
     }
-    w.close(mut pages)
+    // Some notes to the model are saved only with its answer, after the usage. Whether they were in the request
+    // is known when that answer comes: after an empty one they are news.
+    let is_part = w.is_open && (record.hidden ?? false) && w.found[w.found.len() - 1].entry.is_some() && w.found[w.found.len() - 1].records.is_empty() && at - w.found[w.found.len() - 1].ended <= AT_ONCE_NS
+    if !is_part {
+        w.close(mut pages)
+    }
     for message in made {
+        w.thoughts.push(("", 0))
         w.shown[w.epoch].push(pages.message(message_json(message)))
     }
     w.messages.append_move(made)
