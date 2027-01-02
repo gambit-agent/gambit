@@ -56,6 +56,9 @@ pub const MAX_PASSAGES: u64 = 3
 const BEFORE: u64 = 120
 const AFTER: u64 = 240
 
+/// Longest record that is read. Pictures are saved in theirs.
+const MAX_LINE: u64 = 1_000_000_000
+
 /// A conversation with all that was found in it, before forks are compared with what they came from.
 struct Seen {
     found: Found,
@@ -146,10 +149,9 @@ fn sentence_at(text: str, at: u64) -> (str, u64) {
     if to < most && text.byte(to) != '\n' {
         to += 1
     }
-    let before = in_one_line(text[from..at])
-    if !before.is_empty() && is_gap(text.byte(at - 1)) {
-        before.push(" ")
-    }
+    // With a letter in place of the word, which keeps a gap before it.
+    let before = in_one_line("${text[from..at]}x")
+    before = before[0..before.len() - 1].clone()
     if cut_before {
         before = "…${before}"
     }
@@ -166,10 +168,47 @@ fn passage_of(record: str, by: Speaker, time: str, text: str, places: Vec<u64>, 
     Passage { record: record.clone(), by, time: time.clone(), text: shown, at }
 }
 
+/// What a search needs of a record. The rest is passed over: outputs and pictures are most of a transcript,
+/// and with a thread for each processor they would fill hundreds of megabytes.
+@derive(std.Json)
+struct Spoken {
+    kind: str = "message",
+    id: str = "",
+    role: str = "",
+    content: str = "",
+    timestamp: str = "",
+    hidden: Option<bool> = .None,
+    metadata: Option<SpokenData> = .None,
+}
+
+@derive(std.Json)
+struct SpokenData {
+    reasoningText: Option<str> = .None,
+    localOutput: Option<bool> = .None,
+    runtimeNotice: Option<bool> = .None,
+}
+
+/// The same records as `read_records`, with no more than is in `Spoken`, and nothing of what tools did.
+fn read_spoken(path: str) -> Vec<Record> needs { std.sys.Fs } fails { std.sys.IoError, std.io.TooLong } {
+    let lines = std.io.FdLineReader.new(std.sys.Fs.open(path, .Read)?, path, std.io.Options.bounded(MAX_LINE))
+    defer std.io.FdLineReader.close_quiet(move lines)
+    let out: Vec<Record> = []
+    while lines.next_line_bytes()? is .Some(line) {
+        let parsed: Option<Spoken> = try { .Some(std.json.decode_bytes<Spoken>(line)?) } catch { std.json.Bad { .. } => .None }
+        let Spoken { kind, id, role, content, timestamp, hidden, metadata } = parsed ?? continue
+        if kind == "turn" || role.is_empty() {
+            continue
+        }
+        let data: Option<Metadata> = if metadata is .Some(more) { .Some(Metadata { reasoningText: more.reasoningText.clone(), localOutput: more.localOutput, runtimeNotice: more.runtimeNotice }) } else { .None }
+        out.push(Record { kind, id, role, content, timestamp, hidden, metadata: data })
+    }
+    out
+}
+
 /// Looks through one conversation.
 fn look_in(place: str, id: str, project: str, unassigned: bool, words: [str]) -> Option<Seen> needs { std.sys.Fs, Hiding } {
     let meta = meta_in(place, project, unassigned)?
-    let records = read_records(gambit.paths.join(place, "transcript.jsonl")) ?? []
+    let records = read_spoken(gambit.paths.join(place, "transcript.jsonl")) ?? []
     for i in 0..records.len() {
         if records[i].role != "tool" {
             // Older versions saved thinking in front of an answer.
