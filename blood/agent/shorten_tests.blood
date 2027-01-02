@@ -47,7 +47,7 @@ test "rows are counted as read counts them, whatever the lines are like" {
             assert gambit.tools.read_log("/log.txt", gambit.tools.ReadArgs { path: "", offset: .Some(rows) })?.starts_with("${rows}: ")
             assert gambit.tools.read_log("/log.txt", gambit.tools.ReadArgs { path: "", offset: .Some(rows + 1) })? == "(End of output)"
         }
-        assert cut_rows("short\n", 3_000, 3_000).is_none()
+        assert cut_rows("short\n", USUAL).is_none()
     }
 }
 
@@ -56,7 +56,7 @@ test "a long log keeps its ends, the user sees all, and read and grep find the r
         let bash = call_of("bash", "{\"command\":\"make all\"}")
         let text = printed(0, log_of(400, 200, "the needle"))
         let got = told(saver(), bash, gambit.tools.ToolResult { text: text.clone(), ok: true })
-        assert got.text.len() < 6_500 && got.text.starts_with("exit_code: 0\n\nstdout:\nline 1 of") && got.text.ends_with("line 400 of what this command had to tell us today\n\n\nstderr: <empty>")
+        assert got.text.len() < 6_500 && got.text.starts_with("exit_code: 0\n\nstdout:\nline 1 of") && got.text.contains("line 400 of what this command had to tell us today\n\n\nstderr: <empty>\n[Lines ") && got.text.contains("None of them has a word that looks like an error.]")
         assert got.shown == .Some(text.clone()) && !got.text.contains("needle")
         let (path, from) = (path_told(got.text)?, number_after(got.text, "[Lines ")?)
         // The next line after the last one that is there.
@@ -81,21 +81,20 @@ test "what failed shows its errors from the middle, also of a log that was saved
     provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Process.Test, std.sys.Stdio.Capture, Outside.Nothing, Frontend.Print } {
         let bash = call_of("bash", "{\"command\":\"make all\"}")
         let all = log_of(2_000, 900, "src/a.c:7: error: expected a semicolon")
-        let got = told(saver(), bash, gambit.tools.ToolResult { text: printed(2, log_of(400, 200, "src/a.c:7: error: expected a semicolon")), ok: true })
-        assert got.text.starts_with("exit_code: 2\n") && got.text.contains("\n203: src/a.c:7: error: expected a semicolon\n[The end:]\n") && got.text.len() < 13_000
+        let got = told(saver(), bash, gambit.tools.ToolResult { text: printed(2, log_of(800, 200, "src/a.c:7: error: expected a semicolon")), ok: true })
+        assert got.text.starts_with("exit_code: 2\n") && got.text.contains("One of them looks like an error:]\n203: src/a.c:7: error: expected a semicolon\n204: line 201 of what this command had to tell us today\n[The end:]\n") && got.text.len() < 13_000
         // As `carry_out` does it.
         let path = gambit.paths.join(output_folder("/data", "s"), "${new_id()?}.txt")
         gambit.files.save(path, all)?
         let note = "\n\n(command timed out after 5 ms. Pass timeoutMs.)"
         let preview = preview_command("exit_code: 124\n\nstdout:\n${all}${note}\n\nstderr: <empty>", saved_notice(path))
         let long = told(saver(), bash, gambit.tools.ToolResult { text: preview.clone(), ok: true })
-        assert long.text.starts_with("exit_code: 124\n\noutput:\nline 1 of") && long.text.contains("\n900: src/a.c:7: error: expected a semicolon\n") && long.text.ends_with("line 2000 of what this command had to tell us today\n(command timed out after 5 ms. Pass timeoutMs.)")
+        assert long.text.starts_with("exit_code: 124\n\noutput:\nline 1 of") && long.text.contains("\n900: src/a.c:7: error: expected a semicolon\n") && long.text.contains("line 2000 of what this command had to tell us today\n(command timed out after 5 ms. Pass timeoutMs.)\n[Lines ")
         assert gambit.paths.same(path_told(long.text)?, path) && long.text.contains(" of 2000 are left out") && long.shown == .Some(preview.clone())
         assert std.sys.Fs.list(output_folder("/data", "s"))?.len() == 2
         // What a hook has put in its place may leave out what is in that file, so nothing is read from there.
         let hidden = shorten_command(saver(), "make all", preview.replace("line 1 of", "no line of"), true, STEP_BYTES) ?? ""
         assert hidden.contains("no line of") && !gambit.paths.same(path_told(hidden)?, path)
-        assert !looks_like_error("test_errors PASSED") && !looks_like_error("Found 0 errors") && looks_like_error("ValueError: x")
     }
 }
 
@@ -126,9 +125,92 @@ test "answers of servers, files read as a whole and long diffs" {
         let next = number_after(read.text, "Use offset=")?
         assert read.text.len() <= FILE_HEAD + 200 && read.text.contains("\n${next - 1}: line") && !read.text.contains("\n${next}: line")
         assert told(saver(), call_of("read", "{\"path\":\"big.txt\",\"limit\":2000}"), provided).text == provided.text
-        let change = "Edited a.txt.\n\nDiff:\n```diff\ndiff --git a/a.txt b/a.txt\n@@ -3,7 +3,9 @@\n+${std.text.repeat("x", 2_000)}\n@@ -40 +42,2 @@\n+y\n```"
-        let edited = told(saver(), call_of("edit", "{}"), gambit.tools.ToolResult { text: change.clone(), ok: true })
-        assert edited.text == "Edited a.txt.\nThe user sees the diff. Its places, as old and new lines: -3,7 +3,9; -40 +42,2" && edited.shown == .Some(change)
+    }
+}
+
+test "errors are shown also of a command that ends well, and the last line names the file" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Process.Test, std.sys.Stdio.Capture, Outside.Nothing, Frontend.Print } {
+        let text = printed(0, log_of(600, 300, "FAILED tests/test_a.py::test_b"))
+        let got = told(saver(), call_of("bash", "{\"command\":\"pytest 2>&1 | tee log\"}"), gambit.tools.ToolResult { text, ok: true })
+        assert got.text.contains(" lines are left out here. One of them looks like an error:]\n303: FAILED tests/test_a.py::test_b\n")
+        // A summary of the conversation takes the middle out of a result, and the path has to stay.
+        let kept = gambit.compaction.cut_middle(got.text, 2_000)
+        assert path_told(kept)? == path_told(got.text)? && kept.ends_with("or grep with that path.]")
+        // With sixteen commands in a step there is less of everything, but the errors are still counted.
+        let tight = told(saver(), call_of("bash", "{\"command\":\"pytest\"}"), gambit.tools.ToolResult { text: printed(1, log_of(600, 300, "FAILED tests/test_a.py::test_b")), ok: true }, 6_000)
+        assert tight.text.len() <= 6_000 && tight.text.contains("\n303: FAILED tests/test_a.py::test_b\n")
+    }
+}
+
+test "of many errors the first and the last are shown, with the line after each, and the others are counted" {
+    let text = ""
+    for i in 1..=2_000u64 {
+        text.push(match i {
+            500 => "error[E0308]: mismatched types\n",
+            501 => "  --> src/x.rs:7:5\n",
+            n if n >= 600 && n <= 1_500 => "x.c:${i}: error: number ${i}\n",
+            1_600 => "50%\r100%\r${std.text.repeat("y", 900)} fatal: disk full\n",
+            _ => "gcc -O2 -Wall -Werror -c part${i}.c\n",
+        })
+    }
+    let .Some(cut) = cut_rows(text, OF_FAILED) else { assert false; return }
+    assert cut.errors == 903 && cut.listed.len() < ERRORS + 100
+    assert cut.listed.starts_with("500: error[E0308]: mismatched types\n501:   --> src/x.rs:7:5\n600: x.c:600: error: number 600\n")
+    assert cut.listed.contains("more, in lines ") && cut.listed.contains("\n1500: x.c:1500: error: number 1500\n1501: gcc") && cut.listed.contains("fatal: disk full\n1601: gcc") && !cut.listed.contains("100%")
+    let shown = cut.listed.lines().filter({ line => line.contains(": error: number ") }).len() + 2
+    assert number_after(cut.listed, "\n(")? == 903 - shown
+    assert cut.text("/p").contains("[${cut.to - cut.from + 1} lines are left out here. 903 of them look like errors:]")
+}
+
+test "commands that print what was asked for" {
+    let prints: Vec<str> = ["gh pr diff 12", "gh api repos/a/b", "git -C x diff", "git -c a=b -C x log -p", "curl -s https://a.example | jq .", "awk '{print $$1}' a.txt", "A=1 curl $$B", "cd x && git stash show -p", "cat a b"]
+    let logs: Vec<str> = ["make", "cargo build | tail -500", "gh pr checkout 12", "git -C x commit -m diff", "npm test", "curl x && make", "bash diff", ""]
+    assert prints.filter({ command => !prints_what_was_asked(command) }) == []
+    assert logs.filter({ command => prints_what_was_asked(command) }) == []
+}
+
+test "a long diff is saved, says what was removed, and counts what it does not show" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Process.Test, std.sys.Stdio.Capture, Outside.Nothing, Frontend.Print } {
+        let lines = ""
+        for i in 1..=300u64 {
+            lines.push("-setting ${i} = ${i * 7}\n")
+        }
+        let diff = "diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -1,300 +1 @@\n${lines}+moved"
+        let change = "Wrote 5 bytes to a.txt.\n\nDiff:\n```diff\n${diff}\n```"
+        let got = told(saver(), call_of("write", "{}"), gambit.tools.ToolResult { text: change.clone(), ok: true })
+        assert got.shown == .Some(change.clone()) && got.text.len() < 1_600
+        assert got.text.starts_with("Wrote 5 bytes to a.txt.\n300 lines removed, 1 added, at these old and new lines: -1,300 +1\nRemoved:\n-setting 1 = 7\n-setting 2 = 14\n")
+        let shown = got.text.lines().filter({ line => line.starts_with("-setting") }).len()
+        assert got.text.contains("\n(${300 - shown} more removed lines)\n")
+        let at = got.text.find("with path ")? + 10
+        let path = got.text[at..got.text.len() - 2].clone()
+        let .Some(hit) = saved_read(saver(), call_of("grep", std.json.encode(gambit.tools.GrepArgs { pattern: "setting 250 ", path: .Some(path) }))) else { assert false; return }
+        assert hit.text == "254: -setting 250 = 1750\n"
+        let hunks = ""
+        for i in 1..=40u64 {
+            hunks.push("@@ -${i}0 +${i}0 @@\n-${std.text.repeat("x", 40)}\n+y\n")
+        }
+        let many = told(saver(), call_of("edit", "{}"), gambit.tools.ToolResult { text: "Edited a.txt.\n\nDiff:\n```diff\n${hunks}```", ok: true })
+        assert many.text.contains("-200 +200; and 20 more places\n") && many.text.contains("40 lines removed, 40 added")
+        // Without a file it stays as it was.
+        assert told(AgentConfig { side: true, ..saver() }, call_of("write", "{}"), gambit.tools.ToolResult { text: change.clone(), ok: true }).text == change
+    }
+}
+
+/// A disk that is full after a few bytes.
+layer Fs.Full: std.sys.Fs needs { std.sys.Fs } {
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        std.sys.Fs.write_all(fd, bytes[..1])?
+        fail std.sys.IoError { kind: .Denied, path: "" }
+    }
+    ..
+}
+
+test "a file that could not be written whole does not stay" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        let saved = provide { Fs.Full } { save_text(saver(), "text") }
+        assert saved.is_none() && (std.sys.Fs.list(output_folder("/data", "s")) ?? []).is_empty()
+        assert save_text(saver(), "text").is_some()
     }
 }
 
@@ -149,26 +231,35 @@ test "a fork reads what its parent saved, and nobody else does" {
     }
 }
 
-test "a search names each file once, and a wide one has some of every file" {
-    let row = "fn something(cfg: AgentConfig) -> str { \"a:12:b\" }"
-    let text = ""
-    for file in 1..=3u64 {
-        for line in 1..=20u64 {
-            text.push("blood/agent/file${file}.blood:${line}:${row}\n")
+test "a search names each file once, and a wide one has some of every file, and all in a file" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        let row = "fn something(cfg: AgentConfig) -> str { \"a:12:b\" }"
+        let text = ""
+        for file in 1..=3u64 {
+            for line in 1..=20u64 {
+                text.push("blood/agent/file${file}.blood:${line}:${row}\n")
+            }
         }
+        let got = shorten_search(saver(), text.trim_end()) ?? ""
+        assert got.starts_with("blood/agent/file1.blood\n1:${row}\n2:${row}\n") && got.contains("\n20:${row}\n\nblood/agent/file2.blood\n1:") && got.split(row).len() == 61
+        assert got.len() * 5 < text.len() * 4 && name_end("C:/a b.txt:7:x") == .Some(10) && name_end("No matches found.").is_none()
+        // With one file that has most of it, the others are still there.
+        let wide = "${text}${"blood/agent/big.blood:5:${row}\n".repeat(900)}blood/last.blood:1:${std.text.repeat("x", 1_900)}\n...\n[truncated 9 characters]"
+        let part = shorten_search(saver(), wide) ?? ""
+        assert part.len() < SEARCH_PART + 300 && part.contains("\nblood/agent/file3.blood\n1:") && part.contains(" more)\n\nblood/last.blood\n1:xxx") && part.contains("[961 lines in 5 files fit, and the search ended early. To see all of them: read or grep with path ")
+        let names = ""
+        for i in 0..1_000u64 {
+            names.push("blood/some/folder/file${i}.blood:1:x\n")
+        }
+        let many = shorten_search(saver(), names) ?? ""
+        assert many.len() < SEARCH_PART + 300 && many.contains("\nblood/some/folder/file9.blood\n1:x\n") && many.contains("[1000 lines in 1000 files fit. Of these files ")
+        // The others are in the file, by the same names.
+        let at = many.find("grep with path ")? + 15
+        let path = many[at..many.find_from(", or", at)?].clone()
+        let .Some(hit) = saved_read(saver(), call_of("grep", std.json.encode(gambit.tools.GrepArgs { pattern: "file777", path: .Some(path) }))) else { assert false; return }
+        assert hit.text == "778: blood/some/folder/file777.blood:1:x\n"
+        // Where nothing can be saved, nothing is lost.
+        assert (shorten_search(AgentConfig { side: true, ..saver() }, wide) ?? "").split(row).len() == 961
+        assert shorten_search(saver(), "No matches found.").is_none()
     }
-    let got = shorten_search(text.trim_end()) ?? ""
-    assert got.starts_with("blood/agent/file1.blood\n1:${row}\n2:${row}\n") && got.contains("\n20:${row}\n\nblood/agent/file2.blood\n1:") && got.split(row).len() == 61
-    assert got.len() * 5 < text.len() * 4 && name_end("C:/a b.txt:7:x") == .Some(10) && name_end("No matches found.").is_none()
-    // With one file that has most of it, the others are still there.
-    let wide = "${text}${"blood/agent/big.blood:5:${row}\n".repeat(900)}blood/last.blood:1:${std.text.repeat("x", 1_900)}\n...\n[truncated 9 characters]"
-    let part = shorten_search(wide) ?? ""
-    assert part.len() < SEARCH_PART + 300 && part.contains("\nblood/agent/file3.blood\n1:") && part.contains(" more)\n\nblood/last.blood\n1:xxx") && part.contains("961 lines in 5 files fit, and the search ended early.")
-    let names = ""
-    for i in 0..1_000u64 {
-        names.push("blood/some/folder/file${i}.blood:1:x\n")
-    }
-    let many = shorten_search(names) ?? ""
-    assert many.len() < SEARCH_PART + 300 && many.contains("blood/some/folder/file0.blood: 1\n") && many.contains("1000 lines in 1000 files")
-    assert shorten_search("No matches found.").is_none()
 }

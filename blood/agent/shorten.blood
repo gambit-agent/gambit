@@ -12,15 +12,14 @@ namespace gambit.agent
 
 /// A command that did something, such as a build or a test.
 const WHOLE_RUN: u64 = 12_000
-/// One that failed: the reason can be anywhere.
-const WHOLE_FAILED: u64 = 16_000
-/// One that only looks at files. Whoever prints a file wants to read it, and would ask again. More than
-/// this is in a file already.
+/// One that failed: the reason can be anywhere, and it is the worst thing to lose.
+const WHOLE_FAILED: u64 = 24_000
+/// One that prints what was asked for, such as a file or a diff: whoever does that wants to read it, and
+/// would ask again. More than this is in a file already.
 const WHOLE_LOOK: u64 = COMMAND_BYTES + FRAME_BYTES
 /// A web page, or what an MCP server answered.
 const WHOLE_FETCHED: u64 = 16_000
-/// What a search found, and what is left of more: some of it for every file. Searching again with a
-/// narrower pattern is as easy as opening a file, so there is none.
+/// What a search found, and what is left of more: some of it for every file.
 const WHOLE_SEARCH: u64 = 10_000
 const SEARCH_PART: u64 = 6_000
 const SEARCH_ROW: u64 = 200
@@ -37,16 +36,23 @@ const WHOLE_DIFF: u64 = 2_000
 /// Of what is longer: the beginning and the end.
 const HEAD: u64 = 3_000
 const TAIL: u64 = 3_000
-/// The same for what failed, with the lines between them that look like errors.
+/// The same for what failed.
 const FAILED_HEAD: u64 = 2_500
 const FAILED_TAIL: u64 = 7_000
-const FAILED_ERRORS: u64 = 2_500
+/// The lines between them that look like errors, whether it has failed or not: the last program of
+/// `pytest | tee log` ends well. And of each of these lines.
+const ERRORS: u64 = 2_500
 const ERROR_LINE: u64 = 300
 /// The beginning of a page. Its end is rarely worth anything, its headings are.
 const PAGE_HEAD: u64 = 6_000
 const PAGE_HEADINGS: u64 = 1_500
 /// What the words around them take at most.
 const AROUND: u64 = 1_000
+/// In a step with so many commands that there is less room than this, each gets only its two ends.
+const LEAST_ROOM: u64 = 2_000
+/// What an edit has removed, and of how many places it says where they are.
+const REMOVED: u64 = 1_000
+const PLACES: u64 = 20
 
 /// A long text without its middle, in whole rows as `read` counts them in a saved file.
 @derive(std.Eq, std.Show)
@@ -57,30 +63,97 @@ struct Cut {
     from: u64,
     to: u64,
     total: u64,
-    /// Those of the rows left out that look like errors, with their numbers.
-    errors: str = "",
+    /// How many of the rows left out look like errors, and some of these with their numbers.
+    errors: u64 = 0,
+    listed: str = "",
 }
 
-fn looks_like_error(row: str) -> bool {
-    let text = row.lower()
-    if text.contains("passed") || text.contains(" 0 error") || text.contains(" 0 fail") || text.contains("no error") || text.trim().ends_with(" ok") {
-        return false
-    }
-    for word in ["error", "fail", "fatal", "panic", "exception", "traceback", "assert"] {
-        if text.contains(word) {
-            return true
+/// How much is left of a text.
+@derive(Copy)
+struct Parts {
+    head: u64,
+    tail: u64,
+    errors: u64,
+}
+
+const USUAL: Parts = Parts { head: HEAD, tail: TAIL, errors: ERRORS }
+const OF_FAILED: Parts = Parts { head: FAILED_HEAD, tail: FAILED_TAIL, errors: ERRORS }
+
+/// The same in less room, which is at least `LEAST_ROOM`.
+fn Parts.within(parts: Parts, room: u64) -> Parts {
+    let all = parts.head + parts.tail + parts.errors
+    let left = std.num.min(all, room - AROUND)
+    Parts { head: parts.head * left / all, tail: parts.tail * left / all, errors: parts.errors * left / all }
+}
+
+/// A row that looks like an error: its number, where it is in the text, and where in it the error is.
+@derive(Copy)
+struct Suspect {
+    row: u64,
+    from: u64,
+    at: u64,
+}
+
+/// At most `ERROR_LINE` of a row around the place `at`. What was written over with `\r` stays out.
+fn around(row: str, at: u64) -> str {
+    let begin: u64 = 0
+    for i in 0..std.num.min(at, row.len()) {
+        if row.byte(i) == '\r' {
+            begin = i + 1
         }
     }
-    false
+    let end = row.find_from("\r", begin) ?? row.len()
+    if at - std.num.min(begin, at) > ERROR_LINE * 2 / 3 {
+        begin = at - ERROR_LINE / 3
+    }
+    row[row.floor_char_boundary(begin)..row.floor_char_boundary(std.num.min(end, begin + ERROR_LINE))].trim_end().clone()
+}
+
+/// The first and the last rows that look like errors, each with the one after it, which often says where
+/// it is. `to` is the last row left out.
+fn list_errors(text: str, found: Vec<Suspect>, to: u64, most: u64) -> str {
+    let first = ""
+    let last: Vec<str> = []
+    let (a, b): (u64, u64) = (0, found.len())
+    let size: u64 = 0
+    while a < b {
+        let takes_first = (a + found.len() - b) % 2 == 0
+        let i = if takes_first { a } else { b - 1 }
+        let one = found[i]
+        let end = gambit.tools.row_end(text, one.from)
+        let lines = "${one.row}: ${around(text[one.from..end], one.at)}\n"
+        if one.row < to && !(i + 1 < found.len() && found[i + 1].row == one.row + 1) {
+            let next = around(text[end..gambit.tools.row_end(text, end)].trim_end(), 0)
+            if !next.trim().is_empty() {
+                lines.push("${one.row + 1}: ${next}\n")
+            }
+        }
+        if size + lines.len() > most {
+            break
+        }
+        size += lines.len()
+        if takes_first {
+            first.push(lines)
+            a += 1
+        } else {
+            last.push(lines)
+            b -= 1
+        }
+    }
+    if a < b {
+        first.push("(${b - a} more, in lines ${found[a].row}-${found[b - 1].row})\n")
+    }
+    last.reverse()
+    "${first}${std.text.join(last, "")}"
 }
 
 /// `.None` when nothing would be left out.
-fn cut_rows(text: str, head: u64, tail: u64, errors: u64 = 0) -> Option<Cut> {
+fn cut_rows(text: str, parts: Parts) -> Option<Cut> {
     let at: u64 = 0
     let rows: u64 = 0
     while at < text.len() {
         let end = gambit.tools.row_end(text, at)
-        if end > head {
+        if end > parts.head {
             break
         }
         at = end
@@ -88,18 +161,18 @@ fn cut_rows(text: str, head: u64, tail: u64, errors: u64 = 0) -> Option<Cut> {
     }
     let begin = text[..at].clone()
     let from = rows + 1
-    let found = ""
-    while text.len() - at > tail {
+    let search: Option<gambit.tools.ErrorSearch> = if parts.errors > 0 { (try gambit.tools.error_search()).ok() } else { .None }
+    let found: Vec<Suspect> = []
+    // Before this place nothing can look like an error.
+    let hint: Option<u64> = if search is .Some(known) { known.skip(text, at) } else { .None }
+    while text.len() - at > parts.tail {
         let end = gambit.tools.row_end(text, at)
         rows += 1
-        if found.len() < errors {
-            let row = text[at..end].trim_end().clone()
-            if looks_like_error(row) {
-                let line = "${rows}: ${row[..row.floor_char_boundary(std.num.min(row.len(), ERROR_LINE))]}\n"
-                if found.len() + line.len() <= errors {
-                    found.push(line)
-                }
+        if hint is .Some(near) && near < end && search is .Some(known) {
+            if known.find(text[at..end]) is .Some(place) {
+                found.push(Suspect { row: rows, from: at, at: place })
             }
+            hint = known.skip(text, end)
         }
         at = end
     }
@@ -109,7 +182,7 @@ fn cut_rows(text: str, head: u64, tail: u64, errors: u64 = 0) -> Option<Cut> {
         at = gambit.tools.row_end(text, at)
         rows += 1
     }
-    if to < from { .None } else { .Some(Cut { head: begin, tail: finish, from, to, total: rows, errors: found }) }
+    if to < from { .None } else { .Some(Cut { head: begin, tail: finish, from, to, total: rows, errors: found.len(), listed: list_errors(text, found, to, parts.errors) }) }
 }
 
 /// Tells how to get the rest, in one line.
@@ -119,41 +192,104 @@ fn Cut.way(cut: Cut, path: str) -> str {
 
 fn with_line_end(text: str) -> str { if text.is_empty() || text.ends_with("\n") { text.clone() } else { "${text}\n" } }
 
-/// The whole of it, without its middle.
-fn Cut.text(cut: Cut, path: str) -> str {
-    let errors = if cut.errors.is_empty() { "" } else { "Among them, what looks like errors:\n${cut.errors}[The end:]\n" }
-    "${with_line_end(cut.head)}${cut.way(path)}\n${errors}${cut.tail}"
+/// The whole of it, without its middle. How many errors there seem to be stands there always, also when it
+/// is none: the model has to see that it may have to look. The path comes last, because a summary of the
+/// conversation keeps the end of a result, and not its middle.
+fn Cut.text(cut: Cut, path: str, notes: str = "") -> str {
+    let count = cut.to - cut.from + 1
+    let errors = match cut.errors {
+        0 => "None of them has a word that looks like an error.]\n",
+        1 => "One of them looks like an error:]\n${cut.listed}[The end:]\n",
+        many => "${many} of them look like errors:]\n${cut.listed}[The end:]\n",
+    }
+    "${with_line_end(cut.head)}[${count} lines are left out here. ${errors}${with_line_end("${cut.tail.trim_end()}${notes}")}${cut.way(path)}"
 }
 
 /// Saves all of it and answers with what is left. `.None` when it cannot be saved: then nothing may be lost.
-fn shorten_text(cfg: AgentConfig, text: str, has_failed: bool) -> Option<str> needs { std.sys.Fs, std.sys.Random } {
-    let cut = (if has_failed { cut_rows(text, FAILED_HEAD, FAILED_TAIL, FAILED_ERRORS) } else { cut_rows(text, HEAD, TAIL) }) ?? return .None
+fn shorten_text(cfg: AgentConfig, text: str, parts: Parts) -> Option<str> needs { std.sys.Fs, std.sys.Random } {
+    let cut = cut_rows(text, parts) ?? return .None
     let path = save_text(cfg, text) ?? return .None
     .Some(cut.text(path))
+}
+
+/// Programs that print what they are asked for, besides those that `is_read_only` knows. What they may do
+/// is none of the business of this list: it says only that somebody wants to read their output.
+const PRINTERS: [str; 8] = ["awk", "gawk", "curl", "wget", "http", "sed", "yq", "zcat"]
+const GH_PRINTS: [str; 7] = ["api", "checks", "diff", "list", "search", "status", "view"]
+const GIT_PRINTS: [str; 9] = ["blame", "diff", "grep", "log", "ls-files", "reflog", "show", "status", "stash"]
+
+fn is_in(list: [str], word: str) -> bool {
+    for one in list {
+        if one == word {
+            return true
+        }
+    }
+    false
+}
+
+/// The first of the arguments that is no option. `valued` take the next one as their value.
+fn first_plain(args: [str], valued: str) -> (str, u64) {
+    let i: u64 = 0
+    while i < args.len() {
+        if !args[i].starts_with("-") {
+            return (args[i].clone(), i)
+        }
+        i += if args[i].len() == 2 && valued.contains(args[i][1..]) { 2 } else { 1 }
+    }
+    ("", i)
+}
+
+/// Whether a command prints what was asked for, and nobody would call it a log.
+fn prints_what_was_asked(command: str) -> bool {
+    if gambit.permissions.is_read_only(command) {
+        return true
+    }
+    let count: u64 = 0
+    for words in gambit.permissions.simple_commands(gambit.permissions.read_command(command.trim())) {
+        let at: u64 = 0
+        while at < words.len() && gambit.permissions.is_assignment(words[at]) {
+            at += 1
+        }
+        if at == words.len() {
+            continue
+        }
+        count += 1
+        let program = gambit.permissions.program_name(words[at])
+        let args = words[at + 1..]
+        let prints = match program {
+            "git" => is_in(GIT_PRINTS, first_plain(args, "Cc").0),
+            "gh" => {
+                let (topic, place) = first_plain(args, "R")
+                is_in(GH_PRINTS, topic) || (place < args.len() && is_in(GH_PRINTS, first_plain(args[place + 1..], "R").0))
+            }
+            _ => is_in(PRINTERS, program) || gambit.permissions.is_read_only(program),
+        }
+        if !prints {
+            return false
+        }
+    }
+    count > 0
 }
 
 fn shorten_command(cfg: AgentConfig, command: str, text: str, by_hook: bool, room: u64) -> Option<str> needs { std.sys.Fs, std.sys.Random } {
     // Not one that was only begun.
     let code = gambit.tools.reported_exit("bash", text) ?? return .None
     let has_failed = code != 0
-    if text.len() <= (if has_failed { WHOLE_FAILED } else { WHOLE_RUN }) {
+    // With many commands in one step there may be less room.
+    if room < LEAST_ROOM || text.len() <= std.num.min(room, if has_failed { WHOLE_FAILED } else { WHOLE_RUN }) {
         return .None
     }
     let link: Option<str> = if by_hook { .None } else { link_in(cfg, text) }
-    if link.is_none() && text.len() <= WHOLE_LOOK && gambit.permissions.is_read_only(command) {
+    if link.is_none() && text.len() <= std.num.min(room, WHOLE_LOOK) && prints_what_was_asked(command) {
         return .None
     }
-    // With many commands in one step there may be less room.
-    let keeps_more = has_failed && room >= FAILED_HEAD + FAILED_ERRORS + FAILED_TAIL + AROUND
-    if room < HEAD + TAIL + AROUND {
-        return .None
-    }
-    let .Some(saved) = link else { return shorten_text(cfg, text, keeps_more) }
+    let parts = (if has_failed { OF_FAILED } else { USUAL }).within(room)
+    let .Some(saved) = link else { return shorten_text(cfg, text, parts) }
     // The file has all the command printed, in its order. `text` has lost its middle already.
     let path = path_in(saved) ?? return .None
     let all = std.text.from_utf8_lossy(std.sys.Fs.read(path) ?? return .None)
-    let cut = (if keeps_more { cut_rows(all, FAILED_HEAD, FAILED_TAIL, FAILED_ERRORS) } else { cut_rows(all, HEAD, TAIL) }) ?? return .None
-    .Some("exit_code: ${code}\n\noutput:\n${cut.text(path).trim_end()}${gambit.tools.command_notes(text)}")
+    let cut = cut_rows(all, parts) ?? return .None
+    .Some("exit_code: ${code}\n\noutput:\n${cut.text(path, gambit.tools.command_notes(text))}")
 }
 
 /// The headings of the rows left out, with their numbers. When there are too many, only the upper ones.
@@ -198,7 +334,7 @@ fn shorten_page(cfg: AgentConfig, shown: str, page: str) -> Option<str> needs { 
     if page.len() <= WHOLE_FETCHED {
         return .None
     }
-    let cut = cut_rows(page, PAGE_HEAD, 0) ?? return .None
+    let cut = cut_rows(page, Parts { head: PAGE_HEAD, tail: 0, errors: 0 }) ?? return .None
     let path = save_text(cfg, page, WEB) ?? return .None
     let list = headings(page, cut.from)
     let about = if list.is_empty() { "" } else { "\n\n[Headings further down, with their lines]\n${list.trim_end()}" }
@@ -239,14 +375,10 @@ fn name_end(row: str) -> Option<u64> {
     }
 }
 
-/// At most `most` rows of every file, or only how many there are when that is 0.
+/// At most `most` rows of every file.
 fn hits_text(found: Vec<Hits>, most: u64) -> str {
     let out = ""
     for file in found {
-        if most == 0 {
-            out.push("${file.name}: ${file.rows.len()}\n")
-            continue
-        }
         out.push("${if out.is_empty() { "" } else { "\n" }}${file.name}\n")
         for i in 0..std.num.min(most, file.rows.len()) {
             out.push("${file.rows[i]}\n")
@@ -259,7 +391,7 @@ fn hits_text(found: Vec<Hits>, most: u64) -> str {
 }
 
 /// Says the name of each file only once, and of a wide search only some lines for every file.
-fn shorten_search(text: str) -> Option<str> {
+fn shorten_search(cfg: AgentConfig, text: str) -> Option<str> needs { std.sys.Fs, std.sys.Random } {
     if text.len() <= GROUPED_SEARCH {
         return .None
     }
@@ -283,39 +415,74 @@ fn shorten_search(text: str) -> Option<str> {
         return .None
     }
     let whole = "${hits_text(found, std.u64.MAX)}${others}".trim_end().clone()
+    let grouped: Option<str> = if whole.len() < text.len() { .Some(whole.clone()) } else { .None }
     if whole.len() <= WHOLE_SEARCH {
-        return if whole.len() < text.len() { .Some(whole) } else { .None }
+        return grouped
     }
+    let path = save_text(cfg, text) ?? return grouped
     for i in 0..found.len() {
         found[i].rows = found[i].rows.map { row => if row.len() > SEARCH_ROW { "${row[..row.floor_char_boundary(SEARCH_ROW)]}..." } else { row.clone() } }
     }
     let part = ""
-    for most in [200u64, 100, 50, 20, 10, 5, 3, 2, 1, 0] {
+    for most in [200u64, 100, 50, 20, 10, 5, 3, 2, 1] {
         part = hits_text(found, most)
         if part.len() <= SEARCH_PART {
             break
         }
     }
-    // Hundreds of files do not fit even by their names.
+    // Hundreds of files do not fit, and a line says more than a name.
+    let files = found.len()
     if part.len() > SEARCH_PART {
-        part = "${part[..part[..part.floor_char_boundary(SEARCH_PART)].rfind("\n") ?? 0]}\n...\n"
+        part = ""
+        files = 0
+        for file in found {
+            let one = hits_text([file.clone()], 1)
+            if part.len() + one.len() > SEARCH_PART {
+                break
+            }
+            part.push("${if part.is_empty() { "" } else { "\n" }}${one}")
+            files += 1
+        }
     }
-    .Some("${part}[Shortened: ${count} lines in ${found.len()} files fit${if others.is_empty() { "" } else { ", and the search ended early" }}. To see the others, grep again with a narrower pattern or path.]")
+    let rest = if files < found.len() { " Of these files ${files} are shown." } else { "" }
+    .Some("${part}[${count} lines in ${found.len()} files fit${if others.is_empty() { "" } else { ", and the search ended early" }}.${rest} To see all of them: read or grep with path ${gambit.paths.to_slash(path)}, or search with a narrower pattern.]")
 }
 
-/// Takes a long diff out of the result of an edit, and keeps the places that were changed.
-fn shorten_change(text: str) -> Option<str> {
-    let at = text.find("\n\nDiff:\n```diff\n") ?? return .None
+/// Takes a long diff out of the result of an edit. What stays is where the changes are and what was removed,
+/// which the model need not have seen before. All of it is in a file.
+fn shorten_change(cfg: AgentConfig, text: str) -> Option<str> needs { std.sys.Fs, std.sys.Random } {
+    let begin = "\n\nDiff:\n```diff\n"
+    let at = text.find(begin) ?? return .None
     if text.len() - at <= WHOLE_DIFF {
         return .None
     }
+    let whole = text[at + begin.len()..].clone()
+    let diff = (whole.strip_suffix("\n```") ?? whole).clone()
     let places: Vec<str> = []
-    for line in text[at..].lines() {
-        if line.starts_with("@@ ") && places.len() < 20 {
-            places.push(line[3..line.find_from(" @@", 3) ?? line.len()].clone())
+    let removed = ""
+    let (more_places, gone, shown, added): (u64, u64, u64, u64) = (0, 0, 0, 0)
+    for line in diff.lines() {
+        if line.starts_with("@@ ") {
+            if places.len() < PLACES {
+                places.push(line[3..line.find_from(" @@", 3) ?? line.len()].clone())
+            } else {
+                more_places += 1
+            }
+        } else if line.starts_with("+") && !places.is_empty() {
+            added += 1
+        } else if line.starts_with("-") && !places.is_empty() {
+            gone += 1
+            // The first ones, without a gap.
+            if shown + 1 == gone && removed.len() + line.len() < REMOVED {
+                removed.push("${line}\n")
+                shown += 1
+            }
         }
     }
-    .Some("${text[..at]}\nThe user sees the diff. Its places, as old and new lines: ${std.text.join(places, "; ")}")
+    let path = save_text(cfg, "${diff}\n") ?? return .None
+    let more = if more_places > 0 { "; and ${more_places} more places" } else { "" }
+    let was = if gone == 0 { "" } else { "Removed:\n${removed}${if shown < gone { "(${gone - shown} more removed lines)\n" } else { "" }}" }
+    .Some("${text[..at]}\n${gone} lines removed, ${added} added, at these old and new lines: ${std.text.join(places, "; ")}${more}\n${was}[The diff: read or grep with path ${gambit.paths.to_slash(path)}.]")
 }
 
 /// What the model gets instead of `result`, or `.None` to leave it as it is. `by_hook` when a hook has put
@@ -330,9 +497,9 @@ fn shorten(cfg: AgentConfig, call: gambit.providers.ToolCall, result: gambit.too
         "bash" => shorten_command(cfg, gambit.tools.call_facts(call.function.name, call.function.arguments).command, text, by_hook, room),
         "read" => shorten_file(call.function.arguments, text),
         // In a saved file there is only one name, and that is left out already.
-        "grep" => if saved_target(cfg, "grep", call.function.arguments).is_some() { .None } else { shorten_search(text) },
-        "edit" | "write" => shorten_change(text),
+        "grep" => if saved_target(cfg, "grep", call.function.arguments).is_some() { .None } else { shorten_search(cfg, text) },
+        "edit" | "write" => shorten_change(cfg, text),
         "webFetch" => if by_hook { .None } else { shorten_page(cfg, text, result.whole) },
-        name => if (name.starts_with("mcp__") || name == "call-mcp-tool" || name == "read-mcp-resource") && text.len() > WHOLE_FETCHED { shorten_text(cfg, text, !result.ok) } else { .None },
+        name => if (name.starts_with("mcp__") || name == "call-mcp-tool" || name == "read-mcp-resource") && text.len() > WHOLE_FETCHED { shorten_text(cfg, text, if result.ok { USUAL } else { OF_FAILED }) } else { .None },
     }
 }
