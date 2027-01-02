@@ -292,11 +292,24 @@ fn words_in(text: str, has_quotes: bool) -> Vec<str> {
 }
 
 /// The files a command names, as far as that can be seen without running it. A folder it goes to counts.
-fn files_named(command: Command) -> Vec<str> needs { std.sys.Fs } {
+fn files_named(command: Command, home: str) -> Vec<str> needs { std.sys.Fs } {
     let out: Vec<str> = []
-    add_files(command, words_in(command.text, false), mut out)
-    add_files(command, words_in(command.text, true), mut out)
+    for has_quotes in [false, true] {
+        add_files(command, words_in(command.text, has_quotes).map { word => as_bash_reads(std.path.host_flavor(), home, word) }, mut out)
+    }
     out
+}
+
+/// A path in a command as `bash` opens it: `~/x` and `$HOME/x` are in the folder `home`, and on Windows `/c/x`
+/// is `c:/x`.
+fn as_bash_reads(flavor: std.path.PathFlavor, home: str, word: str) -> str {
+    for start in ["~", "$$HOME", "$${HOME}"] {
+        if (try word.strip_prefix(start)) is .Ok(rest) && !home.is_empty() && (rest.is_empty() || rest.starts_with("/")) {
+            return "${home}${rest}"
+        }
+    }
+    let is_disk = flavor is .Windows && word.len() >= 2 && word.byte(0) == '/' && std.text.is_ascii_alpha(word.byte(1)) && (word.len() == 2 || word.byte(2) == '/')
+    if is_disk { "${word[1..2]}:/${word[std.num.min(3, word.len())..]}" } else { word.clone() }
 }
 
 fn add_files(command: Command, words: Vec<str>, mut out: Vec<str>) needs { std.sys.Fs } {
@@ -329,7 +342,7 @@ fn learn_from(ws: Workspace, command: Command) needs { std.sys.Fs } {
     if !small.contains("env") && !small.contains(".vars") {
         return
     }
-    for path in files_named(command) {
+    for path in files_named(command, ws.home) {
         // Of a name that is none of such a file it takes no note.
         ws.vault.learn(path)
     }
