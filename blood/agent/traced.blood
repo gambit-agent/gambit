@@ -43,27 +43,33 @@ fn Board.write_trace(board: Board, traces: std.sync.Mutex<gambit.trace.Ledger>, 
     }
     let secrets: Vec<str> = [access.key.clone(), access.secret_key.clone(), access.session_token.clone(), access.access_key.clone()]
     secrets.append_move(keys.secrets())
-    secrets.append_move(gambit.trace.keys_in_url(access.base_url))
+    let addresses = keys.addresses()
+    addresses.push(access.base_url.clone())
+    for address in addresses {
+        secrets.append_move(gambit.trace.keys_in_url(address))
+    }
     let now = std.sys.Clock.wall().ns
     // Nothing of a side conversation is saved: only what it took.
     let is_mute = about.purpose == gambit.usage.Purpose.Side.word()
+    let cost = if event is .Over { turn, .. } { keys.cost(request.model, turn.usage) } else { 0.0 }
     let problem = match event {
         .Sent { url, body, wire, resends } => {
             let model = gambit.providers.model_name(request.model)
             span = gambit.trace.span_of("${about.folder} ${number} ${now} ${std.perf.now_ns()}")
             gambit.trace.write_start(about.folder, gambit.trace.Request {
                 span: span.clone(), started: now, provider: gambit.providers.definition(model.provider).id, model: model.name.clone(), url: without_keys(secrets, url), wire: wire.clone(),
-                conversation: about.conversation.clone(), purpose: about.purpose.clone(), agent: about.agent.clone(), role: about.role.clone(), title: if is_mute { "" } else { without_keys(secrets, about.title) }, starter: about.starter.clone(), step: about.step,
+                conversation: about.conversation.clone(), purpose: about.purpose.clone(), agent: about.agent.clone(), role: about.role.clone(), title: if is_mute { "" } else { gambit.trace.Hidden { secrets: secrets.clone() }.clean(about.title) }, starter: about.starter.clone(), step: about.step,
                 resends, is_copy, window: request.window, body: if is_mute { body.clone() } else { without_keys(secrets, body) }, is_mute,
             }, traces)
         }
         .Over { turn, error, status, first_byte, first_word, is_stopped } => gambit.trace.write_end(about.folder, gambit.trace.End {
             span: span.clone(), ended: now, first_byte, first_word, status: status.to_u64(), is_stopped,
             error: if error is .Some(problem) { problem.word() } else { "" },
-            detail: if error is .Some(problem) { without_keys(secrets, problem.text()) } else { "" },
+            // Some providers quote the request in what they say about it.
+            detail: if !is_mute && error is .Some(problem) { without_keys(secrets, problem.text()) } else { "" },
             model: (turn.model ?? "").clone(), host: (turn.host ?? "").clone(), finish_reason: (turn.finish_reason ?? "").clone(),
             input: turn.usage.prompt_tokens, cached: turn.usage.cache_read, written: turn.usage.cache_write, output: turn.usage.completion_tokens,
-            cost: keys.cost(request.model, turn.usage),
+            cost, has_price: gambit.usage.entry_of(.Agent, "", request.model, gambit.providers.Usage { cost, ..turn.usage }).basis != "unknown",
             text: if is_mute { "" } else { without_keys(secrets, turn.message.content ?? "") }, reasoning: if is_mute { "" } else { without_keys(secrets, turn.reasoning) },
             calls: if is_mute { [] } else { turn.message.tool_calls }.map { call => (call.id.clone(), call.function.name.clone(), without_keys(secrets, call.function.arguments)) },
         }, traces),

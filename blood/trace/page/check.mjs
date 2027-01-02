@@ -34,9 +34,9 @@ class Node {
 }
 
 /** Opens a page with these requests. Answers with its text, and what the script knows. */
-function open(requests, parts = [], about = {}) {
+function open(requests, parts = [], about = {}, more = {}) {
   const body = new Node("body"), data = new Node("script")
-  data.append(JSON.stringify({ about: { title: "T", project: "/p", version: "1", conversation: "c", source: "recorded", ...about }, damaged: 0, requests, parts }))
+  data.append(JSON.stringify({ about: { title: "T", project: "/p", version: "1", conversation: "c", source: "recorded", ...about }, damaged: 0, requests, parts, ...more }))
   const document = { body, documentElement: new Node("html"), activeElement: body, title: "", createElement: tag => new Node(tag), createElementNS: (_, tag) => new Node(tag), getElementById: id => id === "recorded" ? data : [...body.all()].find(one => one.id === id) || null }
   const window = { document, TextEncoder, Intl, setTimeout: () => 0, clearTimeout() {}, addEventListener() {}, matchMedia: () => ({ matches: false }), innerWidth: 1600, innerHeight: 900, location: { hash: "" }, ResizeObserver: class { observe() {} }, navigator: {}, getComputedStyle: () => ({}) }
   window.history = { replaceState: (_, __, hash) => { window.location.hash = hash } }
@@ -105,6 +105,24 @@ const checks = {
     assert.match(look("s", "prompt"), /Cost\$0\.250/)
     // A recording has no searches, and here lacks another request.
     assert.match(open(ask("a", ["hello"], { input: 1000 }), [], { spent: 3.5, searches: 1, searched: .5 }).say(".totals"), /\$3\.50.*\$0\.500 of it is for a search .* not recorded\. \$2\.00 of it cannot be placed/)
+  },
+  "a price that nobody knows is not nothing"() {
+    const free = { end: { "gambit.cost_usd": undefined, "gambit.cost_unknown": true }, input: 1000 }
+    const { page, say, look } = open([...ask("a", ["one"], free)])
+    assert.match(say(".totals"), /cost unknown/)
+    assert.doesNotMatch(say(".totals") + look("a", "prompt") + page.tipOf(page.nodes.find(one => one.id === "a")).join(), /\$0/)
+    assert.match(look("a", "prompt"), /Costunknown/)
+    assert.match(open([...ask("a", ["one"], free), ...ask("b", ["one", "k", "two"], { input: 2000, step: 2 })]).say(".totals"), /\$1\.00.*1 request has no known price and is not included/)
+    const row = (id, costs) => ({ id, title: id, project: "/p", requests: costs.map(cost => [1e12, 0, 1, 10, 0, 1, cost]) })
+    const all = open([], [], { source: "overview" }, { names: ["agent", "m"], overview: [row("one", [null]), row("two", [null, 3])] })
+    assert.match(all.say(".totals"), /\$3\.00.*2 requests have no known price/)
+    assert.match(all.say(".all"), /one.*unknown/)
+  },
+  "undone turns and failed tries are not passed over"() {
+    const { look, say } = open([...ask("a", ["one"], { input: 1000, more: { "gambit.source": "saved", "gambit.numbers": "unsure", "gambit.note": "It may belong to a turn that was undone." } })], [], { source: "saved" })
+    assert.match(say(".notices"), /tries that failed/)
+    assert.match(look("a", "prompt"), /turn that was undone/)
+    assert.doesNotMatch(look("a", "prompt"), /saved in an order that does not tell/)
   },
   "what was not recorded is told apart, and is not all called prompt"() {
     const user = text => ({ role: "user", content: text }), said = (text, thought) => ({ role: "assistant", content: text, ...(thought ? { thinking_tokens: thought } : {}) }), result = text => ({ role: "tool", tool_call_id: "1", content: text })

@@ -673,7 +673,8 @@ function settleUnknown(one, thread, bases) {
   if (one.input === null) return
   const first = bases.get(thread)
   let before = one.base
-  while (before && before.input === null) before = before.base
+  // One that may have been undone went another way.
+  while (before && (before.input === null || before.numbers !== "sure")) before = before.base
   if (one.isMute || first === null) sizes.unknown = Math.max(0, one.input - seen)
   else {
     const more = before?.grown ? one.input - before.input - (seen - before.grown.seen) : 0
@@ -842,6 +843,9 @@ const guess = value => `~${count(value)}`
 const short = value => value >= 1e9 ? `${+(value / 1e9).toFixed(2)}B` : value >= 1e6 ? `${+(value / 1e6).toFixed(1)}M` : value >= 9995 ? `${+(value / 1e3).toFixed(1)}k` : count(value)
 const percent = share => share > 0 && share < .001 ? "<0.1%" : `${(share * 100).toFixed(share < .1 && share > 0 ? 1 : 0)}%`
 const money = value => !value ? "$0" : value < .01 ? `$${value.toFixed(4)}` : value < 1 ? `$${value.toFixed(3)}` : value < 1000 ? `$${value.toFixed(2)}` : `$${count(value)}`
+/** What requests cost together. Of those that nobody knows the price of, `/cost` says the same. */
+const priceOf = list => { const paid = list.filter(one => one.cost !== null || one.isUnpriced); return paid.length && paid.every(one => one.isUnpriced) ? "unknown" : money(costOf(paid)) }
+const noPrice = n => `${plural(n, "request")} ${n === 1 ? "has" : "have"} no known price and ${n === 1 ? "is" : "are"} not included.`
 const took = ms => ms < 1000 ? `${Math.round(ms)} ms` : ms < 60000 ? `${(ms / 1000).toFixed(1)} s` : ms < 36e5 ? `${Math.floor(ms / 60000)} min ${Math.round(ms % 60000 / 1000)} s` : `${Math.floor(ms / 36e5)} h ${Math.round(ms % 36e5 / 60000)} min`
 const two = value => String(value).padStart(2, "0")
 const clock = at => { const d = new Date(at); return `${two(d.getHours())}:${two(d.getMinutes())}:${two(d.getSeconds())}` }
@@ -938,7 +942,8 @@ const TABS = [["prompt", "Prompt"], ["tools", "Tools"], ["messages", "Messages"]
     one.input = one.end?.["gen_ai.usage.input_tokens"] ?? null
     one.cached = one.end?.["gen_ai.usage.cache_read.input_tokens"] ?? null
     one.output = one.end?.["gen_ai.usage.output_tokens"] ?? null
-    one.cost = one.end?.["gambit.cost_usd"] ?? null
+    one.isUnpriced = !!one.end?.["gambit.cost_unknown"]
+    one.cost = one.isUnpriced ? null : one.end?.["gambit.cost_usd"] ?? null
     one.failed = one.end?.status.code === "error"
     if (one.isSaved && !one.input && !one.output) one.input = one.cached = one.output = null
     // A search on the web is paid for and has no tokens.
@@ -1126,8 +1131,8 @@ function rowOf(one, scale, most) {
   if (state.rows === "time") cells.push(timeBar(one, scale))
   else if (state.rows === "input") cells.push(request ? bar(request, most) : h("span"))
   else {
-    const fresh = input === null ? null : input - cached, output = request ? request.output : whole("output"), cost = request ? request.cost : whole("cost")
-    cells.push(h("span", { class: "c" }, fresh === null ? "" : request ? count(fresh) : short(fresh)), h("span", { class: "c" }, output === null ? "" : count(output)), h("span", { class: "c" }, cost === null ? "" : money(cost)), h("span", { class: "c" }, request && !request.end ? "no end" : took(one.end - one.start)))
+    const fresh = input === null ? null : input - cached, output = request ? request.output : whole("output"), cost = request ? [request] : one.requests
+    cells.push(h("span", { class: "c" }, fresh === null ? "" : request ? count(fresh) : short(fresh)), h("span", { class: "c" }, output === null ? "" : count(output)), h("span", { class: "c" }, request && request.cost === null && !request.isUnpriced ? "" : priceOf(cost)), h("span", { class: "c" }, request && !request.end ? "no end" : took(one.end - one.start)))
   }
   const zoom = !request && state.rows === "time" && h("button", { class: "zoom", tabindex: "-1", title: "Show only its time (z)", onclick: event => { event.stopPropagation(); zoomTo(one) } }, state.zoom === one.id ? "All" : "Zoom")
   const made = h("div", { class: `row is-${one.kind}${request?.failed ? " failed" : ""}`, role: "treeitem", id: `r-${one.id}`, "data-id": one.id, "aria-level": String(one.depth + 1), "aria-expanded": hasKids ? String(isOpen(one)) : undefined, tabindex: "-1",
@@ -1140,10 +1145,10 @@ function rowOf(one, scale, most) {
 /** Everything about a row that there is no room for. */
 function tipOf(one) {
   const request = one.one, calls = request ? callsText(request) : ""
-  if (!request) return [[one.name], ["Requests", count(one.requests.length)], ["From start to end", took(one.end - one.start)], ["Cost", money(one.requests.reduce((sum, each) => sum + (each.cost || 0), 0))]]
+  if (!request) return [[one.name], ["Requests", count(one.requests.length)], ["From start to end", took(one.end - one.start)], ["Cost", priceOf(one.requests)]]
   const words = wordsOf(request), out = [[`${purposeText(request)}, ${clock(request.at)}`]]
   if (request.numbers === "unsure") out.push(["Whether these numbers belong to this step is not certain"])
-  if (request.input !== null) out.push(["Input", count(request.input)], ["From the cache", `${count(request.cached)} (${percent(request.cached / Math.max(1, request.input))})`], ["New", count(request.input - request.cached)], ["Output", count(request.output)], ["Cost", money(request.cost)])
+  if (request.input !== null) out.push(["Input", count(request.input)], ["From the cache", `${count(request.cached)} (${percent(request.cached / Math.max(1, request.input))})`], ["New", count(request.input - request.cached)], ["Output", count(request.output)], ["Cost", priceOf([request])])
   else if (request.isSearch) out.push(["Cost", money(request.cost)])
   if (words !== null) out.push(["Until the first word", took(words), "wait"], ["Writing", took(endOf(request) - request.at - words), "write"])
   else if (request.isMute && request.isSaved) out.push(["How long it took is not saved"])
@@ -1303,7 +1308,7 @@ function drawCharts() {
     isSavedPage ? chart("Time", "seconds from what was saved last before it until the answer", list, [{ name: "Until the answer, at most", kind: "wait", values: list.map(one => (endOf(one) - one.at) / 1000) }], { format: value => `${+value.toFixed(value < 10 ? 2 : 0)} s` }) :
     chart("Time", "seconds for each request", list, [{ name: "Waiting for the model", kind: "wait", values: list.map(one => (wordsOf(one) ?? endOf(one) - one.at) / 1000) }, { name: "Model writes", kind: "write", values: list.map(one => wordsOf(one) === null ? 0 : (endOf(one) - one.at - wordsOf(one)) / 1000) }], { format: value => `${+value.toFixed(value < 10 ? 2 : 0)} s` }),
     chart("Output", "tokens of each answer", list, [{ name: "Output", kind: "write", values: list.map(one => one.output || 0) }], { height: 70 }),
-    chart("Cost", `${money(costs.at(-1))} for these steps, added up`, list, [{ name: "Spent so far", kind: "line-cost", values: costs }], { kind: "line", height: 70, format: money, hasTimes: true }))
+    chart("Cost", `${priceOf(list)} for these steps, added up`, list, [{ name: "Spent so far", kind: "line-cost", values: costs }], { kind: "line", height: 70, format: money, hasTimes: true }))
 }
 
 // ---- One request -------------------------------------------------------------------------------
@@ -1320,7 +1325,7 @@ function drawDetail() {
   if (one.input !== null) {
     fact("Input", `${one.numbers === "unsure" ? "? " : ""}${count(one.input)} tokens`, `${count(one.cached)} from the cache, ${count(one.input - one.cached)} new`)
     fact("Output", `${count(one.output)} tokens`)
-    fact("Cost", money(one.cost))
+    fact("Cost", priceOf([one]))
   } else if (one.isSearch) fact("Cost", money(one.cost), "a search on the web. It has no tokens")
   else fact("Input", one.isSaved ? "not known" : `${guess(total)} tokens`, one.isSaved ? "" : "the provider did not count them")
   const first = end?.["gen_ai.response.time_to_first_chunk"], byte = end?.["gambit.time_to_first_byte"]
@@ -1345,7 +1350,7 @@ function drawDetail() {
       h("p", { class: "note" }, `${day(one.at)}, ${clock(one.at)}. ${one.model}, ${one.provider}.`),
       one.failed && h("p", { class: "problem" }, one.end.status.message || one.end["error.type"]),
       one.isSaved && h("p", { class: "unknown" }, one.isMute ? "Only the numbers of this request are saved." : `${recorded.about.has_recording ? "What was recorded of this request is left out here." : "This request was not recorded."} It is put together from what is saved of the conversation, without the prompt and the tools.`),
-      one.isSaved && one.numbers === "unsure" && h("p", { class: "unknown" }, "The numbers may belong to another step of this turn: answers and usage were saved in an order that does not tell."),
+      one.isSaved && one.numbers === "unsure" && !one.attributes["gambit.note"] && h("p", { class: "unknown" }, "The numbers may belong to another step of this turn: answers and usage were saved in an order that does not tell."),
       one.isSaved && one.numbers === "none" && h("p", { class: "unknown" }, "No usage is saved for this answer, so its tokens and its cost are not known. It can also be several answers in a row."),
       one.attributes["gambit.note"] && h("p", { class: "unknown" }, one.attributes["gambit.note"]),
       !one.isSaved && one.isMute && h("p", { class: "unknown" }, "Of side conversations only the numbers are recorded."),
@@ -1716,6 +1721,9 @@ function costText(about) {
   if (about.searches) out.push(`${money(about.searched)} of it is for ${about.searches === 1 ? "a search" : `${count(about.searches)} searches`} on the web, which ${about.searches === 1 ? "has" : "have"} no tokens${isSavedPage ? "" : " and are not recorded"}.`)
   if (other > .005) out.push(`${money(other)} of it cannot be placed: it is for requests that are not in this page.`)
   if (other < -.005) out.push(`The requests in this page cost ${money(-other)} more than the saved usage says.`)
+  const unpriced = requests.filter(one => one.isUnpriced).length
+  if (unpriced && priceOf(requests) === "unknown" && !spent) return [", cost unknown", ""]
+  if (unpriced) out.push(noPrice(unpriced))
   return [`, ${money(spent)}`, out.join(" ")]
 }
 
@@ -1723,7 +1731,7 @@ function costText(about) {
 function notices(about) {
   const doubtful = requests.filter(one => one.isSaved && one.numbers === "unsure"), unsure = doubtful.length, none = requests.filter(one => one.isSaved && one.numbers === "none").length
   return h("div", { class: "notices" },
-    about.source === "saved" && h("p", { class: "unknown" }, h("b", null, about.has_recording ? "The recording is left out of this page." : "This conversation was not recorded."), " The page is made from what is saved of every conversation: messages, calls, results, times, tokens and costs are real. The system prompt, the tools and the exact requests are not saved anywhere, so they are missing.",
+    about.source === "saved" && h("p", { class: "unknown" }, h("b", null, about.has_recording ? "The recording is left out of this page." : "This conversation was not recorded."), " The page is made from what is saved of every conversation: messages, calls, results, times, tokens and costs are real. The system prompt, the tools and the exact requests are not saved anywhere, so they are missing. So are tries that failed: what a provider did not answer leaves no trace.",
       unsure > 0 && ` Of ${plural(unsure, "request")} it is not certain which step the numbers belong to: they have a ? before them, and cost ${money(costOf(doubtful))} together.`, none > 0 && ` For ${plural(none, "answer")} no usage is saved.`),
     about.missing > 0 && h("p", { class: "unknown" }, `${plural(about.missing, "request")} of this conversation ${about.missing === 1 ? "was" : "were"} not recorded and ${about.missing === 1 ? "is" : "are"} missing here. gambit trace ${about.conversation} --saved shows all of them, without prompt and tools.`),
     about.left_out > 0 && h("p", { class: "unknown" }, `Long texts are cut: ${sizeText(about.left_out)} are left out to keep the page small. Their sizes still count. With --whole everything is in it.`),
@@ -1839,18 +1847,19 @@ function startOverview() {
   document.body.classList.add("is-overview")
   document.body.append(h("header", { class: "top" }, h("div", { class: "name" }, h("h1", null, about.title), h("p", { class: "note" }, `${about.project ? `${about.project}. ` : ""}Made by Gambit ${about.version}.`)), totals, h("div", { class: "filters" }, search, days), notices(about)), h("main", null, place), tip)
 
-  const add = list => { const out = { requests: list.length, input: 0, cached: 0, output: 0, cost: 0, largest: 0, last: 0 }; for (const one of list) { out.input += one.input; out.cached += one.cached; out.output += one.output; out.cost += one.cost; out.largest = Math.max(out.largest, one.input); out.last = Math.max(out.last, one.at) } return out }
+  const add = list => { const out = { requests: list.length, input: 0, cached: 0, output: 0, cost: 0, unknown: 0, largest: 0, last: 0 }; for (const one of list) { out.input += one.input; out.cached += one.cached; out.output += one.output; out.cost += one.cost || 0; out.unknown += one.cost === null ? 1 : 0; out.largest = Math.max(out.largest, one.input); out.last = Math.max(out.last, one.at) } return out }
+  const price = sums => sums.requests && sums.unknown === sums.requests ? "unknown" : money(sums.cost)
   const meter = (share, kind) => h("span", { class: "share wide", "aria-hidden": "true" }, h("span", { class: `fill ${kind}`, width: `${share * 100}%` }))
   const split = (title, about, list, nameIt, order) => {
     const groups = new Map(), whole = add(list)
     for (const one of list) { const name = nameIt(one); if (!groups.has(name)) groups.set(name, []); groups.get(name).push(one) }
     const rows = [...groups].map(([name, own]) => [name, add(own)]).sort(order || ((a, b) => b[1].cost - a[1].cost))
     return h("section", { class: "split" }, h("h2", null, title), h("p", { class: "note" }, about), h("table", null, h("thead", null, h("tr", null, ["", "Requests", "", "From the cache", "Cost", ""].map((name, at) => h("th", { class: at ? "num" : "" }, name)))),
-      h("tbody", null, rows.map(([name, own]) => h("tr", null, h("th", { scope: "row" }, name), h("td", { class: "num" }, count(own.requests)), h("td", { class: "num note" }, percent(own.requests / Math.max(1, whole.requests))), h("td", { class: "num" }, own.input ? percent(own.cached / own.input) : ""), h("td", { class: "num" }, money(own.cost)), h("td", { class: "bar-cell" }, meter(whole.cost ? own.cost / whole.cost : 0, "k-prompt"), h("b", { class: "num pct" }, percent(whole.cost ? own.cost / whole.cost : 0))))))))
+      h("tbody", null, rows.map(([name, own]) => h("tr", null, h("th", { scope: "row" }, name), h("td", { class: "num" }, count(own.requests)), h("td", { class: "num note" }, percent(own.requests / Math.max(1, whole.requests))), h("td", { class: "num" }, own.input ? percent(own.cached / own.input) : ""), h("td", { class: "num" }, price(own)), h("td", { class: "bar-cell" }, meter(whole.cost ? own.cost / whole.cost : 0, "k-prompt"), h("b", { class: "num pct" }, percent(whole.cost ? own.cost / whole.cost : 0))))))))
   }
   const daily = list => {
     const byDay = new Map()
-    for (const one of list) { const d = new Date(one.at), key = new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime(); byDay.set(key, (byDay.get(key) || 0) + one.cost) }
+    for (const one of list) { const d = new Date(one.at), key = new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime(); byDay.set(key, (byDay.get(key) || 0) + (one.cost || 0)) }
     if (byDay.size < 2) return null
     const first = Math.min(...byDay.keys()), last = Math.max(...byDay.keys()), all = []
     for (const d = new Date(first); d.getTime() <= last; d.setDate(d.getDate() + 1)) all.push([d.getTime(), byDay.get(d.getTime()) || 0])
@@ -1874,7 +1883,7 @@ function startOverview() {
     const shown = all.filter(one => !pick.search || `${one.name} ${one.project} ${one.id}`.toLowerCase().includes(pick.search)).map(one => { const own = since ? one.requests.filter(each => each.at > since) : one.requests; return { ...one, own, sums: add(own) } }).filter(one => one.own.length)
     if (pick.only && !shown.some(one => one.id === pick.only)) pick.only = null
     const list = (pick.only ? shown.filter(one => one.id === pick.only) : shown).flatMap(one => one.own), whole = add(list), only = shown.find(one => one.id === pick.only)
-    totals.replaceChildren(`${plural(only ? 1 : shown.length, "conversation")}, ${plural(whole.requests, "request")}, ${short(whole.input)} tokens in, `, h("b", null, `${whole.input ? percent(whole.cached / whole.input) : "0%"} from the cache`), `, ${money(whole.cost)}`)
+    totals.replaceChildren(`${plural(only ? 1 : shown.length, "conversation")}, ${plural(whole.requests, "request")}, ${short(whole.input)} tokens in, `, h("b", null, `${whole.input ? percent(whole.cached / whole.input) : "0%"} from the cache`), price(whole) === "unknown" ? ", cost unknown" : `, ${money(whole.cost)}`, whole.unknown && whole.unknown < whole.requests ? h("span", { class: "note uncounted" }, noPrice(whole.unknown)) : "")
     const sorts = { cost: one => one.sums.cost, last: one => one.sums.last, requests: one => one.sums.requests, largest: one => one.sums.largest, input: one => one.sums.input }
     shown.sort((a, b) => sorts[pick.sort](b) - sorts[pick.sort](a))
     const most = Math.max(1e-9, ...shown.map(one => one.sums.cost)), head = (title, name) => h("th", { class: "num", "aria-sort": pick.sort === name ? "descending" : undefined }, h("button", { "aria-pressed": String(pick.sort === name), onclick: () => { pick.sort = name; draw() } }, title))
@@ -1886,7 +1895,7 @@ function startOverview() {
       daily(list),
       h("section", null, h("h2", null, "Conversations"), h("table", { class: "all" }, h("thead", null, h("tr", null, h("th", null, "Title"), !about.project && h("th", null, "Project"), head("Last used", "last"), head("Requests", "requests"), head("Largest", "largest"), head("Input", "input"), h("th", { class: "num" }, "Cached"), head("Cost", "cost"), h("th", null, ""))),
         h("tbody", null, shown.map(one => h("tr", { class: one.id === pick.only ? "chosen" : "", tabindex: "0", title: "Show only this one above", onclick: () => { pick.only = pick.only === one.id ? null : one.id; draw(); scrollTo(0, 0) }, onkeydown: event => { if (event.key === "Enter") event.currentTarget.click() } },
-          h("td", { class: "title-cell" }, pieces(one.name), one.isRecorded && h("span", { class: "flag is-new" }, " recorded")), !about.project && h("td", { class: "note project-cell" }, one.project.split(/[\\/]/).pop() || "not known"), h("td", { class: "num note" }, new Date(one.sums.last).toLocaleDateString("en-GB", { day: "numeric", month: "short", year: "numeric" })), h("td", { class: "num" }, count(one.sums.requests)), h("td", { class: "num" }, short(one.sums.largest)), h("td", { class: "num" }, short(one.sums.input)), h("td", { class: "num" }, one.sums.input ? percent(one.sums.cached / one.sums.input) : ""), h("td", { class: "num" }, money(one.sums.cost)), h("td", { class: "bar-cell" }, meter(one.sums.cost / most, "k-prompt"))))))),
+          h("td", { class: "title-cell" }, pieces(one.name), one.isRecorded && h("span", { class: "flag is-new" }, " recorded")), !about.project && h("td", { class: "note project-cell" }, one.project.split(/[\\/]/).pop() || "not known"), h("td", { class: "num note" }, new Date(one.sums.last).toLocaleDateString("en-GB", { day: "numeric", month: "short", year: "numeric" })), h("td", { class: "num" }, count(one.sums.requests)), h("td", { class: "num" }, short(one.sums.largest)), h("td", { class: "num" }, short(one.sums.input)), h("td", { class: "num" }, one.sums.input ? percent(one.sums.cached / one.sums.input) : ""), h("td", { class: "num" }, price(one.sums)), h("td", { class: "bar-cell" }, meter(one.sums.cost / most, "k-prompt"))))))),
     ].filter(Boolean))
   }
   draw()
