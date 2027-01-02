@@ -58,16 +58,13 @@ struct Room {
     /// What the model is held to take for the rest of this turn, or 0. For what is too unsure to be
     /// told to others.
     tight: u64 = 0,
+    /// Tokens of the pictures that are in the conversation, but were left out of the last request.
+    withheld: u64 = 0,
     /// How the last request began, and the system prompt of this turn, lent while room is made.
     beginning: Option<Beginning> = .None,
     system: str = "",
     /// The user knows that the conversation was made shorter for that.
     has_told: bool = false,
-}
-
-fn window_of(model: str) -> u64 needs { Model } {
-    let known = Model.window(model)
-    if known == 0 { DEFAULT_WINDOW } else { known }
 }
 
 /// Running work in a line, for the model.
@@ -251,23 +248,31 @@ fn summarize(
     let trouble: Option<str> = .None
     let now = cause == Cause.Asked
     let trigger = if now { "manual" } else { "auto" }
-    let done = gambit.compaction.compact(messages, limit, now, focus, session_state(cfg, board, messages, gambit.compaction.state_room(limit)), still_needed(cfg, board, messages, std.num.min(window, cfg.reach(cfg.model, window).limit)), { request =>
+    let noter = cfg.compaction_model ?? cfg.model
+    let blocked: Option<str> = .None
+    let done = gambit.compaction.compact_for(messages, limit, now, focus, session_state(cfg, board, messages, gambit.compaction.state_room(limit)), still_needed(cfg, board, messages, std.num.min(window, cfg.reach(cfg.model, window).limit)), { =>
         let before = run_hooks(cfg, gambit.hooks.Occasion {
             event: "PreCompact", subject: trigger.clone(),
             data: [("trigger", gambit.hooks.text_value(trigger)), ("custom_instructions", gambit.hooks.text_value(focus))],
         })
-        held_back = before.blocked.clone()
-        if held_back.is_some() { .None } else {
-            Frontend.show(Event.Compacting)
-            let wishes: Vec<str> = [request.focus.trim().clone()]
-            wishes.append_move(before.context.clone())
-            let note = ask_note(cfg, board, room, window, messages, gambit.compaction.NoteRequest { focus: std.text.join(wishes, "\n\n").trim().clone(), ..request.clone() }, cause == Cause.Crowded, mut spent)
-            held_back = note.held_back.clone()
-            trouble = note.trouble.clone()
-            note.text.clone()
+        blocked = before.blocked.clone()
+        if blocked.is_some() { .None } else {
+            // Another model can take in more than the one of the conversation, and then it gets more to read. Not
+            // when nobody says how much.
+            let known = if noter == cfg.model { 0 } else { cfg.known_window(noter) }
+            .Some(gambit.compaction.Reader { tokens: if known == 0 { window } else { known }, wishes: before.context.clone() })
         }
-    }, window)
+    }, { request =>
+        Frontend.show(Event.Compacting)
+        let note = ask_note(cfg, board, room, window, messages, request, cause == Cause.Crowded, mut spent)
+        held_back = note.held_back.clone()
+        trouble = note.trouble.clone()
+        note.text.clone()
+    })
     usage = spent
+    if blocked.is_some() {
+        held_back = blocked
+    }
     if held_back.is_some() {
         return Shortened { held_back }
     }
@@ -398,6 +403,10 @@ fn Room.fit(
     match done.messages {
         .Some(shorter) => {
             room.last = .Some(step)
+            room.beginning = .None
+            if board is .Some(shared) {
+                shared.drop_beginning(cfg)
+            }
             let rest = room.overhead + gambit.compaction.count_tokens(shorter)
             let after = if counted > estimated { rest * counted / std.num.max(estimated, 1) } else { rest }
             room.has_helped = after + limit / FREE_PART <= limit
@@ -453,6 +462,7 @@ pub fn compact_now(cfg: AgentConfig, board: Option<Board>, move messages: Vec<ga
     if done.messages.is_some() && board is .Some(shared) {
         // What was cached is not asked for again.
         shared.state.with { mut state => let_caches_go(mut state, { session => session == cfg.session }) }
+        shared.drop_beginning(cfg)
     }
     match done.messages {
         .Some(shorter) => CompactOutcome { messages: shorter, usage, done: true },

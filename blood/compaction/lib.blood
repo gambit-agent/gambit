@@ -218,17 +218,29 @@ pub fn state_room(limit: u64) -> u64 { std.num.min(limit * STATE_SHARE / 100 * L
 /// Makes a conversation fit into `limit` tokens, or shorter when `now` says the user wants that
 /// before it is full. `write_note` asks a model for the note; without one, a plainer one is put
 /// together. `state` tells what lives outside the messages, such as the plan, and `loaded` is what the model
-/// was given for the whole conversation, such as tools; it is not cut. `reads` is how many tokens the model
-/// that writes the note takes in, when that is more than `limit`. `.None` when there is nothing to remove.
-pub fn compact(
+/// was given for the whole conversation, such as tools; it is not cut. `.None` when there is nothing to remove.
+pub fn compact(messages: Vec<gambit.providers.Message>, limit: u64, now: bool, focus: str, state: str, loaded: str, write_note: |NoteRequest| -> Option<str>) -> Option<Compacted> {
+    compact_for(messages, limit, now, focus, state, loaded, { => .Some(Reader {}) }, { request => write_note(request) })
+}
+
+/// Who writes a note: how many tokens it takes in, when that is more than the limit, and what it is to keep besides
+/// what the user asked for.
+pub struct Reader {
+    pub tokens: u64 = 0,
+    pub wishes: Vec<str> = [],
+}
+
+/// The same when more is to be found out about who writes the note. `find_reader` is asked just before that, and
+/// only when a note is needed. Without an answer no model is asked.
+pub fn compact_for(
     messages: Vec<gambit.providers.Message>,
     limit: u64,
     now: bool,
     focus: str,
     state: str,
     loaded: str,
+    find_reader: || -> Option<Reader>,
     write_note: |NoteRequest| -> Option<str>,
-    reads: u64 = 0,
 ) -> Option<Compacted> {
     let before_tokens = count_tokens(messages)
     if now && before_tokens < MIN_TOKENS {
@@ -277,12 +289,15 @@ pub fn compact(
         previous = before.clone()
     }
     let note_letters = std.num.min(room * NOTE_SHARE / 100, MAX_NOTE_TOKENS) * LETTERS
-    let written = write_note(NoteRequest {
-        transcript: transcript_of(messages, older, std.num.max(room, reads) * TRANSCRIPT_SHARE / 100 * LETTERS),
-        previous: previous.clone(),
-        focus: focus.clone(),
-        max_tokens: note_letters / LETTERS,
-    })
+    let written: Option<str> = match find_reader() {
+        .Some(reader) => write_note(NoteRequest {
+            transcript: transcript_of(messages, older, std.num.max(room, reader.tokens) * TRANSCRIPT_SHARE / 100 * LETTERS),
+            previous: previous.clone(),
+            focus: if reader.wishes.is_empty() { focus.clone() } else { "${focus.trim()}\n\n${std.text.join(reader.wishes, "\n\n")}".trim().clone() },
+            max_tokens: note_letters / LETTERS,
+        }),
+        .None => .None,
+    }
     let note = (written ?? "").trim().clone()
     note = if note.is_empty() { plain_note(older, previous, note_letters) } else { cut_middle(note, note_letters * 2) }
 
