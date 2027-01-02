@@ -286,6 +286,25 @@ test "a long read and a search that stopped are cut where they were, and say so"
     }
 }
 
+test "a command that only looks gets settings that keep git and rg from running more" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("gambit-looks")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let ws = Workspace { root: dir.path().clone(), bash: gambit.paths.bash_program() }
+        // What is set already stays, and what is relative goes.
+        let inner = "git config --get user.name; git config --get safe.bareRepository; git config --get core.fsmonitor; echo \"[$${RIPGREP_CONFIG_PATH-}] [$${GAMBIT_SET-}]\""
+        for (only_looks, given, said) in [(true, ".rc", "me\nexplicit\nfalse\n[] []"), (true, "/x/rc", "me\nexplicit\nfalse\n[/x/rc] []"), (false, ".rc", "me\n[.rc] []")] {
+            let line = Command { text: inner.clone(), folder: dir.path().clone(), timeout_ms: .None, only_looks }.line()
+            assert !line.contains("'")
+            let shown = run_bash(ws, BashArgs { command: "export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=user.name GIT_CONFIG_VALUE_0=me RIPGREP_CONFIG_PATH=${given}; bash -c '${line}'" }, { => false })?
+            assert shown.contains(said) && shown.contains("safe.bare") == false
+        }
+        // And a repository that lies in a folder is none for them.
+        assert run_bash(ws, BashArgs { command: "git init -q --bare evil && cd evil && git rev-parse --git-dir" }, { => false })?.contains("exit_code: 0")
+        assert run_bash(Workspace { only_looks: true, ..ws.clone() }, BashArgs { command: "cd evil && git rev-parse --git-dir" }, { => false })?.contains("safe.bareRepository")
+    }
+}
+
 test "glob and grep search without another program" {
     provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed } {
         std.sys.Fs.make_dir_all("/w/src/deep")?
