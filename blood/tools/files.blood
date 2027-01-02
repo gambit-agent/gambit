@@ -3,6 +3,11 @@ namespace gambit.tools
 
 pub const MAX_LINE_CHARS: u64 = 2_000
 const DEFAULT_READ_LIMIT: u64 = 2_000
+/// A file that was read without saying which part comes whole up to this size, and of a longer one only a page. It
+/// stays in the conversation and is paid for with every step. Smaller ones are not worth it: whoever names a file
+/// mostly needs it.
+const WHOLE_FILE: u64 = 45_000
+const FILE_PAGE: u64 = 30_000
 
 /// A path a tool may use.
 pub struct Target {
@@ -347,12 +352,16 @@ fn read_path(ws: Workspace, args: ReadArgs, visible: |str, str| -> bool) -> str 
     }
     must_be_there(ws, target)?
     let (from, to) = page(total, args.offset, args.limit, target.display, "lines")?
-    if ws.result_chars < MAX_RESULT_CHARS {
+    let most = ws.result_chars
+    if args.offset.is_none() && args.limit.is_none() && rows.fold(0u64, { sum, row => sum + row.len() + 1 }) > WHOLE_FILE {
+        most = std.num.min(most, FILE_PAGE)
+    }
+    if most < MAX_RESULT_CHARS {
         // Whole lines, so that the next page begins where this one ends.
         let size: u64 = 0
         let kept = rows.find_index({ row =>
             size += row.len() + 1
-            size > ws.result_chars
+            size > most
         }) ?? rows.len()
         rows.truncate(std.num.max(kept, 1))
         to = from + rows.len()
@@ -363,7 +372,7 @@ fn read_path(ws: Workspace, args: ReadArgs, visible: |str, str| -> bool) -> str 
         "(End of file - total ${total} lines)"
     }
     let body = std.text.join(rows, "\n")
-    let shown = clip("<path>${target.display}</path>\n<type>file</type>\n<content>\n${body}\n\n${footer}${note}\n</content>", if ws.result_chars < MAX_RESULT_CHARS { 2 * MAX_RESULT_CHARS } else { MAX_RESULT_CHARS })
+    let shown = clip("<path>${target.display}</path>\n<type>file</type>\n<content>\n${body}\n\n${footer}${note}\n</content>", if most < MAX_RESULT_CHARS { 2 * MAX_RESULT_CHARS } else { MAX_RESULT_CHARS })
     // It stands at the end, where a long page is cut.
     if note.is_empty() || shown.ends_with("${note}\n</content>") { shown } else { "${shown}${note}" }
 }

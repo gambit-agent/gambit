@@ -11,12 +11,9 @@ pub const STEP_BYTES: u64 = 98_304
 /// A server may print for days. Do not let it fill the user's disk.
 const LOG_BYTES: u64 = 64 * 1024 * 1024
 
-fn output_folder(data_dir: str, session: str) -> str {
-    if data_dir.is_empty() || session.is_empty() {
-        return ""
-    }
-    gambit.paths.join(gambit.paths.join(gambit.paths.join(data_dir, "conversations"), session), "output")
-}
+fn conversation_folder(data_dir: str, session: str) -> str { gambit.paths.join(gambit.paths.join(data_dir, "conversations"), session) }
+
+fn output_folder(data_dir: str, session: str) -> str { if data_dir.is_empty() || session.is_empty() { "" } else { gambit.paths.join(conversation_folder(data_dir, session), "output") } }
 
 /// A new file, never an existing path supplied by the model.
 fn open_output(folder: str, path: str) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -166,17 +163,38 @@ fn preview_command(text: str, notice: str) -> str {
     "${excerpt(compact, limit)}\n${notice}"
 }
 
-fn save_result(cfg: AgentConfig, text: str) -> str needs { std.sys.Fs, std.sys.Random } {
+/// Begins the names of files with web pages.
+const WEB: str = "web-"
+
+/// Saves a result as the hooks left it, and answers with the path. All of them are written here, except
+/// what commands print, which is saved while it comes.
+fn save_text(cfg: AgentConfig, text: str, kind: str = "") -> Option<str> needs { std.sys.Fs, std.sys.Random } {
     let folder = output_folder(cfg.data_dir, cfg.session)
-    let failed = "[could not save full output]"
     if cfg.side || folder.is_empty() {
+        return .None
+    }
+    let path = gambit.paths.join(folder, "${kind}${new_id() ?? return .None}.txt")
+    let fd = open_output(folder, path) ?? return .None
+    let wrote = try std.sys.Fs.write_all(fd, text)
+    if (try std.sys.Fs.close(move fd)).is_err() || wrote.is_err() {
+        // Nobody is told of it, and a part of it would only take room.
+        std.sys.Fs.remove(path) ?? ()
+        return .None
+    }
+    .Some(path)
+}
+
+fn save_result(cfg: AgentConfig, text: str) -> str needs { std.sys.Fs, std.sys.Random } {
+    if cfg.side || output_folder(cfg.data_dir, cfg.session).is_empty() {
         return "[output not saved]"
     }
-    let id = new_id() ?? return failed
-    let path = gambit.paths.join(folder, "${id}.txt")
-    let fd = open_output(folder, path) ?? return failed
-    let wrote = try std.sys.Fs.write_all(fd, text)
-    if (try std.sys.Fs.close(move fd)).is_err() || wrote.is_err() { failed } else { saved_notice(path) }
+    if save_text(cfg, text) is .Some(path) { saved_notice(path) } else { "[could not save full output]" }
+}
+
+/// The path in the note about a file that holds all a command printed.
+fn path_in(link: str) -> Option<str> {
+    let rest = link.strip_prefix("[Full output: ") ?? return .None
+    .Some((rest.strip_suffix(" ${HOW_TO_READ}]") ?? return .None).clone())
 }
 
 /// The last line of a result when it names a file of this conversation that is there. A command can
@@ -189,7 +207,8 @@ fn link_in(cfg: AgentConfig, text: str) -> Option<str> needs { std.sys.Fs } {
     if saved_file(cfg, gambit.tools.ReadArgs { path }).is_some() { .Some(link) } else { .None }
 }
 
-/// The result of a command within `budget`. One whose output is in a file already keeps the link.
+/// Any other result within `budget`, and what `shorten` has left too long for the window: its two ends and where
+/// the rest is. One whose output is in a file already keeps the link.
 fn fit_result(cfg: AgentConfig, move text: str, budget: u64) -> str needs { std.sys.Fs, std.sys.Random } {
     let limit = std.num.min(COMMAND_BYTES + FRAME_BYTES, budget)
     if text.len() <= limit {
@@ -203,6 +222,10 @@ fn fit_result(cfg: AgentConfig, move text: str, budget: u64) -> str needs { std.
         let head = text[0..text.find("\n") ?? 0].clone()
         return if head.starts_with("exit_code: ") && head.len() + 2 + link.len() <= limit { "${head}\n\n${link}" } else { link }
     }
+    if limit >= LEAST_ROOM && shorten_text(cfg, text, Parts { head: (limit - AROUND) / 2, tail: (limit - AROUND) / 2, errors: 0 }) is .Some(short) {
+        return short
+    }
+    // Hardly any room, or no file.
     let note = save_result(cfg, text)
     if note.len() + 1 >= limit {
         return excerpt(note, limit)
@@ -210,25 +233,34 @@ fn fit_result(cfg: AgentConfig, move text: str, budget: u64) -> str needs { std.
     "${excerpt(text, limit - note.len() - 1)}\n${note}"
 }
 
-/// The first hits of a search that fit into `most` letters, how many there are, and where all of them stand. `said`
-/// are the lines at its end about what the search has left out. They stay.
-fn fit_hits(cfg: AgentConfig, text: str, most: u64, said: str = "") -> str needs { std.sys.Fs, std.sys.Random } {
-    // A hook can have put something else in the place of the result.
-    let ending = if !said.is_empty() && text.ends_with("\n${said}") { "\n${said}" } else { "" }
-    let lines: Vec<str> = text[0..text.len() - ending.len()].lines().map { line => line.clone() }
-    // The search itself stops at some point, and says so at the end.
-    let is_cut = lines[lines.len() - 1].starts_with("[truncated")
-    let is_all = !is_cut && !ending.contains("(Stopped after ")
-    let total = lines.filter({ line => !line.is_empty() && line != "..." }).len() - (if is_cut { 1 } else { 0 })
-    let note = save_result(cfg, text)
-    let room = most - std.num.min(note.len() + ending.len() + 100, most / 2)
-    let size: u64 = 0
-    let shown = lines.find_index({ line =>
-        size += line.len() + 1
-        size > room
-    }) ?? lines.len()
-    let first = if shown == 0 { excerpt(lines[0], room) } else { std.text.join(lines.slice(0, shown), "\n") }
-    "${first}\n\n[Shown: ${std.num.max(shown, 1)} of ${if is_all { "" } else { "more than " }}${total}. Search more narrowly to see others.]\n${note}${ending}"
+@derive(std.Json)
+struct Forked {
+    forkedFrom: Option<str> = .None,
+}
+
+/// Forks of forks that are looked at, should the files go round in a circle.
+const MAX_FORKS: u64 = 50
+
+/// The conversation with this saved output: this one, or one it was forked from, whose messages it begins
+/// with.
+fn owner_of(cfg: AgentConfig, path: str) -> Option<str> needs { std.sys.Fs } {
+    let session = cfg.session.clone()
+    for _ in 0..MAX_FORKS {
+        let folder = output_folder(cfg.data_dir, session)
+        if folder.is_empty() || !gambit.paths.contains(gambit.paths.join(cfg.data_dir, "conversations"), path) {
+            return .None
+        }
+        if gambit.paths.contains(folder, path) {
+            return .Some(session)
+        }
+        let about = gambit.files.read(gambit.paths.join(conversation_folder(cfg.data_dir, session), "meta.json")) ?? return .None
+        let origin = std.json.decode<Forked>(about) ?? return .None
+        session = (origin.forkedFrom ?? return .None).clone()
+        if session.contains("/") || session.contains("\\") || session.contains("..") {
+            return .None
+        }
+    }
+    .None
 }
 
 /// Where the saved output really is that a call of `read` names, or `.None`. Only a file of this
@@ -238,41 +270,53 @@ fn saved_file(cfg: AgentConfig, args: gambit.tools.ReadArgs) -> Option<str> need
     if !gambit.paths.is_absolute(args.path) || !args.path.ends_with(".txt") {
         return .None
     }
-    let folder = output_folder(cfg.data_dir, cfg.session)
-    if folder.is_empty() || !gambit.paths.contains(folder, args.path) {
-        return .None
-    }
+    let session = owner_of(cfg, args.path) ?? return .None
+    let folder = output_folder(cfg.data_dir, session)
     let name = gambit.paths.display(folder, args.path)
-    let id = name.strip_suffix(".txt") ?? return .None
+    let stem = name.strip_suffix(".txt") ?? return .None
+    let id = stem.strip_prefix(WEB) ?? stem
     if (try std.Uuid.parse(id)).is_err() {
         return .None
     }
     let actual = std.sys.Fs.resolve(args.path) ?? return .None
-    let expected = gambit.paths.join(output_folder(std.sys.Fs.resolve(cfg.data_dir) ?? return .None, cfg.session), name)
+    let expected = gambit.paths.join(output_folder(std.sys.Fs.resolve(cfg.data_dir) ?? return .None, session), name)
     if gambit.paths.same(actual, expected) { .Some(actual) } else { .None }
 }
 
-/// Whether a call reads output that was kept for this conversation, which is free wherever it lies.
-fn is_saved_output(cfg: AgentConfig, call: gambit.providers.ToolCall) -> bool needs { std.sys.Fs } {
-    gambit.tools.canonical_id(call.function.name) == "read" && (try gambit.tools.parse_args<gambit.tools.ReadArgs>(call.function.arguments)) is .Ok(args) && saved_file(cfg, args).is_some()
+/// The saved output that a call reads or searches, and whether it is a web page.
+fn saved_target(cfg: AgentConfig, name: str, arguments: str) -> Option<(str, bool)> needs { std.sys.Fs } {
+    let path = match name {
+        "read" => (gambit.tools.parse_args<gambit.tools.ReadArgs>(arguments) ?? return .None).path.clone(),
+        "grep" => ((gambit.tools.parse_args<gambit.tools.GrepArgs>(arguments) ?? return .None).path ?? return .None).clone(),
+        _ => return .None,
+    }
+    let actual = saved_file(cfg, gambit.tools.ReadArgs { path: path.clone() }) ?? return .None
+    .Some((actual, gambit.paths.to_slash(path).contains("/output/${WEB}")))
 }
 
-/// A page of saved output, when that is what the call reads.
+/// Whether a call reads or searches output that was kept for this conversation, which is free wherever it lies.
+fn is_saved_output(cfg: AgentConfig, call: gambit.providers.ToolCall) -> bool needs { std.sys.Fs } { saved_target(cfg, gambit.tools.canonical_id(call.function.name), call.function.arguments).is_some() }
+
+/// A page of saved output, or the lines of it that fit, when that is what the call asks for.
 fn saved_read(cfg: AgentConfig, call: gambit.providers.ToolCall) -> Option<gambit.tools.ToolResult> needs { std.sys.Fs } {
-    if gambit.tools.canonical_id(call.function.name) != "read" {
-        return .None
+    let name = gambit.tools.canonical_id(call.function.name)
+    let (actual, is_page) = saved_target(cfg, name, call.function.arguments) ?? return .None
+    let found = if name == "grep" {
+        text_result(try gambit.tools.grep_log(cfg.workspace.vault, actual, gambit.tools.parse_args<gambit.tools.GrepArgs>(call.function.arguments) ?? return .None, cfg.workspace.result_chars))
+    } else {
+        text_result(try gambit.tools.read_log(cfg.workspace.vault, actual, gambit.tools.parse_args<gambit.tools.ReadArgs>(call.function.arguments) ?? return .None, cfg.workspace.result_chars))
     }
-    let args = gambit.tools.parse_args<gambit.tools.ReadArgs>(call.function.arguments) ?? return .None
-    let actual = saved_file(cfg, args) ?? return .None
-    .Some(text_result(try gambit.tools.read_log(cfg.workspace.vault, actual, args, cfg.workspace.result_chars)))
+    if is_page && found.ok {
+        found.text = gambit.web.saved_part(found.text)
+    }
+    .Some(found)
 }
 
 /// The same for a script, which gets the text itself.
 fn saved_plain(cfg: AgentConfig, name: str, arguments: str) -> Option<gambit.tools.PlainResult> needs { std.sys.Fs } {
-    if name != "read" {
-        return .None
+    let (actual, _) = saved_target(cfg, name, arguments) ?? return .None
+    if name == "grep" {
+        return .Some(gambit.tools.plain_result_of(text_result(try gambit.tools.grep_log(cfg.workspace.vault, actual, gambit.tools.parse_args<gambit.tools.GrepArgs>(arguments) ?? return .None))))
     }
-    let args = gambit.tools.parse_args<gambit.tools.ReadArgs>(arguments) ?? return .None
-    let actual = saved_file(cfg, args) ?? return .None
-    .Some(gambit.tools.plain_result_of(text_result(try gambit.tools.read_log_plain(actual, args))))
+    .Some(gambit.tools.plain_result_of(text_result(try gambit.tools.read_log_plain(actual, gambit.tools.parse_args<gambit.tools.ReadArgs>(arguments) ?? return .None))))
 }

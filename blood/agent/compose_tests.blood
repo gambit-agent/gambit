@@ -201,7 +201,7 @@ test "results are as long as the window has room for, and the next page begins w
         gambit.files.save("/w/a.txt", "${"x".repeat(99)}\n".repeat(400)) ?? ()
         let results = results_of(AgentConfig { window: 8_000, data_dir: "/data", ..rich(0) }, [[("read", "{\"path\":\"a.txt\"}")], [("mcp__docs__long", "{}")], [("read", "{\"path\":\"a.txt\",\"offset\":32}")]])
         assert results.len() == 3 && results.all({ text => text.len() < 3_500 })
-        assert results[0].contains("(Showing lines 1-30 of 400. Use offset=31 to continue.)") && results[1].contains("[Full output: ") && results[2].contains("32: ")
+        assert results[0].contains("(Showing lines 1-30 of 400. Use offset=31 to continue.)") && results[1].contains("To see them: read with path ") && results[2].contains("32: ")
         // Where there is room, they are as they were.
         for window in [0u64, 128_000, 200_000] {
             assert result_chars(window) == gambit.tools.MAX_RESULT_CHARS && step_chars(window) == WHOLE
@@ -220,7 +220,7 @@ test "all results of a step share a quarter of the window, and what a short one 
         let size: u64 = 0
         for text in many {
             size += text.len()
-            assert text.contains("to continue.)") || text.contains("[Full output: ")
+            assert text.contains("to continue.)") || text.contains("read with path ") || text.contains("read or grep with path ") || text.contains("[Full output: ")
         }
         assert many.len() == 8 && size > 12_000 && size < 18_000
         let uneven = results_of(cfg, [[("read", "{\"path\":\"b.txt\"}"), ("read", "{\"path\":\"b.txt\"}"), long.clone(), long.clone()]])
@@ -230,7 +230,7 @@ test "all results of a step share a quarter of the window, and what a short one 
         gambit.files.save(saved, "y".repeat(9_000)) ?? ()
         let log = ("read", "{\"path\":\"${saved}\"}")
         let pages = results_of(AgentConfig { window: 8_000, ..cfg.clone() }, [[log.clone(), log.clone(), log.clone(), log.clone(), log.clone(), log]])
-        assert pages.len() == 6 && pages.all({ text => text.contains("yyyy") && text.contains("[Use offset=2 to continue.") && !text.contains("[Full output: ") })
+        assert pages.len() == 6 && pages.all({ text => text.contains("yyyy") && text.contains("[Use offset=2 to continue.") && !text.contains("read with path ") })
         // In a large one each has all of it.
         let whole = results_of(AgentConfig { window: 128_000, ..cfg.clone() }, [[long.clone(), long.clone(), long.clone()]])
         assert whole.all({ text => text.contains("(End of file - total 400 lines)") })
@@ -246,14 +246,14 @@ test "a search says how many hits there are and how many are shown, and a script
         let cfg = AgentConfig { window: 16_000, data_dir: "/data", ..rich(0) }
         let count = ("runScript", "{\"description\":\"d\",\"code\":\"local _, n = call('grep', { pattern = 'hit' }):gsub('hit', '') return n\"}")
         let found = results_of(cfg, [[("grep", "{\"pattern\":\"hit\"}")], [("glob", "{\"pattern\":\"many/*.md\"}")], [count]])
-        for (text, total, mark) in [(found[0].clone(), 1_500u64, "a.txt:"), (found[1].clone(), 300, "file-with-a-long-name-")] {
-            let shown = text.lines().filter({ line => line.contains(mark) }).len()
-            assert text.len() <= 6_400 && shown > 20 && shown < total && text.contains("[Shown: ${shown} of ${total}. Search more narrowly to see others.]\n[Full output: ")
-        }
+        let hits = found[0].lines().filter({ line => line.contains(":hit ") }).len()
+        assert found[0].len() <= 6_400 && hits >= 20 && found[0].contains("(${1_500 - hits} more)\n[1500 lines in 1 file fit. To see all of them: read or grep with path ")
+        let names = found[1].lines().filter({ line => line.contains("file-with-a-long-name-") }).len()
+        assert found[1].len() <= 6_400 && names > 20 && found[1].contains("\n[${names} of 300 are shown. To see the others: read or grep with path ")
         // Behind the search that it made.
         assert found[found.len() - 1] == "1500"
         // As long as they were where there is room.
-        assert !results_of(AgentConfig { window: 128_000, ..cfg.clone() }, [[("grep", "{\"pattern\":\"hit\"}")]])[0].contains("Shown: ")
+        assert !results_of(AgentConfig { window: 128_000, ..cfg.clone() }, [[("glob", "{\"pattern\":\"many/*.md\"}")]])[0].contains(" are shown.")
     }
 }
 
@@ -267,7 +267,7 @@ test "what a search left out is still said when its hits are cut for a small win
         let steps: Vec<Vec<(str, str)>> = [[("grep", "{\"pattern\":\"hit\",\"path\":\"/far\"}")], [("glob", "{\"pattern\":\"many/*.md\",\"path\":\"/far\"}")]]
         for window in [8_000u64, 16_000, 128_000] {
             let found = results_of(AgentConfig { window, data_dir: "/data", ..rich(0) }, steps.clone())
-            assert found[0].ends_with("\n(1 file over 50 MB left out.)") && found[0].contains("/far/a.txt:1:hit") && found[0].contains(" of 1000. ") == (window < 128_000)
+            assert found[0].ends_with("\n(1 file over 50 MB left out.)") && found[0].contains("/far/a.txt\n1:hit") && found[0].contains("[1000 lines in 1 file fit")
             assert found[1].contains("\n(Stopped after ") && found[1].ends_with("Use a narrower pattern or path.)") && found[1].contains(" of more than 1") == (window < 128_000)
             assert window == 128_000 || found.all({ text => text.len() <= window * 4 / 10 })
         }

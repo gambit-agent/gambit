@@ -160,6 +160,54 @@ fn PageReader.feed_log(mut reader: PageReader, chunk: [u8]) {
     }
 }
 
+/// Where the row that begins at `at` ends, its line break included: as `feed_log` counts rows.
+pub fn row_end(text: [u8], at: u64) -> u64 {
+    let stop = std.num.min(text.len(), at + MAX_LINE_CHARS)
+    let end = std.bytes.find_byte(text, at, stop, '\n')
+    if end == text.len() {
+        return end
+    }
+    if text[end] == '\n' { end + 1 } else { at + std.bytes.utf8_safe_prefix_len(text[at..end], end - at) }
+}
+
+/// The rows of a saved log that fit a pattern, with the numbers `read_log` takes. Made for a log already
+/// checked by the caller. The pattern is looked for in whole lines: of one that goes over several rows of
+/// 2000 bytes, those come that have a part of what fits.
+pub fn grep_log(vault: gambit.secrets.Vault, path: str, args: GrepArgs, most: u64 = LOG_PAGE) -> str needs { std.sys.Fs } fails { ToolError } {
+    if args.pattern.trim().is_empty() {
+        fail ToolError { message: "Parameter \"pattern\" must be a non-empty string." }
+    }
+    let search = compile_search(args.pattern)?
+    let text = vault.hide_lines(std.text.from_utf8_lossy(std.sys.Fs.read(path) catch { std.sys.IoError { .. } => fail ToolError { message: "Cannot read the saved output." } }))
+    let out = ""
+    let at: u64 = 0
+    let row: u64 = 0
+    while at < text.len() {
+        let end = std.bytes.find_byte(text, at, text.len(), '\n')
+        let line = text[at..if end > at && text.byte(end - 1) == '\r' { end - 1 } else { end }]
+        let hit = search.line.find_bytes_at(line, 0)
+        let begin = at
+        // Rows end with their line, so the next one begins with a row.
+        while at <= end && at < text.len() {
+            let next = row_end(text, at)
+            row += 1
+            // Those before the row have been passed.
+            while hit is .Some(span) && begin + span.hi <= at && (span.hi > span.lo || begin + span.lo < at) {
+                hit = if span.hi < line.len() { search.line.find_bytes_at(line, std.num.max(span.hi, span.lo + 1)) } else { .None }
+            }
+            if hit is .Some(span) && begin + span.lo < std.num.max(next, at + 1) {
+                let shown = "${row}: ${text[at..next].trim_end()}\n"
+                if !out.is_empty() && out.len() + shown.len() > std.num.min(most, LOG_PAGE) {
+                    return "${out}[There are more. Use a narrower pattern.]"
+                }
+                out.push(shown)
+            }
+            at = next
+        }
+    }
+    if out.is_empty() { NO_MATCHES.clone() } else { out }
+}
+
 /// Most of a saved log in one page.
 const LOG_PAGE: u64 = 30_000
 

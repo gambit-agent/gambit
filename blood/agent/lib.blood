@@ -38,8 +38,9 @@ pub enum Event {
     ToolStart { call: gambit.providers.ToolCall, preamble: Option<str> }
     /// The tool returned; `output` is what the model sees, and `pictures` go with it. `step` is the one the
     /// model called it in, or 0, and `made` the call to the letter as it wrote it: a conversation that is
-    /// opened again has to be sent as it was, or the provider has cached it for nothing.
-    ToolEnd { call: gambit.providers.ToolCall, preamble: Option<str>, output: str, status: ToolStatus, pictures: Vec<gambit.providers.Picture> = [], step: u64 = 0, made: Option<gambit.providers.FunctionCall> = .None }
+    /// opened again has to be sent as it was, or the provider has cached it for nothing. `shown` is what the
+    /// user sees, when that is more.
+    ToolEnd { call: gambit.providers.ToolCall, preamble: Option<str>, output: str, status: ToolStatus, pictures: Vec<gambit.providers.Picture> = [], step: u64 = 0, made: Option<gambit.providers.FunctionCall> = .None, shown: Option<str> = .None }
     /// Older messages are being summarized.
     Compacting,
     /// `summary` now stands for all messages but the last `kept` and the request being worked on.
@@ -571,13 +572,15 @@ fn changes_files(call: gambit.providers.ToolCall) -> bool {
 /// Runs the hooks after a call, and adds what they and those before had to say. Also tells whether
 /// they put something else in the place of the result. `room` is what a command may put into the
 /// conversation, and 0 for a script, which gets all of it. Nobody gets a key that is in the result,
-/// neither the hooks nor whoever asked, and none that a hook adds.
+/// neither the hooks nor whoever asked, and none that a hook adds. What is saved to a file here is what
+/// the hooks have left.
 fn close_call(cfg: AgentConfig, ready: ClearedCall, move result: gambit.tools.ToolResult, room: u64 = 0) -> (gambit.tools.ToolResult, ToolStatus, bool) needs { Frontend, Outside, std.sys.Fs, std.sys.Process, std.sys.Random } {
     let vault = cfg.workspace.vault
     if changes_files(ready.call) {
         vault.search(true)
     }
     result.text = vault.hide(std.mem.take(mut result.text))
+    result.whole = vault.hide(std.mem.take(mut result.whole))
     if result.answer is .Some(list) {
         result.answer = .Some(vault.hide_latest(list.clone()))
     }
@@ -593,16 +596,24 @@ fn close_call(cfg: AgentConfig, ready: ClearedCall, move result: gambit.tools.To
         // They may show just what the hook took out.
         result.pictures = []
     }
-    // Only commands: whoever reads a file has asked for that part of it. What hooks add comes whole.
-    if room > 0 && gambit.tools.canonical_id(ready.call.function.name) == "bash" {
+    let is_command = gambit.tools.canonical_id(ready.call.function.name) == "bash"
+    let short: Option<str> = if room > 0 { shorten(cfg, ready.call, result, after.result.is_some(), room) } else { .None }
+    // What hooks add comes whole.
+    if short is .Some(text) {
+        let whole = std.mem.replace(mut result.text, text.clone())
+        result.shown = .Some(if is_command { excerpt(whole, COMMAND_BYTES + FRAME_BYTES) } else { whole })
+    } else if room > 0 && is_command {
         result.text = fit_result(cfg, std.mem.take(mut result.text), room)
-    } else if room > 0 && cfg.workspace.result_chars < gambit.tools.MAX_RESULT_CHARS && gambit.tools.is_search(ready.call.function.name) && result.text.len() > cfg.workspace.result_chars {
-        result.text = fit_hits(cfg, result.text, cfg.workspace.result_chars, result.note)
     }
+    result.whole = ""
     let notes = ready.notes.clone()
     notes.append_move(after.context.clone())
     if !notes.is_empty() {
-        result.text = "${result.text}\n\n${vault.hide(gambit.hooks.context_text(notes))}"
+        let added = vault.hide(gambit.hooks.context_text(notes))
+        result.text = "${result.text}\n\n${added}"
+        if result.shown is .Some(text) {
+            result.shown = .Some("${text}\n\n${added}")
+        }
     }
     // Last, because a hook may have formatted the file.
     if result.ok && gambit.permissions.is_file_change(gambit.tools.canonical_id(ready.call.function.name)) {
@@ -1560,18 +1571,24 @@ fn run_fitted(
                 run_call(cfg, board, offered, real, mut limits, plan.model, messages, last_request_len, std.num.min(room, longest), longest)
             }
             let output = result.text.clone()
+            let whole = std.mem.take(mut result.shown)
             if result.answer is .Some(list) {
                 if calls.len() == 1 && cfg.answer.is_none() && !Frontend.stopped() {
                     delivered = .Some(list.clone())
                 } else {
                     output = "${list}\n\n${output}"
+                    if whole is .Some(text) {
+                        whole = .Some("${list}\n\n${text}")
+                    }
                 }
             }
             // Otherwise a few long results would push out everything else. What is loaded was found to fit, and a read
             // has one line at least, however long.
             let most = if gambit.tools.canonical_id(real.function.name) == "read" { std.num.max(longest, gambit.tools.MAX_LINE_CHARS) + FRAME_BYTES } else { longest + std.num.clamp(longest / 4, LEAST_TEXT, FRAME_BYTES) }
             if longest < gambit.tools.MAX_RESULT_CHARS && output.len() > most && real.function.name != FIND_TOOLS {
-                output = fit_result(cfg, std.mem.take(mut output), longest)
+                let all = std.mem.take(mut output)
+                output = fit_result(cfg, all.clone(), longest)
+                whole = .Some((whole ?? all).clone())
             }
             step_left -= std.num.min(output.len(), step_left)
             // Each piece of work may take as many steps as an agent of its own.
@@ -1594,8 +1611,10 @@ fn run_fitted(
             let pictures = std.mem.take(mut result.pictures)
             let shown = pictures.clone()
             messages.push(gambit.providers.Message { pictures, ..gambit.providers.tool_message(call.id.clone(), output.clone()) })
-            Frontend.show(Event.ToolEnd { call: real.clone(), preamble: preamble.clone(), output: output.clone(), status, pictures: shown, step: steps, made: .Some(call.function.clone()) })
-            tell_hidden(cfg, output)
+            // A key in what was left out is news as well.
+            let hidden_in = (whole ?? output).clone()
+            Frontend.show(Event.ToolEnd { call: real.clone(), preamble: preamble.clone(), output, status, pictures: shown, step: steps, made: .Some(call.function.clone()), shown: whole })
+            tell_hidden(cfg, hidden_in)
             // Only the first call of a step has the step's text as its reason.
             preamble = .None
         }
