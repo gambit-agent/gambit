@@ -107,10 +107,12 @@ They live in `~/.gambit/config.json` (under `GAMBIT_DATA_HOME` when set), and ev
 |---|---|---|
 | `theme` | `"dark-blood"` | The colours. [Themes](themes.md) has all names, with a picture of each |
 | `sidebar` | `true` | Show the sidebar when there is room |
+| `notifications` | `"desktop"` | How you are called when Gambit asks something, or has worked for 10 seconds or more and ended, while its window is not in front: `desktop`, `bell` (for tmux and terminals that show no notifications) or `off`. Only where the terminal tells whether it is in front: tmux needs `focus-events on` |
 | `showThinking` | `false` | Show what the model thinks |
 | `nextSteps` | `true` | End answers with what could come next |
 | `lsp` | `true` | Use [language servers](lsp.md) |
 | `updateCheck` | `true` | Look for a [newer release](../INSTALL.md#update) when the terminal UI starts, by asking GitHub |
+| `trace` | `false` | Record every request to a model, so that `gambit trace` can show its prompt and tools, too. A trace holds everything the model was sent, also what it read in files, but not your keys to providers, and of `/side` only the numbers. It is kept in the folder of the conversation and deleted with it. Turned on, it counts from the next message, and turned off at once. `GAMBIT_TRACE=1` does it for one run, and does not count in `.env` |
 | `imageProtocol` | `"blocks"` | How [images](guide.md#images) are drawn: `blocks`, `auto` (sharp where the terminal can), `kitty` or `sixel` |
 | `sandbox` | `false` | Confine the commands that Gambit runs: `true`, or `{"enabled": true, "network": false, "writable": ["..."]}`; see [Sandbox](sandbox.md) |
 | `spendingLimit` | none | US dollars a conversation may cost before Gambit asks, unless it has a limit of its own |

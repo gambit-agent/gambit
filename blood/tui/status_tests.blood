@@ -1,0 +1,225 @@
+namespace gambit.tui
+
+priv fn at_rest() -> AppState { new_state(Setup { model: "m", session: "s" }) }
+
+priv fn ended(mut s: AppState, error: Option<str>, interrupted: bool) { apply_msg(mut s, .TurnDone { context: 0, cost: 0.0, error: error.clone(), interrupted }) }
+
+priv fn work_of(kind: gambit.agent.TaskKind, status: gambit.agent.TaskStatus) -> gambit.agent.Task {
+    gambit.agent.Task { id: "side-1", kind, title: "t", status, background: true, session: "s" }
+}
+
+test "a question comes before work, and work before how the last turn ended" {
+    let s = at_rest()
+    assert moment_of(s) == .Idle
+    begin_turn(mut s, .Continue)
+    assert moment_of(s) == .Working
+    apply_msg(mut s, .Ask(Question { subject: "Execute shell command: curl -H 'token: made-up'" }))
+    assert moment_of(s) == .AsksPermission
+    apply_msg(mut s, .Withdraw)
+    apply_msg(mut s, .AskAll { who: "", questions: [gambit.tools.Question { question: "Which token?", header: "Token", options: [gambit.tools.Choice { label: "made-up", description: "" }] }] })
+    assert moment_of(s) == .AsksQuestion
+    apply_msg(mut s, .Withdraw)
+    apply_msg(mut s, .ReviewPlan("# Plan"))
+    assert moment_of(s) == .ShowsPlan
+    apply_msg(mut s, .Withdraw)
+    assert moment_of(s) == .Working
+    ended(mut s, .None, false)
+    assert moment_of(s) == .Done
+    begin_turn(mut s, .Continue)
+    ended(mut s, .Some("no"), false)
+    assert moment_of(s) == .Failed
+    begin_turn(mut s, .Continue)
+    ended(mut s, .None, true)
+    assert moment_of(s) == .Idle
+}
+
+test "the end of a turn is shown until the user is there" {
+    for (ev, is_there) in [
+        (terminal.Event.Focus(false), false), (terminal.Event.Focus(true), true), (terminal.Event.DeviceAttrs, false), (terminal.Event.Key { code: 'a', mods: 0, kind: terminal.KEY_PRESS }, true),
+        (terminal.Event.Key { code: 'a', mods: 0, kind: terminal.KEY_RELEASE }, false), (terminal.Event.Mouse { kind: terminal.MOUSE_PRESS, button: 0, col: 1, row: 1, mods: 0 }, true),
+        (terminal.Event.Mouse { kind: terminal.MOUSE_MOVE, button: 0, col: 1, row: 1, mods: 0 }, false),
+    ] {
+        let s = at_rest()
+        begin_turn(mut s, .Continue)
+        ended(mut s, .None, false)
+        let action = handle_event(mut s, ev, [], 1)
+        assert moment_of(s) == if is_there { Moment.Idle } else { Moment.Done }
+        // Only a frame tells the terminal.
+        assert !is_there || action == tui.Action.Redraw
+    }
+    // A click on something does not come as an event.
+    let s = at_rest()
+    s.signal.outcome = .Failed
+    apply_msg(mut s, .Click(.Page))
+    assert moment_of(s) == .Idle
+}
+
+test "another conversation has not ended with anything, and taking back a message is no work" {
+    let s = at_rest()
+    s.signal.outcome = .Done
+    apply_msg(mut s, .Opened { id: "other", blocks: [], tokens: 0, goal: "", used: gambit.providers.Usage {}, title: "" })
+    assert moment_of(s) == .Idle
+    begin_turn(mut s, .Rewind)
+    ended(mut s, .None, false)
+    assert moment_of(s) == .Idle
+    begin_turn(mut s, .Rewind)
+    ended(mut s, .Some("There is no message to undo."), false)
+    assert moment_of(s) == .Failed
+}
+
+test "agents beside a finished turn are work, a server or a loop is not" {
+    for (kind, now) in [(gambit.agent.TaskKind.Agent, Moment.Working), (gambit.agent.TaskKind.Workflow, Moment.Working), (gambit.agent.TaskKind.Command, Moment.Done), (gambit.agent.TaskKind.Loop, Moment.Done)] {
+        let s = at_rest()
+        s.signal.outcome = .Done
+        s.tasks = [work_of(kind, .Running)]
+        assert moment_of(s) == now
+    }
+}
+
+test "turns that start by themselves are work and end like others" {
+    let s = at_rest()
+    s.has_mail = true
+    tend(mut s)
+    assert moment_of(s) == .Working
+    ended(mut s, .None, false)
+    assert moment_of(s) == .Done
+    s.has_due = true
+    tend(mut s)
+    assert s.jobs == [Job.Continue, Job.RunLoop] && moment_of(s) == .Working
+    ended(mut s, .Some("no"), false)
+    assert moment_of(s) == .Failed
+}
+
+test "a side conversation works and ends without a turn" {
+    for (status, now) in [(gambit.agent.TaskStatus.Completed, Moment.Done), (gambit.agent.TaskStatus.Failed, Moment.Failed), (gambit.agent.TaskStatus.Cancelled, Moment.Idle)] {
+        let s = at_rest()
+        s.side = "side-1"
+        follow_side(mut s)
+        assert moment_of(s) == .Idle
+        s.tasks = [work_of(.Side, .Running)]
+        follow_side(mut s)
+        assert moment_of(s) == .Working
+        s.tasks = [work_of(.Side, status)]
+        follow_side(mut s)
+        assert moment_of(s) == now
+        // Once, not as long as the task is listed.
+        let _ = note_seen(mut s)
+        follow_side(mut s)
+        assert moment_of(s) == .Idle
+    }
+}
+
+test "a code to sign in with waits for the user while it is good" {
+    let s = at_rest()
+    s.now = 5
+    s.connect = .Some(Connect { page: .SignIn })
+    assert moment_of(s) == .Idle
+    apply_msg(mut s, .SignInCode { page: "https://x", code: "ABCD-1234", life_ms: 1 })
+    assert moment_of(s) == .SignsIn
+    s.now += 1_000_000
+    assert moment_of(s) == .Idle
+    s.now = 5
+    apply_msg(mut s, .ConnectFailed("The sign-in was refused."))
+    assert moment_of(s) == .Idle
+}
+
+test "an answer of the terminal has it told again" {
+    let s = at_rest()
+    s.signal.told = .Some(.Idle)
+    let other = std.bytes.of_str("\u{1b}]11;rgb:0/0/0\u{1b}\\")
+    assert handle_event(mut s, .Unknown(std.bytes.Span { off: 0, len: other.len().to_u32() }), other, 1) == tui.Action.None && s.signal.told.is_some()
+    let reply = std.bytes.of_str("x\u{1b}]7501;?:v=1\u{1b}\\")
+    assert handle_event(mut s, .Unknown(std.bytes.Span { off: 1, len: (reply.len() - 1).to_u32() }), reply, 1) == tui.Action.Redraw && s.signal.told.is_none()
+}
+
+test "the status names no command and no question" {
+    assert status_text(.Idle) == "\u{1b}]7501;state=idle:app=gambit\u{1b}\\"
+    assert status_text(.Working) == "\u{1b}]7501;state=working:app=gambit\u{1b}\\"
+    for (moment, state, words) in [
+        (Moment.AsksPermission, "blocked:kind=permission", "Needs your permission"), (Moment.ShowsPlan, "blocked:kind=permission", "Has a plan for you to review"),
+        (Moment.AsksQuestion, "blocked:kind=question", "Has a question"), (Moment.SignsIn, "blocked:kind=auth", "Waits for you to sign in"),
+        (Moment.Done, "done", "Is done"), (Moment.Failed, "error", "Stopped with an error"),
+    ] {
+        assert status_text(moment) == "\u{1b}]7501;state=${state}:app=gambit:msg=${std.enc.base64_str(std.bytes.of_str(words), .Standard)}\u{1b}\\"
+    }
+    assert status_clear_text() == "\u{1b}]7501;state=clear\u{1b}\\"
+}
+
+test "the terminal is told only what is new, and nothing else than a terminal is told" {
+    for is_tty in [true, false] {
+        let signal = Signal {}
+        let told = provide { std.sys.Stdio.Capture, std.os.Libc } {
+            std.sys.Stdio.Capture.set_tty(is_tty)
+            // Nothing was said yet, so there is nothing to take back.
+            signal.end()
+            signal.tell(.Idle)
+            signal.tell(.Idle)
+            signal.tell(.Working)
+            signal.end()
+            signal.end()
+            std.sys.Stdio.Capture.stdout_text() ?? "?"
+        }
+        assert told == if is_tty { "${status_text(.Idle)}${status_text(.Working)}${status_clear_text()}" } else { "" }
+    }
+}
+
+test "a side conversation that fails at once is not missed, and no success hides a failure" {
+    let s = at_rest()
+    s.side = "side-1"
+    s.side_count = 1
+    s.tasks = [work_of(.Side, .Failed)]
+    follow_side(mut s)
+    assert moment_of(s) == .Failed
+    // The same in both orders: the turn failed first, or the side conversation did.
+    for (side, error) in [(gambit.agent.TaskStatus.Completed, Option.Some("no")), (gambit.agent.TaskStatus.Failed, .None)] {
+        let s = at_rest()
+        s.side = "side-1"
+        begin_turn(mut s, .Continue)
+        s.tasks = [work_of(.Side, .Running)]
+        follow_side(mut s)
+        if error.is_some() {
+            ended(mut s, error, false)
+        }
+        s.tasks = [work_of(.Side, side)]
+        follow_side(mut s)
+        if error.is_none() {
+            ended(mut s, error, false)
+        }
+        assert moment_of(s) == .Failed
+    }
+}
+
+test "every frame tells the terminal how things stand, and leaving takes it back" {
+    let s = at_rest()
+    let app = tui.TestApp.new<Msg>(80, 24)
+    let told = provide { std.sys.Stdio.Capture, std.os.Libc } {
+        std.sys.Stdio.Capture.set_tty(true)
+        let _ = app.draw({ mut v => draw_and_tell(mut s, mut v) })
+        begin_turn(mut s, .Continue)
+        let _ = app.draw({ mut v => draw_and_tell(mut s, mut v) })
+        assert !is_leaving(mut s, tui.Action.Redraw)
+        assert is_leaving(mut s, tui.Action.Quit)
+        // Opened for a sign-in alone, and that is closed.
+        s.signal.told = .Some(.Idle)
+        s.only_connects = true
+        assert is_leaving(mut s, tui.Action.None)
+        std.sys.Stdio.Capture.stdout_text() ?? "?"
+    }
+    assert told == "${status_text(.Idle)}${status_text(.Working)}${status_clear_text()}${status_clear_text()}"
+}
+
+test "the question of trust waits for the user, also after a stop" {
+    let s = TrustState { theme: THEMES[0].look(), root: "~/x", files: [] }
+    let app = tui.TestApp.new<TrustAnswer>(80, 24)
+    let told = provide { std.sys.Stdio.Capture, std.os.Libc } {
+        std.sys.Stdio.Capture.set_tty(true)
+        let _ = app.draw({ mut v => show_trust(mut s, mut v) })
+        let reply = std.bytes.of_str("\u{1b}]7501;?\u{1b}\\")
+        assert hear_trust(mut s, .Unknown(std.bytes.Span { off: 0, len: reply.len().to_u32() }), reply) == tui.Action.Redraw
+        let _ = app.draw({ mut v => show_trust(mut s, mut v) })
+        assert hear_trust(mut s, .Key { code: 'x', mods: 0, kind: terminal.KEY_PRESS }, []) == tui.Action.None
+        assert hear_trust(mut s, .Key { code: 'n', mods: 0, kind: terminal.KEY_PRESS }, []) == tui.Action.Quit
+        std.sys.Stdio.Capture.stdout_text() ?? "?"
+    }
+    assert told == "${status_text(.AsksPermission)}${status_text(.AsksPermission)}${status_clear_text()}"
+}

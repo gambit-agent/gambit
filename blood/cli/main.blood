@@ -245,6 +245,13 @@ fn run_with_agents(
         std.tasks.Task.join_ok(move printer)
         outcome
     }
+    let (traced, problem) = gambit.agent.Board { state, queue, changed, trees, tally, news, asks, outer }.traced()
+    if !problem.is_empty() {
+        std.sys.Stdio.eprintln("\nWarning: ${problem}")
+    }
+    if traced > 0 {
+        std.sys.Stdio.eprintln("\n${traced} ${if traced == 1 { "request was" } else { "requests were" }} recorded. To see them: gambit trace ${session.id}")
+    }
     let _ = std.sync.Mutex.into_inner(move state)
     let _ = std.sync.Mutex.into_inner(move review_state)
     let _ = std.sync.Mutex.into_inner(move trees)
@@ -280,6 +287,7 @@ fn execute(options: Options, gone_ns: u64) -> u8 needs {
     std.sys.ProcSys,
 } fails { BadOption, gambit.launch.LaunchError, gambit.session.SessionError, gambit.memory.MemoryError, gambit.tools.ToolError, gambit.launch.HeldBack } {
     let format = options.format()?
+    let start = options.start()?
     let prompt = options.text()?
     let ready = gambit.launch.prepare(options.model, options.verbose)?
     if options.trust {
@@ -322,9 +330,10 @@ fn execute(options: Options, gone_ns: u64) -> u8 needs {
         data_dir: ready.data_dir.clone(),
         max_cost: ready.agent.max_cost,
     }
-    let (session, records) = gambit.launch.open_session(ready, options.start())?
+    let (session, records) = gambit.launch.open_session(ready, start)?
     ready.brief(session, settings.mode)
     ready.agent.ends_with_turn = true
+    ready.agent.unattended = .Some(settings.audience())
     settings.count_from_here(session.id)
     ready.agent.spent_before = settings.spent_before
     if format is .Stream {
@@ -420,7 +429,8 @@ fn report(settings: RunSettings, session_id: str, model: str, outcome: gambit.ag
             std.sys.Stdio.eprintln("\nError: ${message}")
         }
         if settings.verbose {
-            std.sys.Stdio.eprintln("steps: ${outcome.steps} tokens: ${outcome.usage.total_tokens} cost: ${std.text.fmt_f64_fixed(outcome.usage.cost, 4)}")
+            let used = outcome.usage
+            std.sys.Stdio.eprintln("steps: ${outcome.steps} tokens: ${used.total_tokens} cost: ${std.text.fmt_f64_fixed(used.cost, 4)} input: ${used.prompt_tokens} cached: ${used.cache_read} output: ${used.completion_tokens}")
         }
         return
     }
@@ -441,6 +451,7 @@ fn report(settings: RunSettings, session_id: str, model: str, outcome: gambit.ag
             cache_creation_input_tokens: outcome.usage.cache_write,
             output_tokens: outcome.usage.completion_tokens,
         },
+        steps: outcome.steps,
     })
 }
 
@@ -491,7 +502,7 @@ fn run_after(args: Vec<str>, gone_ns: u64) -> u8 needs {
     std.sys.ProcSys,
 } {
     try {
-        let options = cli.parse<Options>(if wants_help(args) { ["--help"] } else { args.clone() })?
+        let options = cli.parse<Options>(if wants_help(args) { ["--help"] } else { gambit.launch.with_empty_id(args) })?
         execute(options, gone_ns)?
     } catch {
         BadOption { message } => complain(message),

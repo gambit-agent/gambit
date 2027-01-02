@@ -22,11 +22,30 @@ test "options read as documented" {
     let options = parse(["-p", "- list files", "--model=m", "--max-steps", "5", "--verbose", "-c", "--allowed-tools", "Read,Bash(git log:*)"])?
     assert options.text()? == "- list files"
     assert options.model == .Some("m") && options.max_steps == .Some(5) && options.verbose
-    assert options.start() == gambit.launch.Start.Latest
+    assert options.start()? == gambit.launch.Start.Latest
     assert options.allowed_tools == ["Read", "Bash(git log:*)"]
     assert options.format()? == Format.Text && options.mode()? == gambit.permissions.Mode.AutoAccept
     assert parse(["say hello"])?.text()? == "say hello"
-    assert parse(["x", "--resume", "id"])?.start() == gambit.launch.Start.Id("id")
+    assert parse(["x", "--resume", "id"])?.start()? == gambit.launch.Start.Id("id")
+}
+
+test "-r without an id says what to do instead of choosing for the user" {
+    let bare: Vec<Vec<str>> = [["-p", "hi", "-r"], ["-r", "-p", "hi"], ["--resume", "--verbose", "-p", "hi"], ["-p", "hi", "-r", ""], ["-r"]]
+    for args in bare {
+        let .Err(problem) = try parse(gambit.launch.with_empty_id(args))?.start() else { assert false; return }
+        assert problem.message.contains("-c for the latest")
+    }
+    assert parse(gambit.launch.with_empty_id(["-p", "hi", "-r", "abc"]))?.start()? == gambit.launch.Start.Id("abc")
+    // Sent to a model as the prompt before.
+    let swallowed: Vec<Vec<str>> = [["-p", "-r"], ["-p", "-r", "abc"], ["-p", "--resume=abc"], ["-p", "-c"], ["-p", "--verbose"], ["-p", "-m", "x"]]
+    for args in swallowed {
+        let .Err(problem) = try parse(gambit.launch.with_empty_id(args))?.text() else { assert false; return }
+        assert problem.message.contains("as the prompt, and that is \"${args[1]}\"")
+    }
+    assert parse(gambit.launch.with_empty_id(["--append-system-prompt", "-r", "-p", "-r is broken"]))?.text()? == "-r is broken"
+    for said in ["--resume=x is broken", "--resume\nis broken", "-5", "- list files", "--", "-"] {
+        assert parse(["-p", said.clone()])?.text()? == said
+    }
 }
 
 test "options that make no sense are refused, not ignored" {
@@ -46,8 +65,9 @@ test "JSON lines keep the names and order scripts rely on" {
     let result = ResultEvent {
         session_id: "s", result: "done", is_error: false, error: .None, duration_ms: 42, model: "m", total_cost_usd: 0.0025,
         usage: ResultUsage { input_tokens: 10, output_tokens: 5 },
+        steps: 3,
     }
-    assert std.json.encode(result) == "{\"type\":\"result\",\"session_id\":\"s\",\"result\":\"done\",\"is_error\":false,\"duration_ms\":42,\"num_turns\":1,\"model\":\"m\",\"total_cost_usd\":0.0025,\"cost_is_estimated\":false,\"usage\":{\"input_tokens\":10,\"cache_read_input_tokens\":0,\"cache_creation_input_tokens\":0,\"output_tokens\":5}}"
+    assert std.json.encode(result) == "{\"type\":\"result\",\"session_id\":\"s\",\"result\":\"done\",\"is_error\":false,\"duration_ms\":42,\"num_turns\":1,\"model\":\"m\",\"total_cost_usd\":0.0025,\"cost_is_estimated\":false,\"usage\":{\"input_tokens\":10,\"cache_read_input_tokens\":0,\"cache_creation_input_tokens\":0,\"output_tokens\":5},\"steps\":3}"
     let init = InitEvent { session_id: "s", model: "m", cwd: "/w", permission_mode: "Plan", tools: .None }
     assert std.json.encode(init) == "{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"s\",\"model\":\"m\",\"provider\":null,\"cwd\":\"/w\",\"permission_mode\":\"Plan\",\"agent\":null,\"tools\":null}"
 }
@@ -199,6 +219,20 @@ test "how hard a run thinks and how long it takes can be set" {
     let plain = parse(["-p", "x"])?
     assert plain.thinking()?.is_none() && plain.end(5)? == 0
     assert (try parse(["-p", "x", "--effort", "hard"])?.thinking()).is_err() && (try parse(["-p", "x", "--max-minutes", "0"])?.end(5)).is_err()
+}
+
+test "a run keeps the line of its own permission mode, and what is shown of it" {
+    let run = RunSettings { format: .Json, verbose: true, partial: true, mode: .Normal, allowed: [], workspace: gambit.tools.Workspace { root: "/w" } }
+    for (mode, line) in [(gambit.permissions.Mode.Normal, "- **Normal**"), (gambit.permissions.Mode.Plan, "- **Plan**"), (gambit.permissions.Mode.AcceptEdits, "- **Accept edits**"), (gambit.permissions.Mode.AutoAccept, "- **Auto**")] {
+        let text = gambit.prompt.fit(gambit.prompt.BUILTIN.trim(), ["bash"], .Some(RunSettings { mode, ..run.clone() }.audience()))
+        for other in ["- **Normal**", "- **Plan**", "- **Accept edits**", "- **Auto**"] {
+            assert text.contains(other) == (other == line)
+        }
+    }
+    let seen: Vec<bool> = [(Format.Json, true, true), (Format.Text, false, false), (Format.Stream, false, true), (Format.Stream, true, false), (Format.Stream, true, true)].map { one =>
+        RunSettings { format: one.0, verbose: one.1, partial: one.2, ..run.clone() }.audience().shows_reasons
+    }
+    assert seen == [false, true, false, false, true]
 }
 
 test "/context is told the window of the model, and nothing else asks for it" {
