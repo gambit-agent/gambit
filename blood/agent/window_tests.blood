@@ -120,7 +120,7 @@ test "that a window is assumed is said once, with the line that sets it" {
         // An agent keeps it to itself, and so the user still hears it.
         assert unsure_turn(AgentConfig { me: "a1", ..cfg.clone() }, 0, 15).1.is_empty()
         let (_, notes) = unsure_turn(cfg, 0, 15)
-        assert notes.len() == 1 && notes[0].contains("custom:m") && notes[0].contains("128k") && notes[0].contains("\"models\": { \"custom:m\": { \"contextWindow\": 32768 } }")
+        assert notes.len() == 1 && notes[0].contains("custom:m") && notes[0].contains("128k") && notes[0].contains("put `\"models\": { \"custom:m\": { \"contextWindow\": 32768 } }` into config.json (usually in ~/.gambit).")
         assert unsure_turn(cfg, 0, 15).1.is_empty()
         assert unsure_turn(AgentConfig { model: "custom:n", ..cfg.clone() }, 200_000, 15).1.is_empty()
     }
@@ -134,5 +134,22 @@ test "with Ollama a window that is set while a turn runs counts from its next st
             assert run_prompt(AgentConfig { model: model.clone(), me: me.clone(), data_dir: "/data", ..steady(0) }, .None, [], "Read.").error.is_none()
         }
         assert std.sync.Mutex.into_inner(move windows) == [30_000, 24_000, 50_000, 30_000]
+    }
+}
+
+test "a server that is full for all makes a long conversation shorter, by the window that was set" {
+    // What was set, what the list says, how long the conversation is, and whether making it shorter can help.
+    for (set, listed, pairs, helps) in [
+        (12_000u64, 32_768u64, 10u64, true), (12_000u64, 32_768u64, 4u64, false), (12_000u64, 0u64, 10u64, true), (12_000u64, 0u64, 4u64, false),
+        // More than the server has, which the list knows or nobody.
+        (128_000u64, 32_768u64, 25u64, true), (128_000u64, 32_768u64, 15u64, false), (128_000u64, 0u64, 25u64, true), (128_000u64, 0u64, 12u64, false),
+    ] {
+        let heard = std.sync.Mutex.new(Script {})
+        provide { Outside.Nothing, std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Capture, Frontend.Room, Model.First(heard, FULL_SERVER, if helps { 1 } else { 99 }, listed, 999_999) } {
+            gambit.files.save("/data/config.json", "{\"compactAt\":\"95%\",\"models\":{\"custom:m\":{\"contextWindow\":${set}}}}") ?? ()
+            let done = run_prompt(AgentConfig { window: listed, data_dir: "/data", tools: .Some([]), ..speaker("s") }, .None, talk(pairs), "go")
+            assert done.error.is_none() == helps && (done.messages.len() < pairs * 2) == helps
+        }
+        let _ = std.sync.Mutex.into_inner(move heard)
     }
 }
