@@ -1,0 +1,146 @@
+namespace gambit.agent
+
+/// What a model was asked.
+@derive(std.Eq, std.Show, std.Default, Copy)
+priv struct Asked {
+    /// Requests it took and turned down, and summaries.
+    taken: u64 = 0,
+    refused: u64 = 0,
+    notes: u64 = 0,
+}
+
+const FULL: str = "request (36021 tokens) exceeds the available context size (32768 tokens), try increasing it"
+
+priv fn too_long() -> (u16, str) { (400u16, FULL.clone()) }
+
+/// Takes in `real` tokens, and `known` is what is said about that. Reads a file in each of `files` steps.
+/// With `moody` it turns down every second request, however short.
+layer Model.Tight(seen: view std.sync.Mutex<Asked>, real: u64, known: u64, files: u64, refusal: (u16, str), moody: bool, price: f64): Model {
+    fn step(request: gambit.providers.ChatRequest, shown: bool) -> gambit.providers.Turn fails { gambit.providers.ChatError } {
+        let usage = gambit.providers.Usage { cost: price }
+        if !shown {
+            seen.with { mut all => all.notes += 1 }
+            return gambit.providers.Turn { message: gambit.providers.assistant_message(.Some("note"), []), usage, finish_reason: .None, model: .None, reasoning: "" }
+        }
+        let size = gambit.compaction.count_tokens(request.messages) + (request.system.len() + std.json.encode(request.tools).len()) / 4
+        let step = seen.with { mut all =>
+            if size > real || (moody && all.taken > all.refused) {
+                all.refused += 1
+                0
+            } else {
+                all.taken += 1
+                all.taken
+            }
+        }
+        if step == 0 {
+            fail gambit.providers.ChatError.Status { status: refusal.0, detail: refusal.1.clone(), wait_ms: .None }
+        }
+        let calls: Vec<gambit.providers.ToolCall> = if step > files { [] } else { [gambit.providers.ToolCall { id: "c${step}", kind: "function", function: gambit.providers.FunctionCall { name: "read", arguments: "{\"path\":\"a.txt\"}" } }] }
+        let said = if calls.is_empty() { "done" } else { "reading" }
+        gambit.providers.Turn { message: gambit.providers.assistant_message(.Some(said), calls), usage: gambit.providers.Usage { total_tokens: size, ..usage }, finish_reason: .None, model: .None, reasoning: "" }
+    }
+    fn window(id: str) -> u64 { known }
+}
+
+/// A conversation of its own, with a file of about 6,000 tokens to read.
+priv fn reader(name: str) -> AgentConfig needs { std.sys.Fs } {
+    gambit.files.save("/w/a.txt", "${"word ".repeat(19)}word\n".repeat(240)) ?? ()
+    AgentConfig { keys: gambit.accounts.Keys { data_dir: "/g" }, max_steps: 99, ..config(name) }
+}
+
+test "a turn goes on when the model takes in less than is known, and the next one knows" {
+    for known in [0u64, 128_000u64, 200_000u64] {
+        let seen = std.sync.Mutex.new(Asked {})
+        let warnings: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new([])
+        provide { Outside.Nothing, std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live, Frontend.Warned(warnings) } {
+            let cfg = reader("custom:tight")
+            let first = provide { Model.Tight(seen, 32_768, known, 12, too_long(), false, 0.0) } { run_prompt(cfg, .None, [], "Audit it. CONSTRAINT: read only") }
+            assert first.error.is_none() && first.text.ends_with("done")
+            // A request that was turned down is no step.
+            assert first.steps == 13 && seen.with({ mut all => all.refused }) == 1
+            assert first.messages.any { message => (message.content ?? "").contains("CONSTRAINT: read only") }
+            let _ = seen.with { mut all => std.mem.take(mut all) }
+            let second = provide { Model.Tight(seen, 32_768, known, 12, too_long(), false, 0.0) } { run_prompt(cfg, .None, first.messages, "And again.") }
+            assert second.error.is_none() && seen.with({ mut all => all.refused }) == 0
+        }
+        assert std.sync.Mutex.into_inner(move warnings) == ["The conversation was too long for custom:tight. Gambit made it shorter and goes on."]
+        let _ = std.sync.Mutex.into_inner(move seen)
+    }
+}
+
+test "a long task in a small window is compacted as often as it needs" {
+    let seen = std.sync.Mutex.new(Asked {})
+    provide { Outside.Nothing, std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Capture, Frontend.Room, Model.Tight(seen, 32_768, 32_768, 30, too_long(), false, 0.0) } {
+        // With what instructions and tools really take, a few files fill the window.
+        let outcome = run_prompt(AgentConfig { system_prompt: "x".repeat(40_000), ..reader("custom:small") }, .None, [], "Audit it.")
+        assert outcome.error.is_none() && outcome.steps == 31
+    }
+    let asked = std.sync.Mutex.into_inner(move seen)
+    // At most one for each step.
+    assert asked.refused == 0 && asked.notes > 3 && asked.notes < 31
+}
+
+test "compacting that makes no room is given up" {
+    let seen = std.sync.Mutex.new(Asked {})
+    provide { Outside.Nothing, std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Capture, Frontend.Room, Model.Tight(seen, 900_000, 9_000, 30, too_long(), false, 0.0) } {
+        // Instructions alone take more than the window that is known.
+        let outcome = run_prompt(AgentConfig { system_prompt: "x".repeat(48_000), ..reader("custom:tiny") }, .None, [], "Audit it.")
+        assert outcome.error.is_none() && outcome.steps == 31
+    }
+    assert std.sync.Mutex.into_inner(move seen).notes <= MAX_RAPID
+}
+
+test "a model that turns down everything is asked a few times, and its error is told" {
+    let history: Vec<gambit.providers.Message> = []
+    for i in 0..30u64 {
+        history.push(gambit.providers.user_message("question ${i} ${"q".repeat(2_000)}"))
+        history.push(gambit.providers.assistant_message(.Some("answer ${i} ${"a".repeat(2_000)}"), []))
+    }
+    for (real, moody) in [(0u64, false), (900_000u64, true)] {
+        let seen = std.sync.Mutex.new(Asked {})
+        provide { Outside.Nothing, std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Capture, Frontend.Room, Model.Tight(seen, real, 0, 99, too_long(), moody, 0.0) } {
+            let outcome = run_prompt(reader("custom:never${moody}"), .None, history.clone(), "go")
+            assert outcome.error == .Some("provider answered 400: ${FULL}")
+            // The user has the conversation, shorter or not.
+            assert outcome.messages.any { message => message.content == .Some("go") }
+        }
+        let asked = std.sync.Mutex.into_inner(move seen)
+        assert asked.refused <= (if moody { MAX_IN_A_TURN } else { MAX_IN_A_ROW }) + 1 && asked.notes <= asked.refused
+        assert asked.refused > 1
+    }
+}
+
+test "errors that only look like it, a hook that says no, and money that is used up end the turn at once" {
+    let history: Vec<gambit.providers.Message> = []
+    for i in 0..30u64 {
+        history.push(gambit.providers.user_message("question ${i} ${"q".repeat(2_000)}"))
+        history.push(gambit.providers.assistant_message(.Some("answer ${i} ${"a".repeat(2_000)}"), []))
+    }
+    for (status, detail) in [(429u16, "Too many tokens, please wait before trying again."), (400u16, "max_tokens: 128000 > 64000, which is the maximum allowed number of output tokens")] {
+        let seen = std.sync.Mutex.new(Asked {})
+        let refusal = (status, detail.clone())
+        provide { Outside.Nothing, std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Capture, Frontend.Room, Model.Tight(seen, 0, 0, 9, refusal, false, 0.0) } {
+            let outcome = run_prompt(reader("custom:other"), .None, history.clone(), "go")
+            assert (outcome.error ?? "").contains(detail) && outcome.messages.len() == 61
+        }
+        assert std.sync.Mutex.into_inner(move seen) == Asked { refused: 1 }
+    }
+    let seen = std.sync.Mutex.new(Asked {})
+    let warnings: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new([])
+    provide { Outside.Nothing, std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live, Frontend.Warned(warnings), Model.Tight(seen, 0, 0, 9, too_long(), false, 0.0) } {
+        let .Ok(plugin) = gambit.plugins.read("p", "p.lua", "plugin.on('PreCompact', function(event) return { block = 'Not now.' } end)") else { assert false; return }
+        let cfg = AgentConfig { hooks: gambit.hooks.Hooks { plugins: [plugin], data_dir: "/d" }, ..reader("custom:held") }
+        let outcome = run_prompt(cfg, .None, history.clone(), "go")
+        assert (outcome.error ?? "").contains("context size") && outcome.messages.len() == 61
+    }
+    assert std.sync.Mutex.into_inner(move seen) == Asked { refused: 1 }
+    let told = std.sync.Mutex.into_inner(move warnings)
+    assert told.len() == 1 && told[0].contains("Not now.")
+    // The summary uses up what is left, so nothing is asked after it.
+    let paid = std.sync.Mutex.new(Asked {})
+    provide { Outside.Nothing, std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Capture, Frontend.Room, Model.Tight(paid, 0, 0, 9, too_long(), false, 1.0) } {
+        let outcome = run_prompt(AgentConfig { max_cost: .Some(0.5), ..reader("custom:poor") }, .None, history, "go")
+        assert outcome.error.is_some() && outcome.usage.cost == 1.0
+    }
+    assert std.sync.Mutex.into_inner(move paid) == Asked { refused: 1, notes: 1 }
+}

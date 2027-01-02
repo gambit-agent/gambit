@@ -7,7 +7,10 @@ const DEFAULT_WINDOW: u64 = 128_000
 pub const FULL_AT: u64 = 85
 /// The window is only looked up once a conversation could fill a small one.
 const ASK_ABOVE: u64 = 16_000
-/// Compacting again within this many steps means the window fills as fast as it is emptied.
+/// A compaction that leaves less than this part of the limit free is hardly worth it. That many of them
+/// within so many steps of each other mean that more would not help. One that makes room is always
+/// worth it: in a small window a few files fill it again.
+const FREE_PART: u64 = 8
 const RAPID_STEPS: u64 = 3
 const MAX_RAPID: u64 = 3
 
@@ -33,6 +36,11 @@ struct Room {
     given_up: bool = false,
     /// The user knows that a hook keeps the conversation from being shortened.
     is_held: bool = false,
+    /// Whether the last compaction made room worth having.
+    has_helped: bool = false,
+    /// Requests the model turned down as too long: in a row, and in the turn.
+    refused: u64 = 0,
+    refused_in_all: u64 = 0,
 }
 
 fn window_of(model: str) -> u64 needs { Model } {
@@ -134,7 +142,7 @@ fn summarize(
             held_back = plan.refused.clone()
             if held_back.is_some() { .None } else {
                 // Another model may take in less than the one of the conversation.
-                let size = if plan.model == cfg.model { window } else { window_of(plan.model) }
+                let size = if plan.model == cfg.model { window } else { cfg.window_for(plan.model) }
                 let asked = std.perf.now_ns()
                 let wanted = gambit.compaction.note_request(gambit.compaction.NoteRequest { focus: std.text.join(wishes, "\n\n").trim().clone(), ..request.clone() }, plan.model, size)
                 let answer = try Model.step(gambit.providers.ChatRequest { effort: plan.effort.clone(), ..wanted }, false)
@@ -234,7 +242,7 @@ fn Room.fit(
     if size < limit {
         return messages
     }
-    let is_rapid = if room.last is .Some(last) { step - last <= RAPID_STEPS } else { false }
+    let is_rapid = if room.last is .Some(last) { step - last <= RAPID_STEPS && !room.has_helped } else { false }
     room.rapid = if is_rapid { room.rapid + 1 } else { 0 }
     if room.rapid >= MAX_RAPID {
         room.given_up = true
@@ -251,6 +259,9 @@ fn Room.fit(
     match done.messages {
         .Some(shorter) => {
             room.last = .Some(step)
+            let rest = room.overhead + gambit.compaction.count_tokens(shorter)
+            let after = if counted > estimated { rest * counted / std.num.max(estimated, 1) } else { rest }
+            room.has_helped = after + limit / FREE_PART <= limit
             shorter
         }
         .None => messages,
@@ -277,7 +288,7 @@ pub fn compact_now(cfg: AgentConfig, board: Option<Board>, move messages: Vec<ga
     std.sys.Clock,
 } {
     let usage = gambit.providers.Usage {}
-    let window = if cfg.window == 0 { window_of(cfg.model) } else { cfg.window }
+    let window = cfg.window_for(cfg.model)
     let limit = window * FULL_AT / 100
     let left = std.num.max(limit / 4, limit - std.num.min(request_overhead(cfg), limit))
     let done = summarize(cfg, board, window, messages, left, true, focus, mut usage)

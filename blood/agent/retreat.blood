@@ -1,0 +1,56 @@
+/// Going on after a model turned down a request as too long.
+namespace gambit.agent
+
+/// How often in a row, and in one turn, a request that was too long is made shorter. Each time costs a
+/// summary and another request.
+const MAX_IN_A_ROW: u64 = 3
+const MAX_IN_A_TURN: u64 = 10
+
+/// The window of a model as far as is known: what the front end or the provider says, or less once the
+/// model has turned down a request.
+fn AgentConfig.window_for(cfg: AgentConfig, model: str) -> u64 needs { Model } {
+    cfg.keys.proven_window(model, if model == cfg.model && cfg.window > 0 { cfg.window } else { window_of(model) })
+}
+
+/// Makes `messages` shorter after `model` turned them down in step `step`. `window` is what it was held
+/// to take, or 0, and `reported` what the provider counted for the step before. False when asking again
+/// would not help: nothing could be left out, or it was tried often enough.
+///
+/// How much the model takes is in most of these errors, but each puts it differently, and some leave it
+/// out. So the window is held to be what it last took, or three quarters of what it turned down.
+fn Room.retreat(
+    mut room: Room,
+    cfg: AgentConfig,
+    board: Option<Board>,
+    model: str,
+    window: u64,
+    mut messages: Vec<gambit.providers.Message>,
+    step: u64,
+    reported: u64,
+    mut usage: gambit.providers.Usage,
+) -> bool needs { Frontend, Model, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    room.refused += 1
+    room.refused_in_all += 1
+    if room.refused > MAX_IN_A_ROW || room.refused_in_all > MAX_IN_A_TURN {
+        return false
+    }
+    // What was counted before a compaction in this very step is of a longer conversation.
+    let counted = if room.last == .Some(step) { 0 } else { room.counted(step, reported) }
+    let before = gambit.compaction.count_tokens(messages)
+    let size = std.num.max(room.overhead + before, counted)
+    let guess = if counted < size * 9 / 10 { std.num.max(counted, size * 3 / 4) } else { size * 3 / 4 }
+    let narrow = if window > 0 { std.num.min(guess, window) } else { guess }
+    // It is another window, so what was given up before can work now.
+    room.rapid = 0
+    room.given_up = false
+    room.last = .None
+    messages = room.fit(cfg, board, model, narrow, std.mem.take(mut messages), room.overhead + before, step, counted, mut usage)
+    if gambit.compaction.count_tokens(messages) >= before {
+        return false
+    }
+    cfg.keys.narrow_window(model, narrow)
+    if room.refused_in_all == 1 {
+        Frontend.show(Event.Warning { text: "The conversation was too long for ${model}. Gambit made it shorter and goes on." })
+    }
+    true
+}

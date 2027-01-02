@@ -1,0 +1,47 @@
+/// Telling that a request was longer than the model takes in. Every provider words it differently.
+namespace gambit.providers
+
+/// Said only of a request that is too long.
+const SAID_OF_LENGTH: [str; 15] = [
+    "prompt is too long", "input is too long", "input too long", "too many tokens", "too many input tokens", "reduce the length of",
+    "contextwindowexceeded", "context_length_exceeded", "exceed_context_size", "exceeds max length", "exceeds the maximum number of tokens allowed",
+    "maximum prompt length", "maximum input length", "range of input length", "longer than the maximum model length",
+]
+/// Names of the window. They are also in errors about other things, so one of `PASSED` has to be there as well.
+const WINDOW_NAMES: [str; 4] = ["context length", "context window", "context size", "context limit"]
+const PASSED: [str; 7] = ["exceed", "maximum", "longer than", "larger than", "too long", "overflow", "not enough"]
+/// A limit on how much may be used in some time. Less text does not change that the rest is used up.
+const SAID_OF_RATE: [str; 8] = ["per minute", "per min", "per day", "per hour", "(tpm)", "rate limit", "rate_limit", "please wait"]
+/// The length of the answer that was asked for.
+const ANSWER_NAMES: [str; 4] = ["max_tokens", "max_completion_tokens", "max_output_tokens", "max_new_tokens"]
+const ANSWER_TOO_LONG: [str; 3] = ["too large", "greater than", "output tokens"]
+
+fn has_any(text: str, parts: [str]) -> bool {
+    for part in parts {
+        if text.contains(part) {
+            return true
+        }
+    }
+    false
+}
+
+fn is_length_text(said: str) -> bool {
+    let text = said.lower()
+    if has_any(text, SAID_OF_RATE) || (has_any(text, ANSWER_NAMES) && has_any(text, ANSWER_TOO_LONG)) {
+        return false
+    }
+    has_any(text, SAID_OF_LENGTH) || (has_any(text, WINDOW_NAMES) && has_any(text, PASSED))
+}
+
+/// Whether a request was turned down because it has more than the model takes in, so that a shorter
+/// one can go well. Wrong here costs the user a summary, so what only looks like it does not count.
+pub fn ChatError.is_too_long(error: ChatError) -> bool {
+    match error {
+        .Http(_) | .InvalidHeader(_) | .Refused(_) | .Billed { refused: true, .. } => return false,
+        .Status { .. } | .BadStream(_) | .Billed { .. } => (),
+    }
+    if error.status() is .Some(told) && told.0 != 400 && told.0 != 413 && told.0 != 422 && told.0 != 500 {
+        return false
+    }
+    is_length_text(error.text())
+}
