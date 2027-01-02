@@ -24,7 +24,10 @@ test "a loop that did its round is no news, one that failed is" {
     let c = caller()
     c.is_loop = true
     assert c.news(.Working, 0).is_none() && c.news(.Done, 60 * SECOND).is_none()
+    c.is_loop = true
     assert c.news(.Working, 60 * SECOND).is_none() && c.news(.Failed, 120 * SECOND).is_some()
+    // What ends next without a turn, such as a side conversation, is no round.
+    assert c.news(.Working, 130 * SECOND).is_none() && c.news(.Done, 150 * SECOND).is_some()
     let s = state()
     for (job, is_loop) in [(Job.RunLoop, true), (Job.Continue, false)] {
         begin_turn(mut s, job.clone())
@@ -33,12 +36,27 @@ test "a loop that did its round is no news, one that failed is" {
 }
 
 test "a hook of the user that tells of questions is enough, but there is none for a sign-in" {
-    let c = caller()
-    c.has_hook = true
-    for (moment, is_news) in [(Moment.AsksPermission, false), (Moment.AsksQuestion, false), (Moment.ShowsPlan, false), (Moment.SignsIn, true)] {
-        assert c.news(moment, 0).is_some() == is_news
+    for (matcher, permission, question) in [("", false, false), ("permission_prompt", false, true), ("question", true, false), ("permission_prompt|question", false, false), ("quest.*", true, false), ("other", true, true)] {
+        let problems: Vec<str> = []
+        let ready = provide { std.sys.MemFs, std.sys.Env.Test } { ready_with(gambit.hooks.parse("{\"hooks\":{\"Notification\":[{\"matcher\":\"${matcher}\",\"hooks\":[{\"command\":\"beep\"}]}],\"Stop\":[{\"hooks\":[{\"command\":\"beep\"}]}]}}", "test", mut problems)) }
+        let c = caller_for(ready, named("xterm-ghostty"))
+        assert problems.is_empty() && c.how == .Bell && c.place == "shop"
+        for (moment, is_news) in [(Moment.AsksPermission, permission), (Moment.AsksQuestion, question), (Moment.ShowsPlan, permission), (Moment.SignsIn, true)] {
+            assert c.news(moment, 0).is_some() == is_news
+        }
+        assert c.news(.Working, 0).is_none() && c.news(.Done, 10 * SECOND).is_some()
     }
-    assert c.news(.Working, 0).is_none() && c.news(.Done, 10 * SECOND).is_some()
+}
+
+/// What a front end knows in the folder `shop`, with these hooks.
+priv fn ready_with(list: Vec<gambit.hooks.Hook>) -> gambit.launch.Ready needs { std.sys.Fs, std.sys.Env } {
+    let workspace = gambit.tools.Workspace { root: "/w/shop" }
+    gambit.launch.Ready {
+        agent: gambit.agent.AgentConfig { workspace, model: "m", hooks: gambit.hooks.Hooks { list: list.clone(), ..gambit.hooks.load("/d", "/w/shop", "bash", false) } },
+        judge: gambit.permissions.Judge.new("/d", "/w/shop"),
+        briefing: gambit.prompt.Briefing.new("/w/shop", "1", gambit.memory.Store.new("/d", "/w/shop"), gambit.prompt.DocLimits { max_bytes: 0, other_names: [] }),
+        data_dir: "/d", theme: .None, sidebar: true, notifications: .Bell,
+    }
 }
 
 /// What goes to the terminal when a question comes up after these events.
@@ -61,6 +79,13 @@ priv fn told_after(events: Vec<terminal.Event>, how: gambit.config.Notifications
 test "nobody is called who is there, or may be: not every terminal says" {
     assert told_after([.Focus(false)]) == "\u{7}"
     assert told_after([]).is_empty() && told_after([.Focus(true)]).is_empty() && told_after([.Focus(false), .Focus(true)]).is_empty()
+    // Gambit was stopped and goes on, and the terminal did not say that it is in front again.
+    for ev in [terminal.Event.Key { code: 'a', mods: 0, kind: terminal.KEY_PRESS }, terminal.Event.Paste(std.bytes.Span { off: 0, len: 0 })] {
+        assert told_after([.Focus(false), ev]).is_empty() && told_after([.Focus(false), ev, .Focus(false)]) == "\u{7}"
+    }
+    for ev in [terminal.Event.Key { code: 'a', mods: 0, kind: terminal.KEY_RELEASE }, terminal.Event.Mouse { kind: terminal.MOUSE_MOVE, button: 0, col: 1, row: 1, mods: 0 }] {
+        assert told_after([.Focus(false), ev]) == "\u{7}"
+    }
     assert told_after([.Focus(false)], .Off).is_empty() && told_after([.Focus(false)], .Bell, false).is_empty()
 }
 

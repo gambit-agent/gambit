@@ -8,8 +8,9 @@ const PLACE_LETTERS: u64 = 60
 
 pub struct Caller {
     pub how: gambit.config.Notifications = .Desktop,
-    /// A hook of the user says already that Gambit asks something.
-    pub has_hook: bool = false,
+    /// Hooks of the user that tell of permissions and plans, and of questions, already.
+    pub hook_for_permission: bool = false,
+    pub hook_for_question: bool = false,
     /// What the terminal around Gambit can do.
     pub caps: terminal.Caps,
     /// Name of the project's folder.
@@ -23,7 +24,14 @@ pub struct Caller {
     pub worked: u64 = 0,
 }
 
-fn Moment.is_waiting(m: Moment) -> bool { m is .AsksPermission | .AsksQuestion | .ShowsPlan | .SignsIn }
+/// What is known when the terminal UI opens.
+pub fn caller_for(ready: gambit.launch.Ready, caps: terminal.Caps) -> Caller {
+    let hooks: view gambit.hooks.Hooks = ready.agent.hooks
+    Caller {
+        how: ready.notifications, hook_for_permission: hooks.hears("Notification", "permission_prompt"), hook_for_question: hooks.hears("Notification", "question"),
+        caps: caps.clone(), place: folder_name(ready.agent.workspace.root),
+    }
+}
 
 /// Whether the user is known to look at something else. Until the terminal has said so, `focused` is true: one
 /// that does not report its focus gets no call at all, rather than one for everything the user watches.
@@ -39,15 +47,18 @@ pub fn Caller.news(mut caller: Caller, now: Moment, at: u64) -> Option<str> {
         caller.worked += at - caller.since
     }
     caller.since = at
-    if now is .Working {
-        return .None
-    }
-    // No hook is run for a sign-in.
-    let is_due = now is .SignsIn || now.is_waiting() && !caller.has_hook
-    if now is .Idle | .Done | .Failed {
-        let worked = std.mem.take(mut caller.worked)
-        // A loop comes again and again, so only its failure is news.
-        is_due = worked >= NOTABLE_NS && (now is .Failed || now is .Done && !caller.is_loop)
+    let is_due = match now {
+        .Working => false,
+        .AsksPermission | .ShowsPlan => !caller.hook_for_permission,
+        .AsksQuestion => !caller.hook_for_question,
+        // No hook is run for it.
+        .SignsIn => true,
+        .Idle | .Done | .Failed => {
+            let is_long = std.mem.take(mut caller.worked) >= NOTABLE_NS
+            let is_loop = std.mem.take(mut caller.is_loop)
+            // A loop comes again and again, so only its failure is news.
+            is_long && (now is .Failed || now is .Done && !is_loop)
+        }
     }
     if is_due { .Some(words_for(now)) } else { .None }
 }
