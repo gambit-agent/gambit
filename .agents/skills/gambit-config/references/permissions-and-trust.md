@@ -49,7 +49,7 @@ A rule that is there with another action is replaced. `A` in a permission questi
 | `Bash(git push:*)`, `Bash(git push *)` | It with anything after it |
 | `WriteStdin(rm:*)` | Text typed into a running command. `Bash(...)` rules cover it, too |
 | `Edit`, `Write`, `PatchFile` | All three tools that change files, whichever is named |
-| `Read(...)` | `read`, `viewImage`, `grep`, `glob` and `lsp`; searches leave out files that a `deny` or `ask` rule is about, and say how many a rule asks about |
+| `Read(...)` | `read`, `viewImage`, `grep`, `glob` and `lsp`; searches leave out files that a `deny` or `ask` rule is about, and say how many a rule asks about. `deny` and `ask` with a limit also stop commands that name such a file, or a folder with one, but not programs that put the name together or read a folder by themselves |
 | `Agent`, `Agent(worker)` | `spawnAgent`, `runAgents` and `startTeam`; or only for that kind of agent |
 | `WebFetch(docs.python.org)`, `WebFetch(*.python.org)`, `WebFetch(localhost:3000)`, `WebFetch([::1]:3000)` | Pages of a site |
 | `WebSearch`, `writeMemory`, `mcp__github`, `mcp__github__create_issue` | That tool, or a whole server |
@@ -70,8 +70,10 @@ Rules are guard rails, not a sandbox: a script can still do what a rule forbids 
 |---|---|---|---|---|---|
 | Auto-accept | yes | yes | yes | yes | yes |
 | Accept-edits | asks | yes | yes | asks | yes |
-| Normal | asks | asks | asks | asks | asks |
+| Normal | asks | asks | asks, except for plain lookups | asks | asks |
 | Plan | yes | only the plan | yes | no | yes |
+
+Plain lookups are `cat`, `head`, `tail`, `wc`, `ls`, `grep`, `find` and `sed -n 1,80p` with files of the workspace, each named in full.
 
 In the workspace, reading and searching never ask, and skills, the todo list and following up on background work do nowhere. Outside of it `read`, `grep`, `glob` and `viewImage` ask in Auto-accept and Plan, too, where commands are not free, such as with a rule about all of them; `viewImage` always asks in Plan. No file tool shows or changes the files with keys of Gambit, such as `config.json` and `mcp-servers.json`. Other tools, such as `webFetch`, ask in every mode but Auto-accept.
 

@@ -7,7 +7,7 @@ The skill `gambit-config` has the file formats.
 | Mode | What runs without asking |
 |---|---|
 | Auto-accept | Everything, except what a rule asks about, or looking outside of the workspace while commands are limited |
-| Normal | Reading and searching in the workspace, following up on background work, skills, the todo list, scripts (their calls ask) |
+| Normal | Reading and searching in the workspace, also with plain commands such as `cat src/a.ts`, following up on background work, skills, the todo list, scripts (their calls ask) |
 | Accept-edits | The same, and changes of files, commands that only read, and agents. Other commands ask |
 | Plan | Reading (not `viewImage` outside of the workspace), commands that only read, agents, and writing the plan file. Other commands and changes of files are denied; the rest asks |
 
