@@ -408,3 +408,55 @@ test "the status line says that requests are recorded" {
         assert !screen(mut s, 120, 30).contains("recording")
     }
 }
+
+test "what is shown of recording is what happens" {
+    provide { std.sys.MemFs } {
+        let s = with_settings()
+        let ran = side_with_board({ board =>
+            // Turned on in the file by hand, after it was turned off here: the next turn reads it.
+            saved(mut s, "trace", .Some(.Bool(false)))
+            follow_recording(mut s, board)
+            board.note_turn_traces(true, board.trace_changes())
+            apply_msg(mut s, .Recording { is_on: board.is_tracing() })
+            assert s.recording
+            follow_recording(mut s, board)
+            assert s.recording && board.is_tracing()
+            // Turned off here while a turn begins that has read the file before.
+            let changes = board.trace_changes()
+            saved(mut s, "trace", .Some(.Bool(false)))
+            follow_recording(mut s, board)
+            board.note_turn_traces(true, changes)
+            apply_msg(mut s, .Recording { is_on: true })
+            follow_recording(mut s, board)
+            assert !s.recording && !board.is_tracing()
+            // Another conversation is opened, and an old message arrives.
+            board.note_traces(true)
+            follow_recording(mut s, board)
+            apply_msg(mut s, .Recording { is_on: false })
+            assert s.recording
+        })
+        assert ran
+    }
+}
+
+test "recording is shown from the start to the first request, and looking at the settings changes nothing" {
+    provide { std.sys.MemFs } {
+        let ran = side_with_board({ board =>
+            let s = new_state(Setup { model: "m", session: "s", recording: true })
+            // Before the worker has told the board anything.
+            follow_recording(mut s, board)
+            assert s.recording && board.is_tracing()
+            // Somebody has turned it off in the file, and opens the dialog.
+            assert gambit.config.write_setting("/data", "trace", .Some(.Bool(false)))
+            apply_msg(mut s, .Settings { rows: gambit.launch.setting_rows("/data"), changed: "", note: "", ok: true })
+            follow_recording(mut s, board)
+            assert s.recording && board.is_tracing()
+            // The next turn reads that.
+            board.note_turn_traces(false, board.trace_changes())
+            apply_msg(mut s, .Recording { is_on: board.is_tracing() })
+            follow_recording(mut s, board)
+            assert !s.recording && !board.is_tracing()
+        })
+        assert ran
+    }
+}
