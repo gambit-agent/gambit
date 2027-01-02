@@ -17,6 +17,14 @@ Reading and searching files in the folder never asks. Outside of it, Normal and 
 
 ![In Normal mode Gambit shows a change and asks before it edits the file](images/permission.png)
 
+Commands that just read are those of which Gambit knows that they cannot change or start anything, such as `ls`, `grep`, `git diff` and pipes of them. When in doubt, a command does not count:
+
+- A program counts by its name alone, as in `cat a.txt`, or from `/usr/bin` and `/bin`. `./cat` is a file of the project and does not count.
+- `sort *` does not count, because a file can have a name that is an option. `sort -- *.txt` does.
+- `git remote show` and `git fetch` do not count, because they connect to a server.
+
+In Plan and Accept edits, these commands run with settings that keep `git` and `rg` from starting other programs. So `git` does not open a bare repository there, one without a working folder, and `rg` ignores a `RIPGREP_CONFIG_PATH` that is not a full path.
+
 In Plan mode you read the plan before anything happens:
 
 ![A plan in four steps, to approve or reject](images/plan.png)
@@ -49,7 +57,7 @@ A change counts from the next call on, also while Gambit works.
 | `WebFetch(docs.python.org)` | Loading pages of that site. `*.python.org` stands for the sites below it; deny and ask rules include those anyway. Addresses work, too, also with a port: `localhost:3000`, `[::1]:3000`. |
 | `WebSearch` | Searching the web |
 
-- **Allow is strict.** It covers a single simple command. `Bash(git add:*)` does not allow `git add . && rm x`, pipes or redirects.
+- **Allow is strict.** It covers a single simple command. `Bash(git add:*)` does not allow `git add . && rm x`, pipes, redirects, or what the shell first has to work out, such as `$(…)` and `${NAME:-x}`. A plain `$NAME` is fine.
 - **Deny and ask are not.** They also find the command in chains, in `$(…)`, behind `sudo` and in `bash -c "…"`.
 - **They are guard rails, not a sandbox.** A script can still do what a rule forbids typing, and `Read(.env)` does not stop `cat .env`. Keys that Gambit knows are [hidden](#hidden-keys) in what the command prints. The [sandbox](sandbox.md) limits where commands write and whether they use the network, but they can still read everything you can. For code you do not trust, use a container or a separate account.
 - **Leaving the sandbox always asks**, also in Auto, unless a rule names that command. See [Running a command outside](sandbox.md#running-a-command-outside).

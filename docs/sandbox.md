@@ -141,4 +141,4 @@ Gambit runs `git` for `/review`, `/diff` and to tell the model what has changed.
 
 - `/review` of a pull request is the other one: `git ls-remote` and `git fetch` have to connect, with the programs and logins your settings name. That only happens when you ask for it, in a folder you trust. Hooks stay off, and git does not ask for a password in the terminal. Files from a fork are written without filters. When GitHub's `gh` is installed, it is asked about the pull request, unless it lies inside of the repository.
 
-Your own git, in `!` commands, hooks and the commands of the model, is not changed.
+Git in `!` commands, hooks and the commands of the model is not changed, with one exception: in Plan and Accept edits, [commands that just read](permissions.md#modes) get the settings above for the monitor, the pager, signatures and files that look like a repository.

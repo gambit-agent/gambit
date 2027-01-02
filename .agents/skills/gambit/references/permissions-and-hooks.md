@@ -12,6 +12,7 @@ The skill `gambit-config` has the file formats.
 | Plan | Reading (not `viewImage` outside of the workspace), commands that only read, agents, and writing the plan file. Other commands and changes of files are denied; the rest asks |
 
 - `read`, `grep` and `glob` also reach files outside of the workspace: Auto-accept and Plan open them without asking while commands are free, Normal and Accept-edits ask. `allow` rules do not spare that question. Free in every mode are the rest of a trusted repository, installed skills and saved memories. An agent without `bash`, such as `explorer`, and a run whose `--allowed-tools` lacks `Bash` cannot read elsewhere at all. A search there ends after 30 seconds, leaves out files over 50 MB, and never looks at `/proc`, `/sys` or `/dev`.
+- Commands that only read are known programs called by their bare name or from `/usr/bin` or `/bin` (`cat`, not `./cat`), alone, chained or in pipes. Not counted: a pattern or variable that could become an option (`sort *`; write `sort -- *.txt`), `$(...)`, `${X:-y}`, and git commands that connect, such as `git remote show`. In Plan and Accept-edits they run with git settings such as `safe.bareRepository=explicit`, so git refuses a bare repository there, and a relative `RIPGREP_CONFIG_PATH` is ignored.
 - At the start: Auto-accept in a trusted folder, otherwise Normal. `gambit -p` starts in Auto-accept, an editor in Normal.
 - `Shift+Tab` goes Auto-accept, Normal, Plan. `/mode <mode>` takes any of them. The mode is not saved.
 - With `-p` nobody can answer, so what would be asked is denied.

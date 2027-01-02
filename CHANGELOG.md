@@ -50,6 +50,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A `.env` that is a pipe no longer keeps Gambit from starting.
 - **On Windows, opening a project no longer connects to another computer through a link in it**: an `AGENTS.md`, a `.env`, a file in `.gambit` or one named with `@` that is such a link is not read. Before, opening the folder was enough to connect there, even when you did not trust it, and that can give away your login. See [docs/permissions.md](docs/permissions.md#paths-on-windows).
 - Files attached to the first message are no longer part of the title of a conversation.
+- **Plan and Accept edits only run commands without a question that cannot start another program.** Before, some that seemed to just read could, such as `./cat`, `test -v`, or `git status` in a repository hidden in a folder of a cloned one. A few harmless commands, such as `sort *`, are now asked about in Accept edits and refused in Plan. Git does not open bare repositories in these two modes. See [docs/permissions.md](docs/permissions.md#modes).
+- Allow rules for commands no longer cover what the shell works out in a way that can run more, such as `${NAME:-x}`. A plain `$NAME` is still covered.
 
 ## [0.34.2] — 2027-01-01
 
