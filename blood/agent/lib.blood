@@ -240,8 +240,6 @@ pub struct AgentConfig {
     /// Nobody is there to follow the run or to answer, so neither it nor its agents are told how to work
     /// with someone at the screen.
     pub unattended: Option<gambit.prompt.Unattended> = .None,
-    /// How much is said and offered at the start.
-    pub start: gambit.prompt.StartKind = gambit.prompt.USUAL_START,
     /// Tools that somebody asked for by name, for this run or this kind of agent. They are there from the start.
     pub named: Vec<str> = [],
     /// What in the system prompt can change while the conversation goes on; see `Briefing.changing`.
@@ -784,13 +782,12 @@ pub fn offered_tools(cfg: AgentConfig, outside: Vec<gambit.providers.ToolDef>, w
     if !sees_images(cfg) {
         tools.retain { tool => tool.function.name != "viewImage" }
     }
-    let is_full = cfg.start is .Full
-    if !is_full && tools.find_index({ tool => tool.function.name == "activateSkill" }) is .Some(at) {
+    if tools.find_index({ tool => tool.function.name == "activateSkill" }) is .Some(at) {
         tools[at].function.description = gambit.skills.short_catalog_on(cfg.workspace.shelves, MAX_CATALOG, MIN_DESCRIPTION)
     }
-    let (direct, waiting) = if is_full { split_tools(tools, cfg.direct_tools) } else { hold_back(cfg, tools) }
+    let (direct, waiting) = hold_back(cfg, tools)
     if !waiting.is_empty() {
-        direct.append_move(if is_full { demand_defs(waiting) } else { load_defs(waiting) })
+        direct.append_move(load_defs(waiting))
     }
     (direct, waiting)
 }
@@ -800,24 +797,12 @@ pub fn offered_tools(cfg: AgentConfig, outside: Vec<gambit.providers.ToolDef>, w
 /// without asking.
 pub fn sent_prompt(cfg: AgentConfig, text: str, tools: Vec<gambit.providers.ToolDef>, waiting: Vec<gambit.providers.ToolDef>, unreviewed: bool = false) -> str {
     let names: Vec<str> = tools.map { tool => tool.function.name.clone() }
-    if !(cfg.start is .Full) {
-        return gambit.prompt.write_lean(text, gambit.prompt.Facts {
-            tools: names, is_agent: !cfg.me.is_empty() && !cfg.side, alone: cfg.unattended.clone(), has_sandbox: cfg.workspace.sandbox.is_some(),
-            has_hooks: !cfg.hooks.list.is_empty() || !cfg.hooks.plugins.is_empty(), guides: front_guides(tools, waiting),
-            unreviewed,
-            can_remember: find_tool(waiting, "writeMemory").is_some(),
-        })
-    }
-    names.append_move(waiting.map { tool => tool.function.name.clone() })
-    let alone = cfg.unattended.clone()
-    if alone is .Some(run) && !cfg.me.is_empty() {
-        // Whoever started an agent reads in the list of tasks what it is doing: the line before its last call.
-        alone = .Some(gambit.prompt.Unattended { shows_reasons: true, ..run.clone() })
-    }
-    // Agents always have a list of tools, and so has a conversation that is limited. One without a list
-    // that somebody watches keeps every word, and so does a side conversation of it: both have to begin
-    // alike for the cache.
-    if cfg.tools.is_none() && alone.is_none() { text.clone() } else { gambit.prompt.fit(text, names, alone) }
+    gambit.prompt.write_lean(text, gambit.prompt.Facts {
+        tools: names, is_agent: !cfg.me.is_empty() && !cfg.side, alone: cfg.unattended, has_sandbox: cfg.workspace.sandbox.is_some(),
+        has_hooks: !cfg.hooks.list.is_empty() || !cfg.hooks.plugins.is_empty(), guides: front_guides(tools, waiting),
+        unreviewed,
+        can_remember: find_tool(waiting, "writeMemory").is_some(),
+    })
 }
 
 /// Whatever files the run changes belong to work that begins now.
@@ -1318,7 +1303,7 @@ pub fn run_prompt(
                 finish_ahead(cfg, shared, ahead[i], messages, last_request_len, room)
             } else if real.function.name == FIND_TOOLS {
                 match try gambit.tools.parse_args<FindToolsArgs>(real.function.arguments) {
-                    .Ok(args) => (plain_result(if cfg.start is .Full { find_tools(waiting, args) } else { load_tools(waiting, args) }, true), ToolStatus.Completed),
+                    .Ok(args) => (plain_result(load_tools(waiting, args), true), ToolStatus.Completed),
                     .Err(error) => (plain_result(error.message, false), ToolStatus.Failed),
                 }
             } else {
@@ -1482,16 +1467,8 @@ fn missing_fields(tool: gambit.providers.ToolDef, answer: std.json.Value) -> Vec
 
 /// About how many tokens the system prompt and the tools take in every request.
 pub fn request_overhead(cfg: AgentConfig) -> u64 needs { std.sys.Fs } {
-    if !(cfg.start is .Full) {
-        let now = begin_now(cfg, gambit.web.tools(cfg.keys.is_connected(.OpenRouter)), true)
-        return overhead_of(now.system, now.tools)
-    }
-    let tools = gambit.tools.tool_defs(cfg.workspace)
-    if !sees_images(cfg) {
-        tools.retain { tool => tool.function.name != "viewImage" }
-    }
-    tools.append_move(plugin_defs(cfg))
-    overhead_of(cfg.system_prompt, tools)
+    let now = begin_now(cfg, gambit.web.tools(cfg.keys.is_connected(.OpenRouter)), true)
+    overhead_of(now.system, now.tools)
 }
 
 fn overhead_of(system: str, tools: Vec<gambit.providers.ToolDef>) -> u64 { (system.len() + json_len<Vec<gambit.providers.ToolDef>>(tools)) / 4 }

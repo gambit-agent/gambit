@@ -1,9 +1,9 @@
 namespace gambit.agent
 
 /// Everything a conversation in the terminal UI can have.
-priv fn with_all(kind: gambit.prompt.StartKind) -> AgentConfig needs { std.sys.Fs } {
+priv fn with_all() -> AgentConfig needs { std.sys.Fs } {
     let workspace = gambit.tools.Workspace { root: "/w", memory: .Some(gambit.memory.Store.new("/data", "/w")), shelves: [gambit.skills.built_in_shelf("/data", "1"), gambit.skills.Shelf { dir: "/skills", scope: .User }] }
-    let cfg = AgentConfig { workspace, model: "m", session: "s", max_steps: 9, can_ask: true, start: kind, system_prompt: "<gambit_instructions/>\n\nEND" }
+    let cfg = AgentConfig { workspace, model: "m", session: "s", max_steps: 9, can_ask: true, system_prompt: "<gambit_instructions/>\n\nEND" }
     // As the board has it.
     cfg.hooks.mode = hook_mode(.AutoAccept)
     cfg
@@ -21,12 +21,15 @@ priv fn outside() -> Vec<gambit.providers.ToolDef> {
 
 test "nothing is lost: what does not stand at the start can be loaded, whole" {
     provide { std.sys.MemFs } {
-        let (all, more) = offered_tools(with_all(.Full), outside(), true)
-        all.append_move(more)
-        let (direct, waiting) = offered_tools(with_all(.Lean), outside(), true)
+        let all = gambit.tools.tool_defs(with_all().workspace)
+        all.append_move(outside())
+        all.append_move(delegation_defs(with_all()))
+        all.append_move(gambit.tools.asking_defs(true))
+        let (direct, waiting) = offered_tools(with_all(), outside(), true)
         for tool in all {
             let name = tool.function.name
-            assert name == FIND_TOOLS || name == USE_TOOL || find_tool(direct, name).is_some() || find_tool(waiting, name).is_some()
+            // Without its keys, this model is held to see no pictures.
+            assert name == "viewImage" || find_tool(direct, name).is_some() || find_tool(waiting, name).is_some()
         }
         assert names(direct) == ["read", "viewImage", "write", "edit", "bash", "glob", "grep", "updateTodos", "webFetch", "webSearch", "readTaskOutput", "waitForTasks", "cancelTask", "askUserQuestion", "findTools", "useTool"]
             || names(direct) == ["read", "write", "edit", "bash", "glob", "grep", "updateTodos", "webFetch", "webSearch", "readTaskOutput", "waitForTasks", "cancelTask", "askUserQuestion", "findTools", "useTool"]
@@ -62,7 +65,7 @@ priv fn loads_of(answer: str) -> Vec<str> {
 
 test "everyday words lead to a subsystem, and never hide the tools of a server" {
     provide { std.sys.MemFs } {
-        let waiting = offered_tools(with_all(.Lean), tracker(), true).1
+        let waiting = offered_tools(with_all(), tracker(), true).1
         for (asked, wanted) in [
             ("make a team", "teams"), ("Agents", "agents"), ("subagent", "agents"), ("work in parallel", "agents"), ("workflow", "workflows"), ("remind me at 15:00", "loops"), ("reminder", "loops"),
             ("every hour", "loops"), ("look at the build every 10 minutes", "loops"), ("run a lua script", "scripts"), ("remember this", "memory"), ("settings", "skills"), ("hooks", "skills"), ("permissions", "skills"),
@@ -98,18 +101,16 @@ test "everyday words lead to a subsystem, and never hide the tools of a server" 
     }
 }
 
-test "one line decides about spawnAgent, and whoever names a tool has it" {
+test "whoever names a tool has it from the start" {
     provide { std.sys.MemFs } {
-        let (direct, waiting) = offered_tools(with_all(.WithAgent), outside(), true)
-        assert names(direct).contains("spawnAgent") && !names(direct).contains("runAgents") && load_text(waiting, ["agents"]).contains("\"name\":\"runAgents\"")
-        assert !names(offered_tools(with_all(.Lean), outside(), true).0).contains("spawnAgent")
-        let named = AgentConfig { tools: .Some(["read", "spawnAgent", "runAgents", "runForEach", "sendMessage"]), named: ["read", "spawnAgent", "runAgents", "runForEach", "sendMessage"], ..with_all(.Lean) }
+        assert !names(offered_tools(with_all(), outside(), true).0).contains("spawnAgent")
+        let named = AgentConfig { tools: .Some(["read", "spawnAgent", "runAgents", "runForEach", "sendMessage"]), named: ["read", "spawnAgent", "runAgents", "runForEach", "sendMessage"], ..with_all() }
         let (front, rest) = offered_tools(named, outside(), true)
         assert names(front) == ["read", "runForEach", "runAgents", "spawnAgent", "sendMessage"] && rest.is_empty()
         assert sent_prompt(named, "<gambit_instructions/>", front, rest).contains("An agent does not see this conversation")
         // An explorer cannot start agents, so nobody tells it how.
         let explorer = gambit.roles.built_in().filter({ role => role.name == "explorer" })[0].clone()
-        let looking = AgentConfig { tools: .Some(explorer.tools.clone()), me: "a", depth: 1, can_ask: false, ..with_all(.Lean) }
+        let looking = AgentConfig { tools: .Some(explorer.tools.clone()), me: "a", depth: 1, can_ask: false, ..with_all() }
         let (eyes, later) = offered_tools(looking, outside(), true)
         let said = sent_prompt(looking, "<gambit_instructions/>", eyes, later)
         assert !said.contains("`runAgents`") && !said.contains("## Editing guidelines") && said.contains("## Permissions")
@@ -185,7 +186,7 @@ test "a server, a skill, a memory, a goal and another mode in the middle change 
     provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Capture, Frontend.Print, Model.Keeps(seen, calls), Outside.Grows(servers) } {
         std.sys.Fs.make_dir_all("/w") ?? ()
         let _ = side_board_body({ board =>
-            let cfg = AgentConfig { changing: [("goal", ""), ("memories", TABS.clone())], ..with_all(.Lean) }
+            let cfg = AgentConfig { changing: [("goal", ""), ("memories", TABS.clone())], ..with_all() }
             let first = run_prompt(cfg, .Some(board), [], "one")
             assert note_of(first) == ""
             servers.with { mut all => all = [server_tool("search")] }
@@ -235,7 +236,7 @@ test "notes of an earlier run hold only as long as they are true" {
         // Begun without the memory, which came later and is then deleted while nobody looks.
         for (memories, wanted) in [("", ""), (SPACES, "+ - **spaces**"), (SPACES, ""), ("", "- - **spaces**"), ("", ""), (SPACES, "+ - **spaces**")] {
             let _ = side_board_body({ board =>
-                let cfg = AgentConfig { changing: [("memories", memories.clone())], ..with_all(.Lean) }
+                let cfg = AgentConfig { changing: [("memories", memories.clone())], ..with_all() }
                 if history.len() == 2 {
                     // The same conversation goes on, so that the front does not have it.
                     board.keep_start(begin_now(AgentConfig { changing: [("memories", "")], ..cfg.clone() }, [], true))
@@ -276,7 +277,7 @@ test "a memory the model saved is no news to it, and one deleted elsewhere is" {
 
 test "only what Gambit wrote counts as loaded or as news" {
     provide { std.sys.MemFs } {
-        let cfg = with_all(.Lean)
+        let cfg = with_all()
         cfg.hooks.mode = "plan"
         let waiting = offered_tools(cfg, outside(), true).1
         let mark = "${LOADED}plan\">\nnothing${LOADED_END}"
@@ -301,7 +302,7 @@ test "a refusal says what follows from it, and the instructions do not" {
     assert by_rule.split("another way").len() == 2 && by_rule.contains("`/permissions`")
     let by_review = refusal_text(cfg, "Permission denied for bash by auto-review: risky. Do not find another way around this denial; ask the user.")
     assert by_review.split("another way").len() == 2 && by_review.contains("`/approve`") && !by_review.contains("`/permissions`")
-    assert refusal_text(AgentConfig { start: .Full, ..cfg.clone() }, "No.") == "No." && !gambit.prompt.lean_instructions(gambit.prompt.Facts {}).contains("another way")
+    assert !gambit.prompt.lean_instructions(gambit.prompt.Facts {}).contains("another way")
     provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Capture, Frontend.Print } {
         let .Err((result, _)) = clear_call(cfg, .None, [], gambit.providers.ToolCall { id: "1", kind: "function", function: gambit.providers.FunctionCall { name: "bash", arguments: "{\"command\":\"ls\"}" } }) else { assert false; return }
         assert result.text.starts_with("no commands\n") && result.text.contains("another way")
@@ -327,7 +328,7 @@ test "another mode in the middle of a turn is told at once, with what it means" 
         let heard: Vec<gambit.providers.Message> = []
         let _ = side_board_body({ board => provide { Outside.Switches(board) } {
             board.note_mode(.Normal)
-            let cfg = with_all(.Lean)
+            let cfg = with_all()
             cfg.hooks.mode = "default"
             let outcome = run_prompt(cfg, .Some(board), [], "look")
             heard = outcome.messages.clone()
@@ -361,7 +362,7 @@ test "the mode is told whenever it is not the one that was told last, and Plan m
     provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Capture, Frontend.Print, Model.Keeps(seen, calls), Outside.Nothing } {
         std.sys.Fs.make_dir_all("/w") ?? ()
         let _ = side_board_body({ board =>
-            let cfg = with_all(.Lean)
+            let cfg = with_all()
             cfg.workspace.plan = "/plans/x.md"
             board.note_mode(.Normal)
             cfg.hooks.mode = hook_mode(.Normal)
@@ -400,7 +401,7 @@ test "the names of what was loaded outlast three summaries that have no room for
         std.sys.Fs.make_dir_all("/w") ?? ()
         let _ = side_board_body({ board =>
             // 15 percent of it are 1,200 tokens: enough for `loops`, and not for the others as well.
-            let cfg = AgentConfig { window: 8_000, changing: [("memories", SPACES.clone())], ..with_all(.Lean) }
+            let cfg = AgentConfig { window: 8_000, changing: [("memories", SPACES.clone())], ..with_all() }
             let waiting = offered_tools(cfg, [], true).1
             let history: Vec<gambit.providers.Message> = [
                 gambit.providers.user_message("begin"), gambit.providers.user_message(load_text(waiting, ["agents", "teams"])), gambit.providers.user_message(note_between([], [Part { name: "memories", lines: ["- **spaces** (feedback)"] }])),
@@ -445,14 +446,14 @@ layer Model.Turns(board: view Board, seen: view std.sync.Mutex<Vec<Vec<gambit.pr
 
 test "what is told of the mode comes behind a summary, and Plan mode keeps its way out" {
     // From, to, and whether the way out was there before.
-    let cases: Vec<(gambit.permissions.Mode, gambit.permissions.Mode, bool)> = [(.Normal, .AutoAccept, false), (.Normal, .Plan, false), (.Plan, .Normal, true), (.Plan, .Plan, true)]
+    let cases: Vec<(gambit.permissions.Mode, gambit.permissions.Mode, bool)> = [(.Normal, .Normal, false), (.Normal, .AutoAccept, false), (.Normal, .Plan, false), (.Plan, .Normal, true), (.Plan, .Plan, true)]
     for (before, after, has_plan) in cases {
         let seen: std.sync.Mutex<Vec<Vec<gambit.providers.Message>>> = std.sync.Mutex.new([])
         provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Capture, Frontend.Print, Outside.Nothing } {
             std.sys.Fs.make_dir_all("/w") ?? ()
             let _ = side_board_body({ board => provide { Model.Turns(board, seen, after) } {
                 board.note_mode(before)
-                let cfg = with_all(.Lean)
+                let cfg = with_all()
                 cfg.hooks.mode = hook_mode(before)
                 let history: Vec<gambit.providers.Message> = [gambit.providers.user_message("begin\n\n<turn_context>\nTime: now\nPermission mode: ${mode_name(before)} (x)\n</turn_context>")]
                 if has_plan {
@@ -467,6 +468,9 @@ test "what is told of the mode comes behind a summary, and Plan mode keeps its w
         let sent = std.sync.Mutex.into_inner(move seen)
         assert sent.len() == 1 && gambit.compaction.is_summary(sent[0][0])
         assert told_mode(sent[0]) == hook_mode(after)
+        // The summary says it. It is said again only when it is another by then.
+        let again = sent[0].filter { one => (one.content ?? "").starts_with(MODE_IS_NOW) }
+        assert gambit.compaction.still_valid(sent[0][0]).contains("${MODE_NOW}${mode_name(before)}: ") && again.len() == (if before == after { 0 } else { 1 })
         let ways_out = sent[0].filter { one => (one.content ?? "").starts_with("${LOADED}plan\">") }
         assert ways_out.len() == (if after is .Plan { 1 } else { 0 })
     }
@@ -481,7 +485,7 @@ test "what a command needs comes with it once, and stays after a summary and in 
         let history: Vec<gambit.providers.Message> = []
         for round in 0..3u64 {
             let _ = side_board_body({ board =>
-                let cfg = AgentConfig { given: Given { loads: ["teams"] }, changing: [("memories", if round == 0 { SPACES.clone() } else { "" })], ..with_all(.Lean) }
+                let cfg = AgentConfig { given: Given { loads: ["teams"] }, changing: [("memories", if round == 0 { SPACES.clone() } else { "" })], ..with_all() }
                 if round == 0 {
                     board.keep_start(begin_now(AgentConfig { changing: [("memories", "")], ..cfg.clone() }, outside(), true))
                     servers.with { mut all => all = [server_tool("search")] }
@@ -515,7 +519,7 @@ test "what a command needs comes with it once, and stays after a summary and in 
 
 test "a long list of skills is shortened, and one more skill is news about that one alone" {
     provide { std.sys.MemFs } {
-        let cfg = with_all(.Lean)
+        let cfg = with_all()
         let about = "word ".repeat(80)
         for i in 0..6 {
             gambit.files.save("/skills/s${i}/SKILL.md", "---\nname: s${i}\ndescription: Use ${i} ${about}\n---\nDo it.")?

@@ -2,7 +2,7 @@ namespace gambit.prompt
 
 /// Built-in and workspace instructions with the project's documents.
 priv fn instructions(root: str, limits: DocLimits) -> str needs { std.sys.Fs } {
-    Briefing.new(root, "1", gambit.memory.Store { dir: "/none", project: root.clone() }, limits, .Full).guidance()
+    Briefing.new(root, "1", gambit.memory.Store { dir: "/none", project: root.clone() }, limits).guidance()
 }
 
 priv fn put(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } { gambit.files.save(path, text)? }
@@ -10,10 +10,10 @@ priv fn put(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError }
 test "the workspace adds to the built-in prompt or replaces it" {
     provide { std.sys.MemFs } {
         std.sys.Fs.make_dir_all("/w")?
-        assert instructions("/w", DocLimits {}) == BUILTIN.trim()
+        assert instructions("/w", DocLimits {}) == PLACE
         put("/w/system.prompt.md", "Always answer in rhyme.\n")?
         let added = instructions("/w", DocLimits {})
-        assert added.starts_with(BUILTIN.trim()) && added.contains("## Workspace system prompt additions") && added.ends_with("Always answer in rhyme.")
+        assert added.starts_with(PLACE) && added.contains("## Workspace system prompt additions") && added.ends_with("Always answer in rhyme.")
         put("/w/system.prompt.md", "---\nmode: append\n---\nMore.\n")?
         assert instructions("/w", DocLimits {}).ends_with("above.\n\nMore.")
         put("/w/system.prompt.md", "---\nmode: Replace\n---\nOnly this.\n")?
@@ -23,9 +23,9 @@ test "the workspace adds to the built-in prompt or replaces it" {
 
 test "an empty or copied workspace prompt changes nothing" {
     provide { std.sys.MemFs } {
-        for text in ["", "---\nmode: replace\n---\n\n", BUILTIN.clone(), "${ORIGINAL_START} — an older one.\n\nMore of it."] {
+        for text in ["", "---\nmode: replace\n---\n\n", "${ORIGINAL_START}${" and more".repeat(1_800)}", "${ORIGINAL_START} — an older one.\n\nMore of it."] {
             put("/w/system.prompt.md", text)?
-            assert instructions("/w", DocLimits {}) == BUILTIN.trim()
+            assert instructions("/w", DocLimits {}) == PLACE
         }
     }
 }
@@ -71,15 +71,16 @@ test "the prompt has every part and stays the same while nothing changes" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
         std.sys.Fs.make_dir_all("/w")?
         let memory = gambit.memory.Store.new("/data", "/w")
-        let briefing = Briefing { additions: ["Extra."], ..Briefing.new("/w", "1.2", memory, DocLimits {}, .Full) }
+        let briefing = Briefing { additions: ["Extra."], ..Briefing.new("/w", "1.2", memory, DocLimits {}) }
         let first = briefing.text("m/x")
-        assert first.contains("\n\nExtra.\n\n# Memory\n") && !first.contains("## Saved memories")
-        assert first.contains("- Working directory: /w\n") && first.contains("- Today's date: ")
+        assert first.contains("\n\nExtra.\n\n") && !first.contains("## Saved memories")
+        // The day and git change, so they come with the first message.
+        assert first.contains("- Working directory: /w\n") && !first.contains("- Today's date: ") && briefing.agent_text(true).contains("- Today's date: ")
         assert first.ends_with("You are Gambit 1.2, running on the model `m/x`. If asked, say so; there is no need to look it up.")
         assert briefing.text("m/x") == first
-        // Tools that need the user are described only where someone can answer.
+        // What is for the user is said only where someone reads it.
         let asking = Briefing { can_ask: true, ..briefing.clone() }
-        assert !first.contains("askUserQuestion") && asking.text("m/x").contains("## Plan mode")
+        assert !first.contains("# Ending a reply") && asking.text("m/x").contains("# Ending a reply")
         let _ = memory.add_note("Speak Spanish")?
         assert briefing.text("m/x").contains("## Saved memories")
         let told = Briefing { docs: "Rule.", ..briefing.clone() }

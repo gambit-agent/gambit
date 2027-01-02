@@ -35,19 +35,17 @@ fn read_own(top: str, path: str, limits: DocLimits, mut skipped: Vec<str>) -> st
     gambit.files.read(path) ?? ""
 }
 
-/// Whether a workspace file is a copy of the built-in prompt, perhaps of another version: the
-/// repository of Gambit has one.
-fn is_copy(text: str) -> bool {
-    text.trim() == BUILTIN.trim() || (text.starts_with(ORIGINAL_START) && text.len() < ORIGINAL_LENGTH + ORIGINAL_LENGTH / 10)
-}
+/// How the built-in prompt of older versions started, and about how long it was.
+const ORIGINAL_START: str = "You are Gambit, an AI coding agent running in the Gambit CLI"
+const ORIGINAL_LENGTH: u64 = 17_000
 
-/// The built-in instructions, or what stands for them.
-fn own_text(kind: StartKind) -> str { if kind is .Full { BUILTIN.trim().clone() } else { PLACE.clone() } }
+/// Whether a workspace file is a copy of the built-in prompt of an older version, as projects had one.
+fn is_copy(text: str) -> bool { text.starts_with(ORIGINAL_START) && text.len() < ORIGINAL_LENGTH + ORIGINAL_LENGTH / 10 }
 
 /// The built-in prompt with the workspace's `system.prompt.md`, which adds to it, or replaces it
 /// when its header says `mode: replace`.
-fn base(root: str, limits: DocLimits, kind: StartKind, mut skipped: Vec<str>) -> str needs { std.sys.Fs } {
-    let own = own_text(kind)
+fn base(root: str, limits: DocLimits, mut skipped: Vec<str>) -> str needs { std.sys.Fs } {
+    let own = PLACE
     let doc = gambit.files.parse(read_own(gambit.paths.project_root(root), gambit.paths.join(root, WORKSPACE_FILE), limits, mut skipped).trim())
     let text = doc.body.trim()
     if text.is_empty() {
@@ -121,8 +119,6 @@ pub struct Briefing {
     pub additions: Vec<str> = [],
     /// Someone can answer questions and approve plans.
     pub can_ask: bool = false,
-    /// Prompts can come later by themselves.
-    pub can_schedule: bool = true,
     /// Further folders the user works in.
     pub others: Vec<str> = [],
     /// Top folder of the repository around `root`, when the file tools reach it.
@@ -137,15 +133,13 @@ pub struct Briefing {
     day: str = "",
     /// The git of Gambit's own calls.
     pub git: gambit.sandbox.Git = gambit.sandbox.Git {},
-    /// How much is said. Given when it is made, because the instructions depend on it.
-    pub kind: StartKind = USUAL_START,
 }
 
-pub fn Briefing.new(root: str, version: str, memory: gambit.memory.Store, limits: DocLimits, kind: StartKind = USUAL_START) -> Briefing needs { std.sys.Fs } {
+pub fn Briefing.new(root: str, version: str, memory: gambit.memory.Store, limits: DocLimits) -> Briefing needs { std.sys.Fs } {
     let skipped: Vec<str> = []
-    let instructions = base(root, limits, kind, mut skipped)
+    let instructions = base(root, limits, mut skipped)
     let docs = project_docs(root, limits, mut skipped)
-    Briefing { root: root.clone(), version: version.clone(), memory: memory.clone(), instructions, docs, skipped, limits: limits.clone(), kind }
+    Briefing { root: root.clone(), version: version.clone(), memory: memory.clone(), instructions, docs, skipped, limits: limits.clone() }
 }
 
 /// Reads the documents of the project again, with links that lead out of it: it is trusted now.
@@ -155,7 +149,7 @@ pub fn Briefing.trust(mut briefing: Briefing) needs { std.sys.Fs } {
     }
     briefing.limits.follows_links = true
     let none: Vec<str> = []
-    briefing.instructions = base(briefing.root, briefing.limits, briefing.kind, mut none)
+    briefing.instructions = base(briefing.root, briefing.limits, mut none)
     briefing.docs = project_docs(briefing.root, briefing.limits, mut none)
     briefing.skipped = none
 }
@@ -231,27 +225,17 @@ pub fn Briefing.sizes(mut briefing: Briefing, model: str) -> (u64, u64, u64) nee
 /// anywhere counts at once.
 pub fn Briefing.text(mut briefing: Briefing, model: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
     briefing.look_around()
-    let is_lean = !(briefing.kind is .Full)
     let parts: Vec<str> = [briefing.guidance()]
     // Instructions that replace the built-in ones say themselves how to work.
-    if briefing.can_ask && briefing.instructions.starts_with(own_text(briefing.kind)) {
-        if !is_lean {
-            parts.push(if briefing.can_schedule { "${SCHEDULE.trim()}\n\n${ASKING.trim()}" } else { ASKING.trim().clone() })
-        }
-        if briefing.next_steps {
-            parts.push(if is_lean { LEAN_NEXT_STEPS.trim().clone() } else { NEXT_STEPS.trim().clone() })
-        }
+    if briefing.can_ask && briefing.next_steps && briefing.instructions.starts_with(PLACE) {
+        parts.push(NEXT_STEPS.trim().clone())
     }
     parts.push(briefing.goal.clone())
     for text in briefing.additions {
         parts.push(text.clone())
     }
-    if !is_lean {
-        // Otherwise it comes with the tools for it.
-        parts.push(gambit.memory.POLICY.trim().clone())
-    }
     parts.push(briefing.memory.describe(briefing.memory.list()))
-    parts.push(if is_lean { briefing.environment.clone() } else { briefing.whole_environment() })
+    parts.push(briefing.environment.clone())
     parts.push(briefing.other_folders())
     parts.push("You are Gambit ${briefing.version}, running on the model `${model}`. If asked, say so; there is no need to look it up.")
     std.text.join(parts.filter { part => !part.trim().is_empty() }, "\n\n")

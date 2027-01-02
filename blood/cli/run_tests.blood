@@ -296,7 +296,7 @@ priv struct Recorded {
     questions: Vec<std.json.Value>,
 }
 
-priv fn record(runs: Vec<Vec<str>>, answers: Vec<str>, start: str = "") -> Recorded needs {
+priv fn record(runs: Vec<Vec<str>>, answers: Vec<str>) -> Recorded needs {
     crypto.Crypto,
     http.Client,
     gambit.agent.Archive,
@@ -323,7 +323,7 @@ priv fn record(runs: Vec<Vec<str>>, answers: Vec<str>, start: str = "") -> Recor
     defer std.sys.Net.close_quiet(move listener)
     let map = std.sys.EnvMap.from([
         ("HOME", root.clone()), ("USERPROFILE", root.clone()), ("GAMBIT_DATA_HOME", gambit.paths.join(root, "data")), ("WORKSPACE_ROOT", work),
-        ("OPENROUTER_API_KEY", "k"), ("OPENROUTER_BASE_URL", "http://127.0.0.1:${std.sys.Net.local_port(listener)?}/v1"), ("GAMBIT_START", start.clone()),
+        ("OPENROUTER_API_KEY", "k"), ("OPENROUTER_BASE_URL", "http://127.0.0.1:${std.sys.Net.local_port(listener)?}/v1"),
     ])?
     provide { std.sys.Env.Fixed(move map), std.sys.Stdio.Capture } {
         let asked = scope {
@@ -384,33 +384,25 @@ priv fn tools_in(question: std.json.Value) -> Vec<str> {
 
 test "every request of a run begins like the one before it, and has nothing for someone who watches" {
     provide { std.sys.Host, std.os.Libc, pty.PtySys, std.sys.ProcSys, std.tasks.PoolTasks, http.DnsLookup, crypto.Unaudited, tls.Unaudited, http.tls.Live, http.Client.Reactor(gambit.providers.client_config()), gambit.session.AgentFiles } {
-        for start in ["lean", "full"] {
-            let answers = read_and_answer()
-            answers.append_move(read_and_answer())
-            let asked = record([
-                ["-p", "look", "--model", "m", "--output-format", "json"],
-                ["-p", "again", "-c", "--permission-mode", "Plan", "--model", "m", "--output-format", "json"],
-            ], answers, start)?.questions
-            assert asked.len() == 4
-            // What the provider has cached is used again, and with the lean start also in another mode.
-            let sent: Vec<str> = []
-            for i in 0..asked.len() {
-                let question = asked[i]
-                let messages = (question.get_view("messages") ?? question).encode()
-                let all = "${(question.get_view("tools") ?? question).encode()}${messages[0..messages.len() - 1]}"
-                assert i == 0 || (start == "full" && i == 2) || all.starts_with(sent[i - 1])
-                sent.push(all)
-            }
-            let (system, tools) = (system_in(asked[0]), tools_in(asked[0]))
-            assert system.contains("`bash`") == (start == "full") && !system.contains("## Tool preambles") && !system.contains("You work asynchronously") && !system.contains("The user can write at any time")
-            assert tools.contains("bash") && tools.contains("updateTodos") && tools.contains("runAgents") == (start == "full")
-            for line in system.lines() {
-                // Each tool it is told about is there.
-                if line.starts_with("- `") && line.contains(" — ") {
-                    assert text_in(asked[0], "tools").contains(line.split("`")[1])
-                }
-            }
+        let answers = read_and_answer()
+        answers.append_move(read_and_answer())
+        let asked = record([
+            ["-p", "look", "--model", "m", "--output-format", "json"],
+            ["-p", "again", "-c", "--permission-mode", "Plan", "--model", "m", "--output-format", "json"],
+        ], answers)?.questions
+        assert asked.len() == 4
+        // What the provider has cached is used again, also in another mode.
+        let sent: Vec<str> = []
+        for i in 0..asked.len() {
+            let question = asked[i]
+            let messages = (question.get_view("messages") ?? question).encode()
+            let all = "${(question.get_view("tools") ?? question).encode()}${messages[0..messages.len() - 1]}"
+            assert i == 0 || all.starts_with(sent[i - 1])
+            sent.push(all)
         }
+        let (system, tools) = (system_in(asked[0]), tools_in(asked[0]))
+        assert !system.contains("## Tool preambles") && !system.contains("You work asynchronously") && !system.contains("The user can write at any time")
+        assert tools.contains("bash") && tools.contains("updateTodos") && !tools.contains("runAgents")
     }
 }
 
