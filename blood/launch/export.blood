@@ -469,6 +469,15 @@ pub fn export_records(ready: Ready, session: gambit.session.Session, records: Ve
     let changes = gambit.changes.list(gambit.changes.folder_of(ready.data_dir, session.id), root, ready.agent.workspace.repository)
     let out = std.bytes.Bytes.with_capacity(estimate_size(records, changes))
     write_markdown(mut out, records, info, changes, full)
+    // The changes come from copies of the files, with the keys in them. Those that an `.env` had before it
+    // was changed are in no other place by now.
+    let vault = ready.agent.workspace.vault
+    for change in changes {
+        if gambit.secrets.is_env_file(std.path.file_name(change.path) ?? "") {
+            vault.add(gambit.secrets.variables_in("${change.before ?? ""}\n${change.after ?? ""}"))
+        }
+    }
+    let text = vault.hide(out.into_str_lossy())
     if !name.is_empty() {
         let flavor = std.path.host_flavor()
         let .Some(written) = from_home(flavor, name, ready.judge.home) else { return ("The home folder is not known, so ~ cannot be used here.", false) }
@@ -477,7 +486,7 @@ pub fn export_records(ready: Ready, session: gambit.session.Session, records: Ve
             return ("Windows keeps the name ${device} for a device. Nothing was written; choose another file name.", false)
         }
         let wanted = gambit.paths.resolve(root, written)
-        return match try create_new(wanted, out.view_of()) {
+        return match try create_new(wanted, text) {
             .Ok(_) => ("Exported the conversation to ${wanted}. Check it before sharing: it can contain secrets.".clone(), true),
             .Err(error) => if error.kind is .Exists {
                 ("${wanted} already exists. Nothing was written; choose another file name.".clone(), false)
@@ -491,7 +500,7 @@ pub fn export_records(ready: Ready, session: gambit.session.Session, records: Ve
     let candidate = gambit.paths.join(root, base)
     let number: u64 = 1
     while number < 10_000 {
-        match try create_new(candidate, out.view_of()) {
+        match try create_new(candidate, text) {
             .Ok(_) => return ("Exported the conversation to ${candidate}. Check it before sharing: it can contain secrets.".clone(), true),
             .Err(error) => if error.kind is .Exists {
                 number += 1

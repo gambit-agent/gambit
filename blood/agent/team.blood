@@ -139,8 +139,8 @@ fn member_defs() -> Vec<gambit.providers.ToolDef> {
 fn is_team_tool(name: str) -> bool { name == "startTeam" || name == "teamTasks" || name == "messageTeam" }
 
 /// The tasks a model lists, with one for each item or file where it wants that. `before` is how many
-/// there are already, and `known` how many there were when the model listed them.
-fn new_tasks(cfg: AgentConfig, args: Option<Vec<NewTaskArgs>>, before: u64, known: u64) -> Vec<gambit.teams.NewTask> needs { Frontend, std.sys.Fs } fails { gambit.tools.ToolError } {
+/// there are already, and `known` how many there were when the model listed them. `notes` gets what was left out.
+fn new_tasks(cfg: AgentConfig, args: Option<Vec<NewTaskArgs>>, before: u64, known: u64, mut notes: Vec<str>) -> Vec<gambit.teams.NewTask> needs { Frontend, std.sys.Fs } fails { gambit.tools.ToolError } {
     let out: Vec<gambit.teams.NewTask> = []
     // The tasks each entry has become.
     let groups: Vec<(u64, u64)> = []
@@ -161,10 +161,10 @@ fn new_tasks(cfg: AgentConfig, args: Option<Vec<NewTaskArgs>>, before: u64, know
         let pattern = (task.files ?? "").trim().clone()
         let items = (task.items ?? []).clone()
         if !pattern.is_empty() {
-            let guard = Frontend.read_guard("glob")
-            items.append_move(gambit.tools.matching_files(cfg.workspace, pattern, { name, real => guard.allows(name, real) })?)
-            if items.is_empty() {
-                fail gambit.tools.ToolError { message: "No files match ${pattern}." }
+            let (files, note) = files_for(cfg, pattern)?
+            items.append_move(files.clone())
+            if !note.is_empty() {
+                notes.push(note.clone())
             }
         }
         let start = before + out.len() + 1
@@ -243,7 +243,8 @@ fn start_team(cfg: AgentConfig, board: Board, limits: Vec<gambit.tools.Active>, 
     if board.team(cfg.session) is .Some(running) {
         fail gambit.tools.ToolError { message: "The team \"${running.name}\" is still at work. Give it more tasks with teamTasks, or stop it first." }
     }
-    let tasks = new_tasks(cfg, args.tasks, 0, 0)?
+    let left_out: Vec<str> = []
+    let tasks = new_tasks(cfg, args.tasks, 0, 0, mut left_out)?
     let members: Vec<gambit.teams.Member> = []
     let kinds: Vec<gambit.teams.Kind> = []
     for member in args.members {
@@ -264,7 +265,7 @@ fn start_team(cfg: AgentConfig, board: Board, limits: Vec<gambit.tools.Active>, 
     if members.len() > board.room() / 2 {
         fail gambit.tools.ToolError { message: "This computer has room for ${board.room() / 2} named members. Describe those that are alike once, with many: true, and list their tasks: there is no limit to them." }
     }
-    launch_team(cfg, board, limits, gambit.teams.Team.new(args.name.trim(), args.goal, members, tasks, kinds, board.room())?)?
+    joined(launch_team(cfg, board, limits, gambit.teams.Team.new(args.name.trim(), args.goal, members, tasks, kinds, board.room())?)?, left_out)
 }
 
 /// Starts the named members of a team, and as many others as there is work and room for.
@@ -646,7 +647,8 @@ fn add_team_tasks(cfg: AgentConfig, board: Board, args: Option<Vec<NewTaskArgs>>
     loop {
         let before = board.state.with { mut state => if own_place(state, cfg) is .Some((i, _)) { state.teams[i].team.tasks.len() } else { 0 } }
         known = .Some(known ?? before)
-        let tasks = new_tasks(cfg, args, before, known ?? before)?
+        let left_out: Vec<str> = []
+        let tasks = new_tasks(cfg, args, before, known ?? before, mut left_out)?
         if tasks.is_empty() {
             fail gambit.tools.ToolError { message: "\"add\" needs \"tasks\"." }
         }
@@ -660,7 +662,7 @@ fn add_team_tasks(cfg: AgentConfig, board: Board, args: Option<Vec<NewTaskArgs>>
         }
         let text = settled<str>(answer)?
         if !text.is_empty() {
-            return text
+            return joined(text, left_out)
         }
     }
 }

@@ -6,6 +6,9 @@ const CATALOG_BUDGET: u64 = 8_000
 const MAX_RESOURCES: u64 = 100
 const MAX_DEPTH: u64 = 4
 
+/// A description cut shorter than this says nothing.
+const LEAST_SHOWN: u64 = 40
+
 const INTRO: str = "Activate an installed Agent Skill when a task matches its catalog description. Skills are discovered from `.gambit/skills/` and `.agents/skills/` at the project and user scope. Call this with the exact `name` listed below. The tool returns the skill's SKILL.md instructions and bundled resource paths to read only as needed."
 
 @derive(std.Eq, std.Show, Copy)
@@ -101,10 +104,17 @@ fn listed(shelves: Vec<Shelf>, whole: bool) -> Vec<Skill> needs { std.sys.Fs } {
             out.append_move(built_in(shelf, whole).filter { skill => !out.any({ other => other.name == skill.name }) })
             continue
         }
+        let is_shared = shelf.scope is .Project
+        if is_shared && !gambit.paths.stays_on_shelf(shelf.dir) {
+            continue
+        }
         let folders = std.sys.Fs.list(shelf.dir) ?? []
         folders.sort_by { a, b => std.text.cmp(a.name, b.name) }
         for entry in folders {
             let dir = gambit.paths.join(shelf.dir, entry.name)
+            if is_shared && !gambit.paths.stays_on_shelf(shelf.dir, "${entry.name}/SKILL.md") {
+                continue
+            }
             let .Some(text) = gambit.files.read(gambit.paths.join(dir, "SKILL.md")) else { continue }
             if parse_skill(text, entry.name, dir, shelf.scope, whole) is .Some(skill) && !out.any({ other => other.name == skill.name }) {
                 out.push(skill)
@@ -112,6 +122,35 @@ fn listed(shelves: Vec<Shelf>, whole: bool) -> Vec<Skill> needs { std.sys.Fs } {
         }
     }
     out.sort_by { a, b => std.text.cmp(a.name, b.name) }
+    out
+}
+
+/// The skills of the user whose folder on the shelf is a link: that name, and where each really is. Not those of a project: a
+/// repository that was cloned can hold a link to anywhere.
+pub fn linked_folders(shelves: Vec<Shelf>) -> Vec<(str, str)> needs { std.sys.Fs } {
+    let out: Vec<(str, str)> = []
+    for shelf in shelves {
+        if !(shelf.scope is .User) {
+            continue
+        }
+        let links = (std.sys.Fs.list(shelf.dir) ?? []).filter { entry => entry.kind is .Symlink }
+        if links.is_empty() {
+            continue
+        }
+        let place = gambit.paths.locate(shelf.dir, ".").real
+        for entry in links {
+            let dir = gambit.paths.join(shelf.dir, entry.name)
+            let gambit.paths.Located { real, refused, .. } = gambit.paths.locate(shelf.dir, entry.name)
+            // A folder around the shelves is no skill, whatever is in it.
+            if !refused.is_empty() || gambit.paths.contains(place, real) || shelves.any({ other => gambit.paths.contains(real, other.dir) || gambit.paths.contains(real, gambit.paths.locate(other.dir, ".").real) }) {
+                continue
+            }
+            let .Some(text) = gambit.files.read(gambit.paths.join(dir, "SKILL.md")) else { continue }
+            if parse_skill(text, entry.name, dir, shelf.scope, false).is_some() {
+                out.push((dir, real))
+            }
+        }
+    }
     out
 }
 
@@ -135,7 +174,8 @@ pub fn lines_on(shelves: Vec<Shelf>, most: u64) -> Vec<str> needs { std.sys.Fs }
 }
 
 /// `catalog_on` that takes about `most` letters for the list. Every description is cut alike, but never to less
-/// than `least`: it only has to tell which skill to load. Beyond the budget skills are only named.
+/// than `least`: it only has to tell which skill to load. Beyond the budget skills are only named, and so are
+/// all when there is hardly a word for each.
 pub fn short_catalog_on(shelves: Vec<Shelf>, most: u64, least: u64) -> str needs { std.sys.Fs } {
     let skills = listed(shelves, false)
     if skills.is_empty() {
@@ -147,8 +187,12 @@ pub fn short_catalog_on(shelves: Vec<Shelf>, most: u64, least: u64) -> str needs
     }
     let out = "${INTRO}\nAvailable skills:"
     let only_named: Vec<str> = []
+    let each = if size <= most { std.u64.MAX } else { std.num.max(most / skills.len(), least) }
+    if each < LEAST_SHOWN {
+        return "${out} ${std.text.join(skills.map { skill => skill.name.clone() }, ", ")}"
+    }
     let used: u64 = 0
-    for line in lines_on(shelves, if size <= most { std.u64.MAX } else { std.num.max(most / skills.len(), least) }) {
+    for line in lines_on(shelves, each) {
         // Names and where they come from are not counted.
         used += line.len() - (line.find(" — ") ?? line.len())
         if used > most + most / 10 {

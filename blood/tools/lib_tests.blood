@@ -53,7 +53,7 @@ test "schemas come from the argument structs" {
     let read = std.json.Value.parse(defs[0].function.parameters)?
     assert read.get("type")?.as_str() == .Some("object")
     let path = read.get("properties")?.get("path")?
-    assert (path.get("description")?.as_str() ?? "").starts_with("Workspace-relative file or directory path")
+    assert (path.get("description")?.as_str() ?? "").starts_with("File or directory, from the workspace or in full")
     let required = read.get("required")?
     assert required.len() == 1 && required.at(0)?.as_str() == .Some("path")
     assert defs[1].function.name == "viewImage" && defs[1].function.description.contains("image")
@@ -90,7 +90,7 @@ test "viewImage opens pictures under the rules of read" {
 }
 
 /// Opens a picture outside of the workspace that was permitted when it was at `picture`.
-priv fn opened(picture: str, path: str, visible: |str, str| -> bool) -> ToolResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock } { alone(Workspace { picture: picture.clone(), ..W.clone() }, "viewImage", "{\"path\":\"${path}\"}", visible, { => false }) }
+priv fn opened(permitted: str, path: str, visible: |str, str| -> bool) -> ToolResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock } { alone(Workspace { permitted: permitted.clone(), ..W.clone() }, "viewImage", "{\"path\":\"${path}\"}", visible, { => false }) }
 
 test "viewImage opens the picture outside that was permitted, and no other" {
     provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed } {
@@ -271,6 +271,21 @@ test "edit keeps Windows line endings" {
     }
 }
 
+test "a long read and a search that stopped are cut where they were, and say so" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed } {
+        gambit.files.save("/w/a.txt", "${"y".repeat(99)}\n".repeat(700)) ?? ()
+        let ws = Workspace { root: "/w" }
+        let read = alone(ws, "read", "{\"path\":\"a.txt\"}", { _, _ => true }, { => false }).text
+        assert read.find("\n...\n[truncated ")? == MAX_RESULT_CHARS
+        // Behind the name and the number the last hit has only space, so that what was found just fits without it.
+        for more in 1_150u64..1_240 {
+            gambit.files.save("/s/a", "${"x${"b".repeat(1_889)}\n".repeat(31)}x${"b".repeat(more)}${" ".repeat(60)}\nx and more\n") ?? ()
+            let found = alone(Workspace { root: "/s" }, "grep", "{\"pattern\":\"x\"}", { _, _ => true }, { => false }).text
+            assert found.contains("x and more") || found.contains("\n[truncated")
+        }
+    }
+}
+
 test "glob and grep search without another program" {
     provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed } {
         std.sys.Fs.make_dir_all("/w/src/deep")?
@@ -358,7 +373,7 @@ test "the last line of a command is heard after a long silence, also when it lea
         std.sys.arg(mut cmd, "until [ -e go ]; do sleep 0.02; done; sleep 30 & echo started; : > done")
         std.sys.in_dir(mut cmd, root)
         let looks = std.sync.Mutex.new(0u64)
-        let result: Option<ShellOutput> = try run_watched(cmd, "", .Some(20_000_000_000), { => false }, { _ => hold_up(looks, root) })
+        let result: Option<ShellOutput> = try run_watched(cmd, "", .Some(20_000_000_000), { => false }, { _ => hold_up(looks, root) }, gambit.secrets.Vault {})
         let _ = std.sync.Mutex.into_inner(move looks)
         let heard = match result { .Some(out) => "${out.code}: ${std.text.from_utf8_lossy(out.stdout)}", .None => "did not run" }
         assert heard == "0: started\n"
@@ -456,7 +471,7 @@ test "numbers that are far too large do no harm" {
     assert nanos(1_500) == 1_500_000_000 && nanos(18_446_744_073_709_551_615) == 1_000_000_000_000_000_000
     provide { std.sys.MemFs, Drafts.Alone } {
         gambit.files.save("/w/a.txt", "1\n2\n3")?
-        assert read_plain(W, ReadArgs { path: "a.txt", offset: .Some(2), limit: .Some(18_446_744_073_709_551_615) })? == "2\n3"
+        assert read_plain(W, ReadArgs { path: "a.txt", offset: .Some(2), limit: .Some(18_446_744_073_709_551_615) }, { _, _ => true })? == "2\n3"
     }
 }
 

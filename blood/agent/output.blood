@@ -210,6 +210,27 @@ fn fit_result(cfg: AgentConfig, move text: str, budget: u64) -> str needs { std.
     "${excerpt(text, limit - note.len() - 1)}\n${note}"
 }
 
+/// The first hits of a search that fit into `most` letters, how many there are, and where all of them stand. `said`
+/// are the lines at its end about what the search has left out. They stay.
+fn fit_hits(cfg: AgentConfig, text: str, most: u64, said: str = "") -> str needs { std.sys.Fs, std.sys.Random } {
+    // A hook can have put something else in the place of the result.
+    let ending = if !said.is_empty() && text.ends_with("\n${said}") { "\n${said}" } else { "" }
+    let lines: Vec<str> = text[0..text.len() - ending.len()].lines().map { line => line.clone() }
+    // The search itself stops at some point, and says so at the end.
+    let is_cut = lines[lines.len() - 1].starts_with("[truncated")
+    let is_all = !is_cut && !ending.contains("(Stopped after ")
+    let total = lines.filter({ line => !line.is_empty() && line != "..." }).len() - (if is_cut { 1 } else { 0 })
+    let note = save_result(cfg, text)
+    let room = most - std.num.min(note.len() + ending.len() + 100, most / 2)
+    let size: u64 = 0
+    let shown = lines.find_index({ line =>
+        size += line.len() + 1
+        size > room
+    }) ?? lines.len()
+    let first = if shown == 0 { excerpt(lines[0], room) } else { std.text.join(lines.slice(0, shown), "\n") }
+    "${first}\n\n[Shown: ${std.num.max(shown, 1)} of ${if is_all { "" } else { "more than " }}${total}. Search more narrowly to see others.]\n${note}${ending}"
+}
+
 /// Where the saved output really is that a call of `read` names, or `.None`. Only a file of this
 /// conversation counts, by the name Gambit gave it: never the folder, nor a link to something else.
 /// Ask after the hooks and rules for the call.
@@ -231,6 +252,11 @@ fn saved_file(cfg: AgentConfig, args: gambit.tools.ReadArgs) -> Option<str> need
     if gambit.paths.same(actual, expected) { .Some(actual) } else { .None }
 }
 
+/// Whether a call reads output that was kept for this conversation, which is free wherever it lies.
+fn is_saved_output(cfg: AgentConfig, call: gambit.providers.ToolCall) -> bool needs { std.sys.Fs } {
+    gambit.tools.canonical_id(call.function.name) == "read" && (try gambit.tools.parse_args<gambit.tools.ReadArgs>(call.function.arguments)) is .Ok(args) && saved_file(cfg, args).is_some()
+}
+
 /// A page of saved output, when that is what the call reads.
 fn saved_read(cfg: AgentConfig, call: gambit.providers.ToolCall) -> Option<gambit.tools.ToolResult> needs { std.sys.Fs } {
     if gambit.tools.canonical_id(call.function.name) != "read" {
@@ -238,7 +264,7 @@ fn saved_read(cfg: AgentConfig, call: gambit.providers.ToolCall) -> Option<gambi
     }
     let args = gambit.tools.parse_args<gambit.tools.ReadArgs>(call.function.arguments) ?? return .None
     let actual = saved_file(cfg, args) ?? return .None
-    .Some(text_result(try gambit.tools.read_log(actual, args)))
+    .Some(text_result(try gambit.tools.read_log(cfg.workspace.vault, actual, args, cfg.workspace.result_chars)))
 }
 
 /// The same for a script, which gets the text itself.

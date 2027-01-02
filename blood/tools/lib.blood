@@ -6,13 +6,15 @@
 namespace gambit.tools
 
 /// Longest result sent to the model.
-const MAX_RESULT_CHARS: u64 = 60_000
+pub const MAX_RESULT_CHARS: u64 = 60_000
 
 /// Where tools work, and what they may reach.
 @derive(std.Eq, std.Show)
 pub struct Workspace {
     /// Top folder. Tools change files only inside it.
     pub root: str,
+    /// The user's home folder, for paths that begin with `~`. Empty when it is not known.
+    pub home: str = "",
     /// Program that runs commands; see `gambit.paths.bash_program`.
     pub bash: str = "bash",
     /// Other folders that may be read, such as installed skills and saved memories.
@@ -23,9 +25,11 @@ pub struct Workspace {
     /// well, but a change there has to pass `changes_beyond` first. Commands do not start in it. Empty
     /// when `root` is all there is, or when only commands under the sandbox may change files.
     pub repository: str = "",
-    /// Where the picture really is that the call at hand may show although it is outside, as
-    /// `picture_beyond` found it before the permission was given. Empty for none.
-    pub picture: str = "",
+    /// Where the file or folder really is that the call at hand may read although it is outside, as
+    /// `read_beyond` found it before the permission was given. Empty for none.
+    pub permitted: str = "",
+    /// Files with keys that no file tool shows.
+    pub key_files: Vec<str> = [],
     /// The plan of the conversation, which may be written although it is elsewhere. Empty for none.
     pub plan: str = "",
     /// Saved memories. Without a store the model has no tools for them.
@@ -38,6 +42,10 @@ pub struct Workspace {
     pub changes: Option<gambit.changes.Log> = .None,
     /// The OS sandbox for commands the model starts with bash; off when None.
     pub sandbox: Option<gambit.sandbox.Gate> = .None,
+    /// Most letters of one result. Less in a small window.
+    pub result_chars: u64 = MAX_RESULT_CHARS,
+    /// The keys that the model must not see.
+    pub vault: gambit.secrets.Vault = gambit.secrets.Vault {},
 }
 
 /// What the model gets back from a call.
@@ -52,6 +60,8 @@ pub struct ToolResult {
     /// What the user gets of it right away, as if the model had said it. `text` is then what the model
     /// has to know besides.
     pub answer: Option<str> = .None,
+    /// What is missing in the result, for the model. Not part of `text`, which a script takes line by line.
+    pub note: str = "",
     /// Images that go with the result.
     pub pictures: Vec<gambit.providers.Picture> = [],
 }
@@ -103,7 +113,7 @@ pub fn tool_defs(ws: Workspace) -> Vec<gambit.providers.ToolDef> needs { std.sys
         def<WriteArgs>("write", "Create or overwrite a workspace-relative file with complete content. Prefer edit for exact local changes."),
         def<EditArgs>("edit", "Replace exact text in an existing workspace file using oldString and newString, or make several changes of the file in one call with edits."),
         def<BashArgs>("bash", "Run terminal commands with bash -lc; prefer read/grep/glob/edit/write tools for file operations. Use background: true for anything that takes long, such as a full test run, a build or a server. Commands called in one step run at the same time: chain those that need each other with &&.${sandbox_note(ws)}"),
-        def<GlobArgs>("glob", "Find files by glob pattern, optionally scoped to a workspace-relative path."),
+        def<GlobArgs>("glob", "Find files by glob pattern, optionally in one folder."),
         def<GrepArgs>("grep", "Search file contents with a regex pattern plus optional path and glob/include filter. Use glob when looking for file names."),
         def<PatchArgs>("patchFile", "Apply a git-style unified diff in the workspace. Supports single-file or multi-file update/create/delete/rename patches; omit path for multi-file patches. Do not use apply_patch formatted patches."),
     ]
@@ -163,12 +173,10 @@ fn dispatch(ws: Workspace, name: str, arguments: str, visible: |str, str| -> boo
     std.sys.Clock,
 } fails { ToolError } {
     match canonical_id(name) {
-        "read" => read_path(ws, parse_args<ReadArgs>(arguments)?)?,
+        "read" => read_path(ws, parse_args<ReadArgs>(arguments)?, visible)?,
         "write" => write_file(ws, parse_args<WriteArgs>(arguments)?)?,
         "edit" => edit_file(ws, parse_args<EditArgs>(arguments)?)?,
         "bash" => run_bash(ws, parse_args<BashArgs>(arguments)?, stopped)?,
-        "glob" => find_files(ws, parse_args<GlobArgs>(arguments)?, visible)?,
-        "grep" => search_files(ws, parse_args<GrepArgs>(arguments)?, visible)?,
         "patchFile" => apply_patch(ws, parse_args<PatchArgs>(arguments)?)?,
         "updateTodos" => answer_todos(parse_args<TodosArgs>(arguments)?),
         "writeMemory" => write_memory(ws, parse_args<WriteMemoryArgs>(arguments)?)?,
@@ -213,6 +221,14 @@ pub fn execute(ws: Workspace, name: str, arguments: str, visible: |str, str| -> 
             .Err(error) => return ToolResult { text: error.message.clone(), ok: false },
         }
         return view_image(ws, args, visible)
+    }
+    if is_search(name) {
+        let (text, note) = try {
+            if canonical_id(name) == "glob" { find_files(ws, parse_args<GlobArgs>(arguments)?, visible, stopped)? } else { search_files(ws, parse_args<GrepArgs>(arguments)?, visible, stopped)? }
+        } catch {
+            ToolError { message } => return ToolResult { text: message.clone(), ok: false }
+        }
+        return ToolResult { text, ok: true, note }
     }
     match try dispatch(ws, name, arguments, visible, stopped) {
         .Ok(text) => ToolResult { text, ok: true },

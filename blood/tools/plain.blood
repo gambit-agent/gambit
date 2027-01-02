@@ -13,6 +13,8 @@ pub struct PlainResult {
     /// Exit code of a command.
     pub code: Option<i64> = .None,
     pub cost: f64 = 0.0,
+    /// What the model has to know about it, which is not part of the text.
+    pub note: str = "",
 }
 
 pub fn plain_failure(why: str) -> PlainResult { PlainResult { ok: false, text: why.clone(), shown: why.clone() } }
@@ -25,21 +27,29 @@ fn summary(text: str) -> str {
 fn looked_up(move text: str) -> PlainResult { PlainResult { ok: true, shown: summary(text), text } }
 
 pub fn plain_result_of(result: ToolResult) -> PlainResult {
-    if result.ok { PlainResult { cost: result.cost, ..looked_up(result.text.clone()) } } else { PlainResult { cost: result.cost, ..plain_failure(result.text) } }
+    if result.ok { PlainResult { cost: result.cost, note: result.note.clone(), ..looked_up(result.text.clone()) } } else { PlainResult { cost: result.cost, ..plain_failure(result.text) } }
 }
 
-fn read_plain(ws: Workspace, args: ReadArgs) -> str needs { Drafts, std.sys.Fs } fails { ToolError } {
+fn read_plain(ws: Workspace, args: ReadArgs, visible: |str, str| -> bool) -> str needs { Drafts, std.sys.Fs } fails { ToolError } {
     let target = readable(ws, args.path)?
-    let is_folder = if (try std.sys.Fs.stat(target.path)) is .Ok(stat) { stat.kind is .Dir } else { false }
-    if is_folder {
+    must_be_visible(ws, target, visible)?
+    if is_folder(target) {
         let names: Vec<str> = (std.sys.Fs.list(target.path) ?? []).map { entry => "${entry.name}${if entry.kind is .Dir { "/" } else { "" }}" }
         names.sort_by { a, b => std.text.cmp(a, b) }
+        must_be_there(ws, target)?
         return std.text.join(names, "\n")
     }
-    let text = latest_text(target)?
-    if text.len() > MAX_PLAIN {
-        fail ToolError { message: "${target.display} is larger than ${MAX_PLAIN / 1_000_000} MB. Use grep or bash for it." }
+    learn_of(ws, target)
+    let too_large = ToolError { message: "${target.display} is larger than ${MAX_PLAIN / 1_000_000} MB. Use grep or bash for it." }
+    if stat_file(target)?.len > MAX_PLAIN {
+        fail too_large
     }
+    let text = latest_text(Target { path: target.real.clone(), ..target.clone() })?
+    // It can have grown.
+    if text.len() > MAX_PLAIN {
+        fail too_large
+    }
+    must_be_there(ws, target)?
     if args.offset.is_none() && args.limit.is_none() {
         return text
     }
@@ -59,7 +69,7 @@ pub fn run_bash_plain(ws: Workspace, arguments: str, stopped: || -> bool) -> Pla
         let command = command_of(ws, args)?
         let timeout_ms = command.timeout_ms ?? DEFAULT_TIMEOUT_MS
         let (made, held) = prepared_command(ws, command)?
-        let printed = run_with_input(made.cmd, "", nanos(timeout_ms), stopped) catch {
+        let printed = run_with_input(made.cmd, "", nanos(timeout_ms), stopped, ws.vault) catch {
             gambit.tools.ToolError { message } => {
                 let left = leave_sandbox(made, move held)
                 fail ToolError { message: "${message}${left}" }
@@ -85,7 +95,7 @@ pub fn execute_plain(ws: Workspace, name: str, arguments: str, visible: |str, st
     std.sys.Clock,
 } {
     if name == "read" {
-        return match try { read_plain(ws, parse_args<ReadArgs>(arguments)?)? } {
+        return match try { read_plain(ws, parse_args<ReadArgs>(arguments)?, visible)? } {
             .Ok(text) => looked_up(text.clone()),
             .Err(error) => plain_failure(error.message),
         }
@@ -95,8 +105,8 @@ pub fn execute_plain(ws: Workspace, name: str, arguments: str, visible: |str, st
         return plain_failure(result.text)
     }
     match name {
-        // Nothing found is no line at all.
-        "glob" | "grep" => looked_up(if result.text == NO_FILES || result.text == NO_MATCHES { "" } else { result.text.clone() }),
+        // Nothing found is no line at all, and a note is none that was found.
+        "glob" | "grep" => PlainResult { note: result.note.clone(), ..looked_up(if result.text == NO_FILES || result.text == NO_MATCHES { "" } else { result.text.clone() }) },
         _ => PlainResult { ok: true, text: result.text.clone(), shown: result.text.clone() },
     }
 }

@@ -102,6 +102,9 @@ has sent the model back 8 times for one message, Gambit finishes anyway.
 - **Notes of `PreModel`** stay in the conversation, because taking them out again
   would cost what the provider has cached. Another model has nothing cached yet, so
   switching back and forth makes requests dearer.
+- **`Notification`** takes the place of Gambit's own [notification](guide.md#what-you-see): with
+  a hook for `permission_prompt`, Gambit does not call you for permissions and plans, and
+  with one for `question` not for questions.
 - **A held-back automatic compaction** is asked about again with the next request.
   If the conversation gets too long meanwhile, the provider refuses it.
 - **Connections** are made once for all agents, and again after a change of the

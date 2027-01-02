@@ -27,7 +27,7 @@ test "a page read piece by piece is the page of the whole text" {
                 let whole = page_of(text, from, until)
                 assert whole.rows == wanted.rows && whole.total == wanted.total
                 for size in [1u64, 2, 3, 5, 7, 64, 4_096] {
-                    let made = read_page("/a.txt", from, until, size)?
+                    let made = read_page("/a.txt", from, until, gambit.secrets.Vault {}, size)?
                     assert made.rows == wanted.rows && made.total == wanted.total
                 }
             }
@@ -37,7 +37,7 @@ test "a page read piece by piece is the page of the whole text" {
 
 fn is_text(path: str, size: u64) -> bool needs { std.sys.Fs } {
     try {
-        let _ = read_page(path, 0, 1, size)?
+        let _ = read_page(path, 0, 1, gambit.secrets.Vault {}, size)?
         true
     } catch {
         std.Malformed { .. } => false,
@@ -65,13 +65,13 @@ test "saved output wraps on character boundaries and discards skipped rows" {
         let path = "/log.txt"
         let text = "skip\n${std.text.repeat("a", 1999)}🙂z\nlast"
         std.sys.write_text(path, text)?
-        let result = read_page(path, 2, 4, 37, true)?
+        let result = read_page(path, 2, 4, gambit.secrets.Vault {}, 37, true)?
         assert result.rows == ["3: 🙂z", "4: last"] && result.total == 4
         // Bytes that are no text do not keep the rest from being read. A source file is refused.
         std.sys.Fs.write(path, [0xff, 0x0a, 0xc3, 0x78, 0x0a, 0x79])?
-        let mixed = read_page(path, 0, 9, 3, true)?
+        let mixed = read_page(path, 0, 9, gambit.secrets.Vault {}, 3, true)?
         assert mixed.total == 3 && mixed.rows[1].ends_with("x") && mixed.rows[2] == "3: y"
-        let source: Option<FilePage> = try read_page(path, 0, 9)
+        let source: Option<FilePage> = try read_page(path, 0, 9, gambit.secrets.Vault {})
         assert source.is_none()
     }
 }
@@ -90,6 +90,16 @@ test "a script gets saved output as it is" {
         assert read_log_plain(path, ReadArgs { path: path.clone(), offset: .Some(1), limit: .Some(1) })? == "ok"
         assert read_log_plain(path, ReadArgs { path: path.clone(), offset: .Some(1) })? == "ok\nnext"
         assert read_log_plain(path, ReadArgs { path: path.clone() })? == "ok\r\nnext\r\n"
+        // However little there is room for, each page has something, and the next one goes on.
+        std.sys.write_text(path, std.text.repeat("z", 5_000))?
+        let (seen, at) = (0u64, 1u64)
+        for _ in 0..3 {
+            let some = read_log(gambit.secrets.Vault {}, path, ReadArgs { path: path.clone(), offset: .Some(at) }, 800)?
+            seen += some.split("z").len() - 1
+            at += 1
+            assert some.contains("z") && (seen == 5_000 || some.contains("[Use offset=${at} to continue."))
+        }
+        assert seen == 5_000
         // More than one piece of the file, and more than anybody gets at once.
         std.sys.write_text(path, std.text.repeat("${std.text.repeat("y", 99)}\n", 60_000))?
         assert read_log_plain(path, ReadArgs { path: path.clone(), offset: .Some(50_000), limit: .Some(3) })?.lines().len() == 3

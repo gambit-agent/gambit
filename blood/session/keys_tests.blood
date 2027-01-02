@@ -1,0 +1,123 @@
+/// Keys in saved conversations: none is written, and those of older versions are hidden when they are read.
+namespace gambit.session
+
+const KEY: str = "sk-FAKE-0123456789abcdef"
+const MARK: str = "[hidden: OPENAI_API_KEY]"
+
+priv fn knowing() -> gambit.secrets.Vault { gambit.secrets.Vault.open([("OPENAI_API_KEY", KEY.clone()), ("ODD_PASSWORD", "ab/\"cd\"/0123456789")], []) }
+
+priv fn say_all(session: Session, ending: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { SessionError } {
+    let _ = session.add_prompt("use ${KEY}", "context ${KEY}")?
+    session.add_hidden("skill ${KEY}")?
+    session.add_notice("notice ${KEY}")?
+    session.add_event(.Thought { text: "I see ${KEY}", original: .Some(gambit.providers.Original { model: "m", items: "[{\"thinking\":\"I see ${KEY}\",\"signature\":\"x\"}]" }), calls: 0 })?
+    session.add_event(.Said { text: "It is ${KEY}" })?
+    session.add_event(.Thought { text: "Nothing in this", original: .Some(gambit.providers.Original { model: "m", items: "[{\"signature\":\"good\"}]" }), calls: 1 })?
+    session.add_event(.ToolEnd { call: call("c1", "bash", "{\"command\":\"echo ${KEY}\"}"), preamble: .Some("with ${KEY}"), output: "${KEY} ab/\"cd\"/0123456789 {\"p\":\"ab\\/\\\"cd\\\"\\/0123456789\"}", status: .Completed })?
+    session.add_event(.Heard { letter: .Report { title: "a", text: "report ${KEY}", ok: true } })?
+    session.add_event(.Compacted { summary: "summary ${KEY}", kept: 2, saving: gambit.agent.Saving { summarized: 1, before: 2, after: 1 } })?
+    session.add_event(.Said { text: ending.clone() })?
+}
+
+test "no record of a conversation has a key in it, and what is signed stays whole or goes" {
+    provide { Machine } {
+        std.sys.Fs.make_dir_all("/repo/.git")?
+        let session = start("/data", "/repo", knowing())?
+        say_all(session, "bye")?
+        let text = std.sys.Fs.read_text(session.transcript_path())?
+        assert !text.contains("0123456789") && text.split(MARK).len() == 12 && text.contains("[hidden: ODD_PASSWORD]")
+        // Every line can still be read.
+        let records = session.records()?
+        assert records.len() == text.trim_end().lines().len()
+        let originals: Vec<bool> = records.filter({ one => if one.metadata is .Some(data) { data.reasoningText.is_some() } else { false } }).map { one => if one.metadata is .Some(data) { data.original.is_some() } else { false } }
+        assert originals == [false, true] && text.contains("{\\\"signature\\\":\\\"good\\\"}")
+    }
+}
+
+test "the keys in an old conversation are hidden when it is read, and its file stays as it is" {
+    provide { Machine } {
+        std.sys.Fs.make_dir_all("/repo/.git")?
+        // As an older version has saved it.
+        let old = start("/data", "/repo")?
+        say_all(old, "bye")?
+        let before = std.sys.Fs.read_text(old.transcript_path())?
+        assert before.contains(KEY)
+        let (session, records) = open("/data", "/repo", old.id, knowing())?
+        let messages = std.json.encode(to_messages(records))
+        assert !messages.contains("0123456789") && messages.contains(MARK)
+        assert !std.json.encode(session.records()?).contains("0123456789")
+        assert list("/data", "/repo", false, knowing())[0].title == "use ${MARK}"
+        assert !tree("/data", "/repo", knowing()).contains("0123456789")
+        assert std.sys.Fs.read_text(old.transcript_path())? == before
+        // A copy is a new file.
+        let (copy, _) = session.fork()?
+        let copied = std.sys.Fs.read_text(copy.transcript_path())?
+        assert !copied.contains("0123456789") && copied.contains(MARK) && copy.records()?.len() == session.records()?.len()
+    }
+}
+
+test "what agents say and what is typed is kept without keys" {
+    provide { Machine } {
+        let vault = knowing()
+        provide { AgentFiles } {
+            assert gambit.agent.Archive.told("/data/a", "look at ${KEY}", vault).is_none()
+            assert gambit.agent.Archive.note("/data/a", .Said { text: "it is ${KEY}" }, vault).is_none()
+            assert gambit.agent.Archive.recall("/data/a", vault) == [gambit.providers.user_message("look at ${MARK}"), gambit.providers.assistant_message(.Some("it is ${MARK}"), [])]
+        }
+        assert !std.sys.Fs.read_text("/data/a/transcript.jsonl")?.contains(KEY)
+        let log = InputLog.new("/data")
+        assert log.keep("use ${KEY}", vault) && log.earlier() == ["use ${MARK}"]
+    }
+}
+
+/// A call as the model wrote it, and fields that nobody has thought of yet.
+priv fn newer_line() -> str {
+    "{\"kind\":\"message\",\"id\":\"1\",\"role\":\"tool\",\"content\":\"bash: done\",\"timestamp\":\"2027-01-01T00:00:00Z\",\"metadata\":{\"toolCallId\":\"c\",\"toolName\":\"bash\",\"toolArgs\":{\"command\":\"echo ${KEY}\",\"original\":\"${KEY}\"},\"toolResult\":\"ok\",\"attachments\":[{\"name\":\"${KEY}.png\",\"data\":\"aGk=\",\"size\":3}],\"toolMade\":{\"name\":\"bash\",\"arguments\":\"{ \\\"command\\\" : \\\"echo ${KEY} ab/\\\\\\\"cd\\\\\\\"/0123456789\\\" }\"},\"later\":[{\"deep\":[\"${KEY}\",1.50,true,null]},{\"${KEY}\":2}],\"original\":{\"model\":\"m\",\"items\":\"[1]\",\"calls\":1}},\"new\":\"${KEY}\"}"
+}
+
+test "a key is hidden in every field of a record, also in one that is added later" {
+    let vault = knowing()
+    let line = newer_line()
+    let clean = line_without_keys(vault, line)
+    assert !clean.contains("0123456789") && !vault.finds(clean)
+    // Everything else is as it was, and in its place.
+    let expected = line.replace(" ab/\\\\\\\"cd\\\\\\\"/0123456789", " [hidden: ODD_PASSWORD]").replace(KEY, MARK)
+    assert clean == expected
+    assert line_without_keys(vault, "{\"kind\":\"message\",\"content\":\"half ${KEY}") == "{\"kind\":\"message\",\"content\":\"half ${MARK}"
+    provide { Machine } {
+        std.sys.Fs.make_dir_all("/repo/.git")?
+        let session = start("/data", "/repo", vault)?
+        session.add_user("hi")?
+        std.sys.write_text(session.transcript_path(), "${std.sys.Fs.read_text(session.transcript_path())?}${line}\n")?
+        assert !std.json.encode(session.records()?).contains("0123456789") && session.records()?.len() == 2
+        // A copy keeps what only a newer version knows, without the key.
+        let (copy, _) = session.fork()?
+        assert std.sys.Fs.read_text(copy.transcript_path())?.contains(expected)
+    }
+}
+
+test "a password that is a number is hidden in what a tool got, and no number of Gambit's own becomes a text" {
+    let vault = gambit.secrets.Vault.open([("PIN_PASSWORD", "7391826405839271")], [])
+    let line = "{\"id\":\"1\",\"role\":\"tool\",\"content\":\"x\",\"metadata\":{\"toolArgs\":{\"pin\":7391826405839271,\"n\":1.50},\"toolResult\":[7391826405839271],\"keptMessages\":7391826405839271}}"
+    let clean = line_without_keys(vault, line)
+    assert clean == "{\"id\":\"1\",\"role\":\"tool\",\"content\":\"x\",\"metadata\":{\"toolArgs\":{\"pin\":\"[hidden: PIN_PASSWORD]\",\"n\":1.50},\"toolResult\":[\"[hidden: PIN_PASSWORD]\"],\"keptMessages\":7391826405839271}}"
+    assert std.json.decode<Record>(clean)?.role == "tool"
+}
+
+test "the arguments of a call stay JSON, whatever a key looks like" {
+    let vault = gambit.secrets.Vault.open([("PIN_PASSWORD", "7391826405839271"), ("ODD_TOKEN", "nAbcd12345678")], [])
+    for (given, wanted) in [
+        ("{ \"pin\" : 7391826405839271 }", "{\"pin\":\"[hidden: PIN_PASSWORD]\"}"), ("{ \"text\" : \"a\\nAbcd12345678\" }", "{\"text\":\"a\\nAbcd12345678\"}"),
+        // Otherwise as the model wrote it.
+        ("{ \"text\" : \"nAbcd12345678\" }", "{ \"text\" : \"[hidden: ODD_TOKEN]\" }"),
+    ] {
+        let clean = line_without_keys(vault, "{\"role\":\"tool\",\"metadata\":{\"toolMade\":{\"name\":\"bash\",\"arguments\":${std.json.encode(given)}}}}")
+        assert clean == "{\"role\":\"tool\",\"metadata\":{\"toolMade\":{\"name\":\"bash\",\"arguments\":${std.json.encode(wanted)}}}}"
+    }
+}
+
+test "the data of a picture stays as it is, whatever it looks like" {
+    let vault = knowing()
+    let line = "{\"role\":\"user\",\"content\":\"${KEY}\",\"metadata\":{\"attachments\":[{\"name\":\"${KEY}.png\",\"data\":\"aGk${KEY}aGk=\",\"size\":3}]}}"
+    assert line_without_keys(vault, line) == "{\"role\":\"user\",\"content\":\"${MARK}\",\"metadata\":{\"attachments\":[{\"name\":\"${MARK}.png\",\"data\":\"aGk${KEY}aGk=\",\"size\":3}]}}"
+}

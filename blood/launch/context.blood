@@ -72,6 +72,10 @@ pub struct Breakdown {
     pub waiting_tokens: u64 = 0,
     /// Size of the last request and its reply, as the provider counted it. 0 when there was none.
     pub measured: u64 = 0,
+    /// What the start goes without, or has in short, because the window is small.
+    pub left_out: Vec<str> = [],
+    /// What could not even be loaded.
+    pub hidden: Vec<str> = [],
     /// MCP servers that have not been asked for their tools yet.
     pub unasked: Vec<str> = [],
 }
@@ -200,12 +204,14 @@ fn unasked_servers(ready: Ready, hub: Option<gambit.mcp.Hub>) -> Vec<str> needs 
 }
 
 /// Takes a conversation apart. Without a hub, the tools of MCP servers are not known. `window` is what the list
-/// says about the model and `most` what it can take at most, or 0 when that is not known.
-pub fn measure(ready: Ready, session: gambit.session.Session, hub: Option<gambit.mcp.Hub>, window: u64, most: u64) -> Breakdown needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+/// says about the model and `most` what it can take at most, or 0 when that is not known. The `board` knows how the
+/// conversation began, and without it that is worked out anew.
+pub fn measure(ready: Ready, session: gambit.session.Session, hub: Option<gambit.mcp.Hub>, window: u64, most: u64, board: Option<gambit.agent.Board> = .None) -> Breakdown needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let messages = gambit.session.to_messages(session.records() ?? [])
+    let now = Ready { agent: gambit.agent.AgentConfig { session: session.id.clone(), ..ready.agent.clone() }, ..ready.clone() }
     Breakdown {
         measured: last_counted(ready, session.id), unasked: unasked_servers(ready, hub),
-        ..take_apart(ready, messages, gambit.agent.known_tools(ready.agent, hub), window, most)
+        ..take_apart(now, messages, gambit.agent.known_tools(ready.agent, hub), window, most, board)
     }
 }
 
@@ -232,8 +238,14 @@ fn window_why(ready: Ready, reach: gambit.agent.CompactReach) -> str needs { std
 }
 
 /// The sizes of a request. `outside` are the tools of the web and of MCP servers.
-fn take_apart(ready: Ready, messages: Vec<gambit.providers.Message>, outside: Vec<gambit.providers.ToolDef>, window: u64, most: u64 = 0) -> Breakdown needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
-    let (direct, waiting) = gambit.agent.offered_tools(ready.agent, outside, true)
+fn take_apart(ready: Ready, messages: Vec<gambit.providers.Message>, outside: Vec<gambit.providers.ToolDef>, window: u64, most: u64 = 0, board: Option<gambit.agent.Board> = .None) -> Breakdown needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let briefing = ready.briefing.clone()
+    let text = briefing.text(ready.agent.model)
+    // Its server knows better than a list from some time ago.
+    let served = ready.agent.keys.last_served(ready.agent.model)
+    let known = if served > 0 { served } else if window > 0 { window } else { ready.agent.keys.window_without_list(ready.agent.model) }
+    let cfg = gambit.agent.AgentConfig { fits: ready.agent.reach(ready.agent.model, known, most).window, docs: briefing.docs.clone(), doc_files: briefing.doc_files.clone(), changing: briefing.changing(), system_prompt: text, ..ready.agent.clone() }
+    let gambit.agent.Composed { tools: direct, waiting, system, docs, memories: memory, left_out, hidden, is_kept } = gambit.agent.start_of(cfg, board, outside)
     let (own, servers): (u64, u64) = (0, 0)
     let tools: Vec<Sized> = []
     for tool in direct {
@@ -245,12 +257,9 @@ fn take_apart(ready: Ready, messages: Vec<gambit.providers.Message>, outside: Ve
         }
         tools.push(Sized { name: tool.function.name.clone(), tokens: size })
     }
-    let briefing = ready.briefing.clone()
-    let (_, docs, memory) = briefing.sizes(ready.agent.model)
-    // The instructions as they are sent: what is left out for the tools of this run is all there.
-    let instructions = gambit.agent.sent_prompt(ready.agent, briefing.text(ready.agent.model), direct, waiting).len() - docs - memory
-    // Memories that came later are in a message, and not in the instructions.
-    for line in gambit.agent.told_since(messages, "memories") {
+    let instructions = system.len() - docs - memory
+    // Memories that came later are in a message, and not in the instructions with which it began.
+    for line in if is_kept { [] } else { gambit.agent.told_since(messages, "memories") } {
         memory -= std.num.min(memory, line.len() + 1)
     }
     let parts: Vec<(Part, u64)> = [
@@ -263,11 +272,10 @@ fn take_apart(ready: Ready, messages: Vec<gambit.providers.Message>, outside: Ve
     for (_, size) in parts {
         used += size
     }
-    let known = if window > 0 { window } else { ready.agent.keys.window_without_list(ready.agent.model) }
     let reach = ready.agent.reach(ready.agent.model, known, most)
     let room = if reach.window == 0 { USUAL_WINDOW } else { reach.window }
     Breakdown {
-        parts, used, window: room, compact_at: reach.rules.of(ready.agent.model).limit(room), window_why: window_why(ready, reach), compact_why: reach.rules.explain(ready.agent.model, room),
+        parts, used, window: room, compact_at: reach.rules.of(ready.agent.model).limit(room), window_why: window_why(ready, reach), left_out, hidden, compact_why: reach.rules.explain(ready.agent.model, room),
         tools: largest(tools), results: largest(results), items: largest(items),
         waiting: waiting.len(), waiting_tokens: tokens_in(std.json.encode(waiting).len()),
     }
@@ -343,6 +351,12 @@ pub fn Breakdown.details(b: Breakdown) -> str {
     }
     if b.waiting > 0 {
         out.push("${b.waiting} more tools are loaded only when needed, which keeps ${gambit.usage.count_text(b.waiting_tokens)} tokens out of every request.")
+    }
+    if !b.left_out.is_empty() {
+        out.push("The window is small, so the start goes without: ${std.text.join(b.left_out, ", ")}. Tools among these can still be loaded, and files can be read.")
+    }
+    if !b.hidden.is_empty() {
+        out.push("It has no room for ${std.text.join(b.hidden, ", ")}, which would take more than a seventh of it.")
     }
     let notes = "Sizes are estimates."
     if b.measured > 0 {

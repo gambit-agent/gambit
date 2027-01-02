@@ -19,6 +19,13 @@ struct Start {
     parts: Vec<Part>,
     /// With other instructions the conversation begins anew.
     fixed: str,
+    /// It is the core only, for a small window.
+    is_core: bool = false,
+    /// What the window had no room for, and the letters that documents and memories take. For `/context`.
+    left_out: Vec<str> = [],
+    hidden: Vec<str> = [],
+    docs: u64 = 0,
+    memories: u64 = 0,
 }
 
 /// Something that can change, line by line.
@@ -50,8 +57,8 @@ fn find_tool(tools: Vec<gambit.providers.ToolDef>, name: str) -> Option<gambit.p
 
 /// The start as it would be now.
 fn begin_now(cfg: AgentConfig, outside: Vec<gambit.providers.ToolDef>, with_board: bool, mode: str = "") -> Start needs { std.sys.Fs } {
-    let (tools, waiting) = offered_tools(cfg, outside, with_board)
-    let start = Start { session: cfg.session.clone(), model: cfg.model.clone(), system: sent_prompt(cfg, cfg.system_prompt, tools, waiting, mode == hook_mode(.AutoAccept)), tools, waiting, parts: [], fixed: "" }
+    let Composed { tools, waiting, system, docs, memories, left_out, hidden, .. } = begin(cfg, outside, with_board, cfg.system_prompt, mode)
+    let start = Start { session: cfg.session.clone(), model: cfg.model.clone(), system, tools, waiting, parts: [], fixed: "", is_core: is_small(cfg.fits), left_out, hidden, docs, memories }
     for (name, text) in cfg.changing {
         if name == gambit.prompt.FIXED {
             start.fixed = text.clone()
@@ -67,8 +74,13 @@ fn begin_now(cfg: AgentConfig, outside: Vec<gambit.providers.ToolDef>, with_boar
     // Each as short as it can get: one more skill must be no news about all others.
     start.parts.push(Part { name: "skills", lines: if all_tools(start).any({ tool => tool.function.name == "activateSkill" }) { gambit.skills.lines_on(cfg.workspace.shelves, MIN_DESCRIPTION) } else { [] } })
     start.parts.push(Part { name: TOOLS_PART.clone(), lines: all_tools(start).map { tool => tool.function.name.clone() } })
+    start.parts = without_keys_in(cfg.workspace.vault, start.parts)
     start
 }
+
+/// Parts as the model and the saved conversation have them. With a key in one line and a mark in the other,
+/// what is known would be news with every prompt.
+fn without_keys_in(vault: gambit.secrets.Vault, parts: Vec<Part>) -> Vec<Part> { parts.map { part => Part { name: part.name.clone(), lines: part.lines.map { line => vault.hide_latest(line.clone()) } } } }
 
 fn all_tools(start: Start) -> Vec<gambit.providers.ToolDef> {
     let out = start.tools.filter { tool => tool.function.name != FIND_TOOLS && tool.function.name != USE_TOOL }
@@ -281,11 +293,16 @@ fn write_note(came: Vec<Part>, went: Vec<Part>, in_short: bool = false) -> str {
 }
 
 /// Whether the conversation can go on with the start it has. Another model has cached nothing of it, and
-/// other instructions have to be read.
+/// other instructions have to be read. A `window` that has become smaller needs a smaller start, and in one that is no
+/// longer small there is room for more than the core.
 ///
 /// A server can describe a tool anew. The lists in the descriptions of Gambit's own tools change as well, but
 /// notes tell of that.
-fn Start.still_holds(kept: Start, now: Start) -> bool {
+fn Start.still_holds(kept: Start, now: Start, window: u64 = 0) -> bool {
+    let size = overhead_of(kept.system, kept.tools)
+    if window > 0 && ((size > start_room(window) && size > overhead_of(now.system, now.tools)) || (kept.is_core && !now.is_core)) {
+        return false
+    }
     if kept.tools.any({ tool => !server_prefix(tool.function.name).is_empty() && (if find_tool(now.tools, tool.function.name) is .Some(other) { other != tool } else if find_tool(now.waiting, tool.function.name) is .Some(other) { other != tool } else { false }) }) {
         return false
     }
@@ -328,8 +345,8 @@ fn settle_start(cfg: AgentConfig, board: Option<Board>, outside: Vec<gambit.prov
     }
     let kept: Option<Start> = shared.kept_start(cfg.session)
     let start = now.clone()
-    if kept is .Some(first) && (if cfg.side { first.model == now.model } else { first.still_holds(now) }) {
-        start = Start { waiting: all_tools(now).filter { tool => find_tool(first.tools, tool.function.name).is_none() }, ..first.clone() }
+    if kept is .Some(first) && (if cfg.side { first.model == now.model } else { first.still_holds(now, cfg.fits) }) {
+        start = first.with_waiting(now)
     } else if !cfg.side {
         shared.keep_start(now)
     }
@@ -337,7 +354,22 @@ fn settle_start(cfg: AgentConfig, board: Option<Board>, outside: Vec<gambit.prov
     if cfg.side {
         return (start, "")
     }
-    (start, note_between(known_by(start, messages), now.parts))
+    (start, note_between(without_keys_in(cfg.workspace.vault, known_by(start, messages)), now.parts))
+}
+
+/// This start with the tools that wait now.
+fn Start.with_waiting(first: Start, now: Start) -> Start { Start { waiting: all_tools(now).filter { tool => find_tool(first.tools, tool.function.name).is_none() }, hidden: now.hidden.clone(), ..first.clone() } }
+
+/// The start that the conversation of `cfg` has, or would have when it has none yet that holds.
+pub fn start_of(cfg: AgentConfig, board: Option<Board>, outside: Vec<gambit.providers.ToolDef>) -> Composed needs { std.sys.Fs } {
+    let now = begin_now(cfg, outside, true)
+    let (start, is_kept) = (now.clone(), false)
+    if board is .Some(shared) && shared.kept_start(cfg.session) is .Some(first) && first.still_holds(now, cfg.fits) {
+        start = first.with_waiting(now)
+        is_kept = true
+    }
+    let Start { tools, waiting, system, docs, memories, left_out, hidden, .. } = start
+    Composed { tools, waiting, system, docs, memories, left_out, hidden, is_kept }
 }
 
 /// What a prompt brings along: the subsystems it needs, unless they were loaded before.

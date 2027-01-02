@@ -26,10 +26,11 @@ fn leads_out(top: str, path: str) -> bool needs { std.sys.Fs } {
 }
 
 /// The text of a file of the project, or nothing when it is a link that must not be followed, which
-/// `skipped` then names.
-fn read_own(top: str, path: str, limits: DocLimits, mut skipped: Vec<str>) -> str needs { std.sys.Fs } {
-    if !limits.follows_links && leads_out(top, path) {
-        skipped.push(gambit.paths.display(top, path))
+/// `skipped` then names. With why not even a folder that is trusted has it read, if that is so.
+fn read_own(top: str, path: str, limits: DocLimits, mut skipped: Vec<(str, str)>) -> str needs { std.sys.Fs } {
+    let why = gambit.paths.why_not_here(top, path)
+    if !why.is_empty() || (!limits.follows_links && leads_out(top, path)) {
+        skipped.push((gambit.paths.display(top, path), why))
         return ""
     }
     gambit.files.read(path) ?? ""
@@ -44,7 +45,7 @@ fn is_copy(text: str) -> bool { text.starts_with(ORIGINAL_START) && text.len() <
 
 /// The built-in prompt with the workspace's `system.prompt.md`, which adds to it, or replaces it
 /// when its header says `mode: replace`.
-fn base(root: str, limits: DocLimits, mut skipped: Vec<str>) -> str needs { std.sys.Fs } {
+fn base(root: str, limits: DocLimits, mut skipped: Vec<(str, str)>) -> str needs { std.sys.Fs } {
     let own = PLACE
     let doc = gambit.files.parse(read_own(gambit.paths.project_root(root), gambit.paths.join(root, WORKSPACE_FILE), limits, mut skipped).trim())
     let text = doc.body.trim()
@@ -74,7 +75,7 @@ fn folders_down_to(root: str) -> Vec<str> needs { std.sys.Fs } {
 }
 
 /// `AGENTS.md` of every folder on the way to `root`, the general ones first.
-fn project_docs(root: str, limits: DocLimits, mut skipped: Vec<str>) -> str needs { std.sys.Fs } {
+fn project_docs(root: str, limits: DocLimits, mut skipped: Vec<(str, str)>, mut read: Vec<str>) -> str needs { std.sys.Fs } {
     let left = limits.max_bytes
     let parts: Vec<str> = []
     let names: Vec<str> = ["AGENTS.md"]
@@ -93,6 +94,7 @@ fn project_docs(root: str, limits: DocLimits, mut skipped: Vec<str>) -> str need
             if !kept.trim().is_empty() {
                 left -= kept.len()
                 parts.push(kept)
+                read.push(gambit.paths.display(root, path))
             }
             // One file per folder.
             break
@@ -112,8 +114,10 @@ pub struct Briefing {
     pub instructions: str,
     /// Documents of the project.
     pub docs: str,
+    /// Where they come from.
+    pub doc_files: Vec<str> = [],
     /// Which of them were not read, because they are links that lead out of the project.
-    pub skipped: Vec<str> = [],
+    pub skipped: Vec<(str, str)> = [],
     limits: DocLimits = DocLimits {},
     /// Text the user adds for this run.
     pub additions: Vec<str> = [],
@@ -136,10 +140,11 @@ pub struct Briefing {
 }
 
 pub fn Briefing.new(root: str, version: str, memory: gambit.memory.Store, limits: DocLimits) -> Briefing needs { std.sys.Fs } {
-    let skipped: Vec<str> = []
+    let skipped: Vec<(str, str)> = []
     let instructions = base(root, limits, mut skipped)
-    let docs = project_docs(root, limits, mut skipped)
-    Briefing { root: root.clone(), version: version.clone(), memory: memory.clone(), instructions, docs, skipped, limits: limits.clone() }
+    let doc_files: Vec<str> = []
+    let docs = project_docs(root, limits, mut skipped, mut doc_files)
+    Briefing { root: root.clone(), version: version.clone(), memory: memory.clone(), instructions, docs, doc_files, skipped, limits: limits.clone() }
 }
 
 /// Reads the documents of the project again, with links that lead out of it: it is trusted now.
@@ -148,9 +153,11 @@ pub fn Briefing.trust(mut briefing: Briefing) needs { std.sys.Fs } {
         return
     }
     briefing.limits.follows_links = true
-    let none: Vec<str> = []
+    let none: Vec<(str, str)> = []
     briefing.instructions = base(briefing.root, briefing.limits, mut none)
-    briefing.docs = project_docs(briefing.root, briefing.limits, mut none)
+    let read: Vec<str> = []
+    briefing.docs = project_docs(briefing.root, briefing.limits, mut none, mut read)
+    briefing.doc_files = read
     briefing.skipped = none
 }
 
@@ -212,13 +219,6 @@ pub fn Briefing.agent_text(mut briefing: Briefing, with_docs: bool) -> str needs
         briefing.other_folders(),
     ]
     std.text.join(parts.filter { part => !part.trim().is_empty() }, "\n\n")
-}
-
-/// Letters of the system prompt: the instructions, the project's documents and the memories.
-pub fn Briefing.sizes(mut briefing: Briefing, model: str) -> (u64, u64, u64) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
-    let docs = briefing.docs.len()
-    let memory = briefing.memory.describe(briefing.memory.list()).len()
-    (briefing.text(model).len() - docs - memory, docs, memory)
 }
 
 /// The system prompt for a turn. Memories are read every time, so that one saved or edited

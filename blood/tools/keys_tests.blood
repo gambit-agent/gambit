@@ -1,0 +1,287 @@
+/// Files with keys that the model sees as marks: what it writes must leave the keys as they are.
+namespace gambit.tools
+
+const KEY: str = "sk-FAKE-0123456789abcdef"
+const MARK: str = "[hidden: OPENAI_API_KEY]"
+const PEM: str = "-----BEGIN PRIVATE KEY-----\nMIIFAKEfakeFAKEfake0123456789abcd\nQUJDREVGR0hJSktMTU5PUFFSU1RVVldY\n-----END PRIVATE KEY-----"
+
+priv fn folder(variables: Vec<(str, str)> = []) -> Workspace needs { std.sys.Fs } {
+    std.sys.Fs.make_dir_all("/w/app") ?? ()
+    Workspace { vault: gambit.secrets.Vault.open(variables, [gambit.secrets.Place { path: "/w", kind: .Folder }]), ..W.clone() }
+}
+
+priv fn put_file(path: str, text: str) needs { std.sys.Fs } { std.sys.write_text(path, text) ?? () }
+
+priv fn file(path: str) -> str needs { std.sys.Fs } { std.sys.Fs.read_text(path) ?? "(none)" }
+
+priv fn args_of(entries: Vec<(str, str)>) -> str {
+    let out = std.json.object()
+    for (name, value) in entries {
+        out.push(name, std.json.Value.Str { value: value.clone() })
+    }
+    out.finish().encode()
+}
+
+/// Runs a tool and answers with its result, which has to be `ok` or not.
+priv fn run(ws: Workspace, ok: bool, name: str, entries: Vec<(str, str)>) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let result = alone(ws, name, args_of(entries), { _, _ => true }, { => false })
+    if result.ok != ok {
+        let _ = dbg(result.text.clone())
+    }
+    assert result.ok == ok
+    result.text.clone()
+}
+
+test "each file tool leaves the key of a .env in its place" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed } {
+        let ws = folder()
+        let before = "PORT=3000\nOPENAI_API_KEY=${KEY}\nMODE=dev\n"
+        let after = "PORT=4000\nOPENAI_API_KEY=${KEY}\nMODE=dev\n"
+        put_file("/w/.env", before)
+        let _ = run(ws, true, "write", [("path", ".env"), ("content", "PORT=4000\nOPENAI_API_KEY=${MARK}\nMODE=dev\n")])
+        assert file("/w/.env") == after
+        put_file("/w/.env", before)
+        let _ = run(ws, true, "edit", [("path", ".env"), ("oldString", "PORT=3000\nOPENAI_API_KEY=${MARK}"), ("newString", "PORT=4000\nOPENAI_API_KEY=${MARK}")])
+        assert file("/w/.env") == after
+        put_file("/w/.env", before)
+        let _ = run(ws, true, "edit", [("path", ".env"), ("oldString", "3000"), ("newString", "4000")])
+        assert file("/w/.env") == after
+        put_file("/w/.env", before)
+        let _ = run(ws, true, "patchFile", [("patch", "--- a/.env\n+++ b/.env\n@@ -1,3 +1,3 @@\n-PORT=3000\n+PORT=4000\n OPENAI_API_KEY=${MARK}\n MODE=dev\n")])
+        assert file("/w/.env") == after
+        // The line of the key itself: another name, the same key.
+        let _ = run(ws, true, "patchFile", [("patch", "--- a/.env\n+++ b/.env\n@@ -2,1 +2,1 @@\n-OPENAI_API_KEY=${MARK}\n+OPENAI_KEY=${MARK}\n")])
+        assert file("/w/.env") == after.replace("OPENAI_API_KEY", "OPENAI_KEY")
+    }
+}
+
+test "several edits in one call put each key back" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed } {
+        let ws = folder()
+        put_file("/w/.env", "A_TOKEN=aqwe1111bqwe\nB_TOKEN=cqwe2222dqwe\nC=1\n")
+        let text = "{\"path\":\".env\",\"edits\":[{\"oldString\":\"A_TOKEN=[hidden: A_TOKEN]\",\"newString\":\"FIRST_TOKEN=[hidden: A_TOKEN]\"},{\"oldString\":\"C=1\",\"newString\":\"C=[hidden: B_TOKEN]\"}]}"
+        let result = alone(ws, "edit", text, { _, _ => true }, { => false })
+        assert result.ok
+        assert file("/w/.env") == "FIRST_TOKEN=aqwe1111bqwe\nB_TOKEN=cqwe2222dqwe\nC=cqwe2222dqwe\n"
+    }
+}
+
+test "no key gets into another file, and no mark" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed } {
+        let ws = folder()
+        put_file("/w/.env", "OPENAI_API_KEY=${KEY}\n")
+        put_file("/w/app/config.yml", "key: none\n")
+        let said = run(ws, false, "write", [("path", "app/new.yml"), ("content", "key: ${MARK}\n")])
+        assert said.contains(MARK) && said.contains("app/new.yml") && said.contains("cp") && !said.contains(KEY)
+        assert file("/w/app/new.yml") == "(none)"
+        let _ = run(ws, false, "write", [("path", "app/config.yml"), ("content", "key: ${MARK}\n")])
+        let _ = run(ws, false, "edit", [("path", "app/config.yml"), ("oldString", "none"), ("newString", MARK.clone())])
+        let _ = run(ws, false, "patchFile", [("patch", "--- a/app/config.yml\n+++ b/app/config.yml\n@@ -1,1 +1,1 @@\n-key: none\n+key: ${MARK}\n")])
+        let _ = run(ws, false, "patchFile", [("patch", "--- /dev/null\n+++ b/app/new.yml\n@@ -0,0 +1,1 @@\n+key: ${MARK}\n")])
+        assert file("/w/app/config.yml") == "key: none\n" && file("/w/app/new.yml") == "(none)"
+        // One file of a patch that cannot be made keeps all the others as they are.
+        let _ = run(ws, false, "patchFile", [("patch", "--- a/.env\n+++ b/.env\n@@ -1,1 +1,1 @@\n-OPENAI_API_KEY=${MARK}\n+OPENAI_KEY=${MARK}\n--- a/app/config.yml\n+++ b/app/config.yml\n@@ -1,1 +1,1 @@\n-key: none\n+key: ${MARK}\n")])
+        assert file("/w/.env") == "OPENAI_API_KEY=${KEY}\n"
+    }
+}
+
+test "a mark with another name or other spaces does not wipe the key out, whichever tool writes it" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed } {
+        let ws = folder()
+        let text = "A=1\nOPENAI_API_KEY=${KEY}\n"
+        put_file("/w/.env", text)
+        for wrong in ["OPENAI=[hidden: OPENAI]", "OPENAI_API_KEY=[hidden:OPENAI_API_KEY]", "OPENAI_API_KEY=[hidden: OPENAI_API_KEY ]"] {
+            let said = run(ws, false, "write", [("path", ".env"), ("content", "A=1\n${wrong}\n")])
+            assert said.contains("would lose what may be a key") && said.contains("exactly as you were shown it") && !said.contains(KEY)
+            let _ = run(ws, false, "edit", [("path", ".env"), ("oldString", "OPENAI_API_KEY=${MARK}"), ("newString", wrong.clone())])
+            let _ = run(ws, false, "patchFile", [("patch", "--- a/.env\n+++ b/.env\n@@ -2,1 +2,1 @@\n-OPENAI_API_KEY=${MARK}\n+${wrong}\n")])
+            assert preview(ws, "write", args_of([("path", ".env"), ("content", "A=1\n${wrong}\n")])).is_none()
+        }
+        assert file("/w/.env") == text
+        // Without a mark it is what the model wants, and everybody is told.
+        let shown = preview(ws, "write", args_of([("path", ".env"), ("content", "A=1\n")])) ?? ""
+        assert shown.contains("-OPENAI_API_KEY=${MARK}")
+        assert run(ws, true, "write", [("path", ".env"), ("content", "A=1\n")]).contains(".env no longer has the key of ${MARK}.")
+    }
+}
+
+test "text about marks can be written, and the model hears how" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed } {
+        let ws = folder([("OPENAI_API_KEY", KEY.clone())])
+        let said = run(ws, false, "write", [("path", "guide.md"), ("content", "such as ${MARK}\n")])
+        assert said.contains("[hidden: EXAMPLE_KEY]")
+        let _ = run(ws, true, "write", [("path", "guide.md"), ("content", "such as [hidden: EXAMPLE_KEY]\n")])
+        let _ = run(ws, true, "edit", [("path", "guide.md"), ("oldString", "such as"), ("newString", "such as [hidden: DB_PASSWORD] and")])
+        assert file("/w/guide.md") == "such as [hidden: DB_PASSWORD] and [hidden: EXAMPLE_KEY]\n"
+    }
+}
+
+test "a mark does not go over a key that is known no longer, even when the file has it as text" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed } {
+        let ws = folder()
+        let text = "# was ${MARK}\nkey: ${KEY}\n"
+        put_file("/w/run.yml", text)
+        let _ = run(ws, false, "write", [("path", "run.yml"), ("content", "# was ${MARK}\nkey: ${MARK}\n")])
+        let _ = run(ws, false, "edit", [("path", "run.yml"), ("oldString", KEY.clone()), ("newString", MARK.clone())])
+        assert file("/w/run.yml") == text
+    }
+}
+
+/// Has read the file before somebody else changed it.
+layer Drafts.Late(move text: str): Drafts {
+    fn claim(paths: Vec<str>) {}
+    fn release(paths: Vec<str>) {}
+    fn recall(path: str) -> Option<str> { .Some(text.clone()) }
+    fn keep(path: str, text: str) {}
+}
+
+test "a key that somebody enters during the write is not replaced by the old one" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed } {
+        let ws = folder()
+        let old = "A=1\nOPENAI_API_KEY=${KEY}\n"
+        put_file("/w/.env", old)
+        ws.vault.look()
+        let new = "A=1\nOPENAI_API_KEY=sk-FAKE-9n8e7w6k5e4y\n"
+        put_file("/w/.env", new)
+        for (name, arguments) in [
+            ("write", args_of([("path", ".env"), ("content", "A=2\nOPENAI_API_KEY=${MARK}\n")])), ("edit", args_of([("path", ".env"), ("oldString", "A=1\nOPENAI_API_KEY=${MARK}"), ("newString", "A=2\nOPENAI_API_KEY=${MARK}")])),
+            ("patchFile", args_of([("patch", "--- a/.env\n+++ b/.env\n@@ -1,2 +1,2 @@\n-A=1\n+A=2\n OPENAI_API_KEY=${MARK}\n")])),
+        ] {
+            let stale = old.clone()
+            let result = provide { Drafts.Late(move stale) } { execute(ws, name, arguments, { _, _ => true }, { => false }) }
+            assert !result.ok && result.text.contains("changed by somebody else just now")
+        }
+        assert file("/w/.env") == new
+    }
+}
+
+test "a file that moves takes its key with it" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed } {
+        let ws = folder()
+        put_file("/w/.env", "A=1\nOPENAI_API_KEY=${KEY}\n")
+        let _ = run(ws, true, "patchFile", [("patch", "--- a/.env\n+++ b/.env.local\n@@ -1,2 +1,2 @@\n-A=1\n+A=2\n OPENAI_API_KEY=${MARK}\n")])
+        assert file("/w/.env") == "(none)" && file("/w/.env.local") == "A=2\nOPENAI_API_KEY=${KEY}\n"
+        // When it does not, that is said, as for a patch without the names of files.
+        let gone = run(ws, true, "patchFile", [("patch", "--- a/.env.local\n+++ b/.env.two\n@@ -1,2 +1,1 @@\n A=2\n-OPENAI_API_KEY=${MARK}\n")])
+        put_file("/w/.env", "A=1\nOPENAI_API_KEY=${KEY}\n")
+        let bare = run(ws, true, "patchFile", [("path", ".env"), ("patch", "@@ -1,2 +1,1 @@\n A=1\n-OPENAI_API_KEY=${MARK}\n")])
+        assert gone.contains("no longer has the key of ${MARK}") && bare.contains("no longer has the key of ${MARK}")
+    }
+}
+
+test "a key that was replaced after the model read the file stays the new one" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed } {
+        let ws = folder()
+        put_file("/w/.env", "OPENAI_API_KEY=${KEY}\n")
+        assert ws.vault.hide(file("/w/.env")) == "OPENAI_API_KEY=${MARK}\n"
+        put_file("/w/.env", "OPENAI_API_KEY=sk-FAKE-9n8e7w6k5e4y\n")
+        let _ = run(ws, true, "write", [("path", ".env"), ("content", "A=1\nOPENAI_API_KEY=${MARK}\n")])
+        assert file("/w/.env") == "A=1\nOPENAI_API_KEY=sk-FAKE-9n8e7w6k5e4y\n"
+        // Elsewhere nobody knows what the new one is, so nothing is written over it.
+        put_file("/w/app/run.sh", "KEY=another-key-nobody-knows-1\n")
+        let _ = run(ws, false, "write", [("path", "app/run.sh"), ("content", "KEY=${MARK}\n")])
+        assert file("/w/app/run.sh") == "KEY=another-key-nobody-knows-1\n"
+        // Nor where the user has taken it out.
+        put_file("/w/.env", "A=1\n")
+        let _ = run(ws, false, "write", [("path", ".env"), ("content", "OPENAI_API_KEY=${MARK}\n")])
+        assert file("/w/.env") == "A=1\n"
+    }
+}
+
+test "two keys of one name in a file: other lines can change, theirs cannot" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed } {
+        let ws = folder()
+        let text = "#A_TOKEN=aqwe1111bqwe\nA_TOKEN=cqwe2222dqwe\nB=1\n"
+        put_file("/w/.env", text)
+        let _ = run(ws, false, "write", [("path", ".env"), ("content", "A_TOKEN=[hidden: A_TOKEN]\n#A_TOKEN=[hidden: A_TOKEN]\nB=2\n")])
+        let _ = run(ws, false, "edit", [("path", ".env"), ("oldString", "#A_TOKEN=[hidden: A_TOKEN]\n"), ("newString", "")])
+        assert file("/w/.env") == text
+        let _ = run(ws, true, "edit", [("path", ".env"), ("oldString", "B=1"), ("newString", "B=2")])
+        assert file("/w/.env") == text.replace("B=1", "B=2")
+    }
+}
+
+test "a file that writes of marks can be changed like any other" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed } {
+        let ws = folder([("OPENAI_API_KEY", KEY.clone())])
+        put_file("/w/guide.md", "Keys look like ${MARK}.\n")
+        let _ = run(ws, true, "edit", [("path", "guide.md"), ("oldString", "like ${MARK}."), ("newString", "like ${MARK}, always ${MARK}.")])
+        assert file("/w/guide.md") == "Keys look like ${MARK}, always ${MARK}.\n"
+        let _ = run(ws, true, "write", [("path", "guide.md"), ("content", "${MARK} [hidden: NAME] [hidden: 12 chars]\n")])
+        assert file("/w/guide.md") == "${MARK} [hidden: NAME] [hidden: 12 chars]\n"
+        let _ = run(ws, true, "write", [("path", "new.md"), ("content", "such as [hidden: NAME]\n")])
+        // With the key beside the mark there is no way to tell them apart.
+        put_file("/w/both.md", "${MARK} ${KEY}\n")
+        let _ = run(ws, false, "write", [("path", "both.md"), ("content", "x ${MARK} ${MARK}\n")])
+        assert file("/w/both.md") == "${MARK} ${KEY}\n"
+    }
+}
+
+test "a .env in a folder below is known when it is written" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed } {
+        // As after Gambit was started again: the model knows the mark from the conversation only.
+        let ws = folder()
+        put_file("/w/app/.env", "DEEP_TOKEN=aqwe1111bqwe\n")
+        let _ = run(ws, true, "write", [("path", "app/.env"), ("content", "A=1\nDEEP_TOKEN=[hidden: DEEP_TOKEN]\n")])
+        assert file("/w/app/.env") == "A=1\nDEEP_TOKEN=aqwe1111bqwe\n"
+    }
+}
+
+test "a key of several lines comes back whole, or line by line" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed } {
+        let ws = folder()
+        let text = "TLS_KEY=\"${PEM}\"\nA=1\n"
+        put_file("/w/.env", text)
+        let _ = run(ws, true, "write", [("path", ".env"), ("content", "TLS_KEY=\"[hidden: TLS_KEY]\"\nA=2\n")])
+        assert file("/w/.env") == text.replace("A=1", "A=2")
+        let _ = run(ws, true, "write", [("path", ".env"), ("content", ws.vault.hide_lines(text.clone()))])
+        assert file("/w/.env") == text
+        let _ = run(ws, false, "patchFile", [("patch", "--- a/.env\n+++ b/.env\n@@ -1,1 +1,1 @@\n-TLS_KEY=\"[hidden: TLS_KEY]\"\n+TLS_KEY=\"[hidden: TLS_KEY]\"\n")])
+        let _ = run(ws, true, "patchFile", [("patch", "--- a/.env\n+++ b/.env\n@@ -2,4 +2,4 @@\n [hidden: TLS_KEY line 2]\n [hidden: TLS_KEY line 3]\n -----END PRIVATE KEY-----\"\n-A=1\n+A=3\n")])
+        assert file("/w/.env") == text.replace("A=1", "A=3")
+    }
+}
+
+test "line ends of Windows and keys in JSON stay as they are" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed } {
+        let ws = folder([("X_TOKEN", "ab/cd\"ef\"0123456789")])
+        let text = "{\r\n  \"token\": \"ab/cd\\\"ef\\\"0123456789\",\r\n  \"n\": 1\r\n}\r\n"
+        put_file("/w/c.json", text)
+        assert !ws.vault.hide(text.clone()).contains("ab/cd")
+        let _ = run(ws, true, "write", [("path", "c.json"), ("content", ws.vault.hide(text.clone()).replace(": 1", ": 2"))])
+        assert file("/w/c.json") == text.replace(": 1", ": 2")
+        let _ = run(ws, true, "edit", [("path", "c.json"), ("oldString", "\"token\": \"[hidden: X_TOKEN]\",\n  \"n\": 2"), ("newString", "\"n\": 3,\n  \"token\": \"[hidden: X_TOKEN]\"")])
+        assert file("/w/c.json") == "{\r\n  \"n\": 3,\r\n  \"token\": \"ab/cd\\\"ef\\\"0123456789\"\r\n}\r\n"
+    }
+}
+
+test "undo and redo bring back files with their keys" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("keys")?
+        let root = gambit.paths.join(temp.path(), "w")
+        std.sys.Fs.make_dir_all(root) ?? ()
+        let log = gambit.changes.Log { folder: gambit.paths.join(temp.path(), "changes") }
+        let ws = Workspace { root: root.clone(), vault: gambit.secrets.Vault.open([], [gambit.secrets.Place { path: root.clone(), kind: .Folder }]), changes: .Some(log.clone()) }
+        let path = gambit.paths.join(root, ".env")
+        let (before, after) = ("A=1\nOPENAI_API_KEY=${KEY}\n", "A=2\nOPENAI_API_KEY=${KEY}\n")
+        put_file(path, before)
+        let _ = run(ws, true, "write", [("path", ".env"), ("content", "A=2\nOPENAI_API_KEY=${MARK}\n")])
+        let written = file(path)
+        let undone = gambit.changes.undo_since(log.folder, 0)
+        let back = file(path)
+        let _ = log.redo(undone.redo)
+        let again = file(path)
+        temp.close()?
+        assert [written, back, again] == [after.clone(), before, after]
+    }
+}
+
+test "what a change would do is shown with marks" {
+    provide { std.sys.MemFs } {
+        let ws = folder()
+        put_file("/w/.env", "A=1\nOPENAI_API_KEY=${KEY}\n")
+        let shown = preview(ws, "write", args_of([("path", ".env"), ("content", "A=2\nOPENAI_API_KEY=${MARK}\n")])) ?? ""
+        assert shown.contains("-A=1\n+A=2\n OPENAI_API_KEY=${MARK}") && !shown.contains(KEY)
+        assert preview(ws, "edit", args_of([("path", ".env"), ("oldString", "=${MARK}"), ("newString", "=")])) is .Some(text) && text.contains("-OPENAI_API_KEY=${MARK}\n+OPENAI_API_KEY=\n")
+    }
+}

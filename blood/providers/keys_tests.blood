@@ -1,0 +1,30 @@
+namespace gambit.providers
+
+const KEY: str = "sk-FAKE-0123456789abcdef"
+const MARK: str = "[hidden: OPENAI_API_KEY]"
+
+test "the last look takes keys out of a request, and leaves what the model said" {
+    let vault = gambit.secrets.Vault.open([("OPENAI_API_KEY", KEY.clone())], [])
+    let said = Message { original: .Some(Original { model: "m", items: "[\"${KEY}\"]" }), ..assistant_message(.Some("it is ${KEY}"), [ToolCall { id: "1", kind: "function", function: FunctionCall { name: "bash", arguments: "{\"command\":\"echo ${KEY}\"}" } }]) }
+    let request = ChatRequest {
+        model: "m", system: "rules ${KEY}", tools: [tool_def("t", "made with ${KEY}", "{\"type\":\"object\",\"description\":\"${KEY}\"}"), tool_def("u", "plain", "{}")],
+        messages: [user_message("hi"), user_message("use ${KEY}"), said.clone(), tool_message("1", "${KEY}\n")],
+    }
+    let .Some(clean) = without_keys(vault, request) else { assert false; return }
+    assert clean.system == "rules ${MARK}" && clean.messages == [user_message("hi"), user_message("use ${MARK}"), said, tool_message("1", "${MARK}\n")]
+    assert clean.tools == [tool_def("t", "made with ${MARK}", "{\"type\":\"object\",\"description\":\"${MARK}\"}"), tool_def("u", "plain", "{}")]
+    // Once it is clean it is sent as it is, and not copied.
+    assert without_keys(vault, clean).is_none() && without_keys(gambit.secrets.Vault {}, request).is_none()
+}
+
+test "no error repeats a key" {
+    let vault = gambit.secrets.Vault.open([("OPENAI_API_KEY", KEY.clone())], [])
+    let errors: Vec<ChatError> = [
+        .Http { detail: KEY.clone() }, .Status { status: 401, detail: "Incorrect API key provided: ${KEY}", wait_ms: .Some(3) }, .BadStream { detail: KEY.clone() }, .InvalidHeader { detail: KEY.clone() }, .Refused { detail: KEY.clone() },
+        .Billed { detail: KEY.clone(), usage: Usage { cost: 1.0 }, host: .None, refused: true, beside: Usage {}, status: .Some(402), wait_ms: .None },
+    ]
+    for error in errors {
+        let clean = error_without_keys(vault, error)
+        assert clean.text().contains(MARK) && !clean.text().contains(KEY) && clean.status() == error.status()
+    }
+}

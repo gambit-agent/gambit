@@ -6,11 +6,12 @@ The skill `gambit-config` has the file formats.
 
 | Mode | What runs without asking |
 |---|---|
-| Auto-accept | Everything, except what a rule asks about, or `viewImage` where `read` may not look while commands are limited |
-| Normal | Reading and searching (not `viewImage` where `read` may not look), following up on background work, skills, the todo list, scripts (their calls ask) |
+| Auto-accept | Everything, except what a rule asks about, or looking outside of the workspace while commands are limited |
+| Normal | Reading and searching in the workspace, following up on background work, skills, the todo list, scripts (their calls ask) |
 | Accept-edits | The same, and changes of files, commands that only read, and agents. Other commands ask |
-| Plan | Reading (not `viewImage` where `read` may not look), commands that only read, agents, and writing the plan file. Other commands and changes of files are denied; the rest asks |
+| Plan | Reading (not `viewImage` outside of the workspace), commands that only read, agents, and writing the plan file. Other commands and changes of files are denied; the rest asks |
 
+- `read`, `grep` and `glob` also reach files outside of the workspace: Auto-accept and Plan open them without asking while commands are free, Normal and Accept-edits ask.
 - At the start: Auto-accept in a trusted folder, otherwise Normal. `gambit -p` starts in Auto-accept, an editor in Normal.
 - `Shift+Tab` goes Auto-accept, Normal, Plan. `/mode <mode>` takes any of them. The mode is not saved.
 - With `-p` nobody can answer, so what would be asked is denied.
@@ -52,7 +53,7 @@ Off unless `"sandbox": true` is in `config.json`. Commands the model runs with `
 
 Opening a repository for the first time asks. `Y` trusts it and remembers that, `N` or `Esc` goes on without, `Ctrl+C` leaves. The answer covers the whole repository.
 
-Without trust, Gambit starts in Normal mode and ignores the project's hooks, plugins and `allow` rules, and an `AGENTS.md` or `system.prompt.md` that links to a file outside of the project. `deny` and `ask` rules still count. The file tools then stay in the folder Gambit was started in, also when it is part of a repository, and `viewImage` asks about an image that `read` may not open, except in Auto-accept where commands are free. `gambit -p --trust` trusts the folder for one run. Editors follow the stored answer.
+Without trust, Gambit starts in Normal mode and ignores the project's hooks, plugins and `allow` rules, and an `AGENTS.md` or `system.prompt.md` that links to a file outside of the project. `deny` and `ask` rules still count. The file tools then change files only in the folder Gambit was started in, also when it is part of a repository. Reading beyond it goes by the mode, as above. `gambit -p --trust` trusts the folder for one run. Editors follow the stored answer.
 
 ## Hooks
 

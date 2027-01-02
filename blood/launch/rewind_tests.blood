@@ -21,6 +21,17 @@ priv fn go_back_and_forth(ready: Ready, board: gambit.agent.Board, opened: gambi
     assert left.len() == 1 && left[0].content == "Went back to before the last message and restored 1 file. /redo brings it back.\nRestored: a.txt"
     assert redo(ready, mut session)? == "Brought the conversation back.\nFiles changed again: a.txt" && redo(ready, mut session)?.is_empty()
     assert gambit.files.read("/w/a.txt") == .Some("new") && session.records()?.len() == 2
+    // A file with a key goes back and comes again with it, and the conversation never has it.
+    let key = "sk-FAKE-0123456789abcdef"
+    let (one, two) = ("A=1\nA_TOKEN=${key}\n", "A=2\nA_TOKEN=${key}\n")
+    std.sys.write_text("/w/.env", one) ?? ()
+    let _ = session.add_prompt("use ${key}", "x")?
+    config.begin_changes()
+    let changed = provide { gambit.tools.Drafts.Alone } { gambit.tools.execute(config.workspace, "write", "{\"path\":\".env\",\"content\":\"A=2\\nA_TOKEN=[hidden: A_TOKEN]\\n\"}", { _, _ => true }, { => false }) }
+    assert changed.ok && gambit.files.read("/w/.env") == .Some(two.clone())
+    assert rewind(ready, board, mut session)? && gambit.files.read("/w/.env") == .Some(one)
+    assert !redo(ready, mut session)?.is_empty() && gambit.files.read("/w/.env") == .Some(two.clone())
+    assert !(gambit.files.read(session.transcript_path()) ?? key).contains(key)
     // A title stays, whether it was given before the message or after it.
     session.set_title("Mine")?
     let _ = session.add_prompt("more", "x")?
@@ -35,7 +46,8 @@ test "undoing takes back the message, its files and the work it started" {
         std.sys.Fs.make_dir_all("/w")?
         gambit.files.save("/w/a.txt", "old")?
         let ready = ready_in("/w")
-        let session = gambit.session.start("/w", "/w")?
+        ready.agent.workspace.vault = gambit.secrets.Vault.open([], [gambit.secrets.Place { path: "/w", kind: .Folder }])
+        let session = gambit.session.start("/w", "/w", ready.agent.workspace.vault)?
         let state = std.sync.Mutex.new(gambit.agent.BoardState.new())
         let queue = std.sync.Channel.new<u64>(0)
         let changed = gambit.bell.Bell.new()
