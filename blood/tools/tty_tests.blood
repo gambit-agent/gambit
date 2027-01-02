@@ -82,28 +82,16 @@ priv fn next_once_ready(root: str, shown: std.sync.Mutex<u64>, step: std.sync.Mu
     request
 }
 
-/// Sends Ctrl+C when the program is ready, and again if it still runs after that one was answered.
-priv fn next_ctrl_c(ready: view std.sync.Mutex<bool>, state: view std.sync.Mutex<(u64, u64)>) -> Option<StdinRequest> {
-    if !(ready.with { r => r }) {
+/// Sends Ctrl+C once, when the program is ready. It has to be enough: a terminal that lost it would not get another.
+priv fn next_ctrl_c(ready: view std.sync.Mutex<bool>, sent: view std.sync.Mutex<bool>) -> Option<StdinRequest> {
+    if !(ready.with { r => r }) || sent.with({ mut s => std.mem.replace(mut s, true) }) {
         return .None
     }
-    state.with { mut s =>
-        if s.1 != 0 || s.0 >= 5 {
-            return .None
-        }
-        s.0 += 1
-        s.1 = 1
-        .Some(StdinRequest { id: s.0, text: "\u{3}", wait_ms: 200 })
-    }
+    .Some(StdinRequest { id: 1, text: "\u{3}", wait_ms: 200 })
 }
 
 priv fn keep_reply(replies: view std.sync.Mutex<Vec<StdinReply>>, id: u64, reply: StdinReply) {
     replies.with { mut all => all.push(reply.clone()) }
-}
-
-priv fn keep_reply_and_free(replies: view std.sync.Mutex<Vec<StdinReply>>, state: view std.sync.Mutex<(u64, u64)>, id: u64, reply: StdinReply) {
-    keep_reply(replies, id, reply)
-    state.with { mut s => s.1 = 0 }
 }
 
 test "a command in a terminal prints plain text and ends" {
@@ -333,22 +321,24 @@ test "Ctrl+C ends a program in a terminal" {
         let root = std.r#test.TempDir.path(dir)
         let ws = workspace(root)
         let ready = std.sync.Mutex.new(false)
-        let state = std.sync.Mutex.new((0u64, 0u64))
+        let sent = std.sync.Mutex.new(false)
         let replies: std.sync.Mutex<Vec<StdinReply>> = std.sync.Mutex.new([])
-        let command = Command { text: "(trap '' HUP; while true; do printf x >> beat; sleep 0.05; done) & while [ ! -s beat ]; do sleep 0.01; done; echo ready; sleep 30", folder: root.clone(), timeout_ms: .None, tty: true }
+        // Then bash waits without starting anything. While it starts a program, which takes long on a busy Windows, it
+        // takes a Ctrl+C for one that the program heard, and goes on.
+        let command = Command { text: "(trap '' HUP; while true; do printf x >> beat; sleep 0.05; done) & while [ ! -s beat ]; do sleep 0.01; done; echo ready; wait", folder: root.clone(), timeout_ms: .None, tty: true }
         let result = try run_tty_command(
             ws,
             command,
             { => false },
             { text => if text.contains("ready") { ready.with { mut r => r = true } } },
-            { => next_ctrl_c(ready, state) },
-            { id, reply => keep_reply_and_free(replies, state, id, reply) },
+            { => next_ctrl_c(ready, sent) },
+            { id, reply => keep_reply(replies, id, reply) },
         )
         let _ = std.sync.Mutex.into_inner(move ready)
-        let _ = std.sync.Mutex.into_inner(move state)
+        let _ = std.sync.Mutex.into_inner(move sent)
         let got = std.sync.Mutex.into_inner(move replies)
         let out = result?
-        assert out.1 != 0 && !got.is_empty()
+        assert out.1 != 0 && got.len() == 1
         assert beat_stopped("${root}/beat", 800)
     }
 }
