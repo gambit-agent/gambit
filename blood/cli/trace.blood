@@ -1,0 +1,93 @@
+/// `gambit trace [conversation]`: a page with everything that was sent to models in a conversation.
+namespace gambit.cli
+
+/// Shows what was sent to models: every request with its system prompt, tools and messages, what changed since the one before, and what it cost.
+@derive(cli.Command)
+@cli.Command(name: "gambit trace", after_help: """
+Requests are recorded only when you want that: with /settings trace on, or with
+GAMBIT_TRACE=1 in the environment for one run. They are kept in the folder of the
+conversation and deleted with it. Keys are never recorded, but everything the
+model was sent is, also what it read in files.
+""")
+pub struct TraceOptions {
+    @cli.Command(positional: true, value_name: "CONVERSATION", help: "Id of the conversation. Without it, the one of this project that was recorded last")
+    pub conversation: Option<str>,
+    @cli.Command(short: "o", last_wins: true, value_name: "FILE", help: "Write the page to this file instead of the folder of the conversation")
+    pub output: Option<str>,
+    @cli.Command(help: "Only write the page, and do not open it in the browser")
+    pub no_open: bool,
+}
+
+const TURN_ON: str = "To record requests, use /settings trace on, or start Gambit with GAMBIT_TRACE=1 for one run."
+
+/// The address of a file on this computer.
+fn file_url(path: str) -> str {
+    let plain = gambit.paths.to_slash(path)
+    "file://${if plain.starts_with("/") { "" } else { "/" }}${std.enc.percent_encode(plain, .Path)}"
+}
+
+/// Writes a page for the owner alone. What is there is replaced only when it is such a page, too.
+fn save_page(path: str, text: str) needs { std.sys.Fs } fails { gambit.launch.LaunchError } {
+    if (std.sys.Fs.exists(path) ?? false) && !(gambit.files.read(path) ?? "").starts_with(gambit.trace.PAGE_START) {
+        fail gambit.launch.LaunchError { message: "${path} exists already and is not a page of gambit trace. Name another file." }
+    }
+    let failed: Option<std.sys.IoError> = .None
+    try {
+        let file = std.sys.AtomicFile.create(path, 0o600)?
+        match try file.write_all(text) {
+            .Ok(_) => std.sys.AtomicFile.commit(move file)?,
+            .Err(error) => {
+                std.sys.AtomicFile.abort(move file)
+                failed = .Some(error)
+            }
+        }
+    } catch { error => failed = .Some(error) }
+    if failed is .Some(error) {
+        fail gambit.launch.LaunchError { message: "Could not write ${path}: ${std.text.show(error.kind)}." }
+    }
+}
+
+/// Which conversation to show, with its title.
+fn find_recorded(data_dir: str, root: str, wanted: Option<str>) -> gambit.session.Summary needs { std.sys.Fs } fails { gambit.launch.LaunchError } {
+    let id = match wanted {
+        .Some(text) => text.trim().lower(),
+        .None => gambit.session.latest_recorded(data_dir, root) ?? fail gambit.launch.LaunchError { message: "Nothing was recorded in this project yet. ${TURN_ON}" },
+    }
+    let found = gambit.session.summary(data_dir, id) ?? fail gambit.launch.LaunchError { message: "Conversation \"${id}\" was not found." }
+    if gambit.trace.recorded_at(gambit.trace.folder_of(data_dir, id)).is_none() {
+        fail gambit.launch.LaunchError { message: "Nothing was recorded in conversation ${id}. ${TURN_ON}" }
+    }
+    found
+}
+
+fn show_trace(options: TraceOptions) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { gambit.launch.LaunchError } {
+    let here = gambit.paths.working_dir()
+    let settings = gambit.config.load_config(here, .None, false) catch {
+        error => fail gambit.launch.LaunchError { message: "failed to load configuration: ${std.text.show(error)}" }
+    }
+    let found = find_recorded(settings.gambit_dir, settings.workspace_root, options.conversation)?
+    let folder = gambit.trace.folder_of(settings.gambit_dir, found.id)
+    let recorded = gambit.trace.read(folder) catch {
+        error => fail gambit.launch.LaunchError { message: "Could not read ${error.path}: ${std.text.show(error.kind)}." }
+    }
+    let about = gambit.trace.About {
+        conversation: found.id.clone(), title: found.title.clone(), project: gambit.paths.project_root(settings.workspace_root),
+        version: gambit.launch.VERSION.clone(), made: std.sys.Clock.wall().ns / 1_000_000,
+    }
+    let path = if options.output is .Some(file) { gambit.paths.resolve(here, file) } else { gambit.paths.join(folder, "trace.html") }
+    save_page(path, gambit.trace.page(about, recorded))?
+    std.sys.Stdio.write_out("${path}\n") ?? ()
+    if !options.no_open && !gambit.mcp.open_browser(file_url(path)) {
+        std.sys.Stdio.eprintln("No browser could be opened. Open this file yourself.")
+    }
+    0
+}
+
+pub fn run_trace(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    try {
+        show_trace(cli.parse<TraceOptions>(args)?)?
+    } catch {
+        gambit.launch.LaunchError { message } => complain(message),
+        usage => cli.report(usage),
+    }
+}
