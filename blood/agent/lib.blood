@@ -685,6 +685,10 @@ fn restore_tool_pictures(mut messages: Vec<gambit.providers.Message>, move held:
 /// Whether a model may have failed because of the pictures it was sent.
 fn is_about_pictures(answer: Result<gambit.providers.Turn, gambit.providers.ChatError>) -> bool {
     let .Err(error) = answer else { return false }
+    // It was read, and another answer would come after the part that is shown.
+    if error is .Billed { was_shown: true, .. } {
+        return false
+    }
     let (status, _) = error.status() ?? return false
     // A request without pictures is shorter too, which says nothing about the model.
     (status == 400 || status == 404 || status == 415 || status == 422) && !error.is_too_long()
@@ -1050,7 +1054,9 @@ pub fn run_prompt(
             failure = .Blocked
             break
         }
-        if !plan.note.is_empty() && plan.refused.is_none() && !is_retry {
+        // A step that is made again has the note already, unless the hook says something else now.
+        let has_note = is_retry && messages.any { message => message.content == .Some(letter_text(Letter.Hook { text: plan.note.clone() })) }
+        if !plan.note.is_empty() && plan.refused.is_none() && !has_note {
             if is_told {
                 told_note = letter_text(Letter.Hook { text: plan.note.clone() })
                 messages.push(gambit.providers.user_message(told_note.clone()))
@@ -1078,7 +1084,9 @@ pub fn run_prompt(
             break
         }
         // There is no room left either. Some servers would cut off the beginning without a word.
-        if room.trouble is .Some(why) && is_made && !is_aside && size >= room.held_window(cfg, plan.model, step_window) {
+        // A window of 0 is one that nobody knows, not a full one.
+        let most = room.held_window(cfg, plan.model, step_window)
+        if room.trouble is .Some(why) && is_made && !is_aside && most > 0 && size >= most {
             error = .Some(no_summary(why))
             failure = .Other
             break
@@ -1213,6 +1221,10 @@ pub fn run_prompt(
             }
         }
         system = std.mem.take(mut request.system)
+        room.withheld = 0
+        for one in held {
+            room.withheld += one.pictures.len() * gambit.compaction.IMAGE_TOKENS
+        }
         restore_tool_pictures(mut messages, move held)
         if is_made {
             tell_answer(cfg, "step", plan.model, answer, std.perf.now_ns() - asked)
@@ -1256,7 +1268,7 @@ pub fn run_prompt(
         // the turn goes on without it.
         if is_made && stand_in.is_none() && !Frontend.stopped() {
             let sent = if room.last == .Some(steps) { room.overhead + gambit.compaction.count_tokens(messages) } else { estimated }
-            room.accepted(cfg, plan.model, turn.usage.prompt_tokens, sent)
+            room.accepted(cfg, plan.model, turn.usage.prompt_tokens, sent - std.num.min(room.withheld, sent))
             room.beginning = .Some(Beginning.of(mut request, blind, turn.usage, std.sys.Clock.wall().ns))
         }
         let paid = turn.counted()

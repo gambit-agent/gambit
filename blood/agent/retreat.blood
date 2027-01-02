@@ -17,10 +17,16 @@ fn AgentConfig.set_window(cfg: AgentConfig, model: str) -> u64 needs { std.sys.F
 }
 
 /// The window of a model as far as is known: what the user, the front end or the provider says, or less once
-/// the model has turned down a request.
-fn AgentConfig.window_for(cfg: AgentConfig, model: str) -> u64 needs { Model, std.sys.Fs } {
+/// the model has turned down a request. 0 when nobody says it.
+fn AgentConfig.known_window(cfg: AgentConfig, model: str) -> u64 needs { Model, std.sys.Fs } {
     let set = cfg.set_window(model)
-    cfg.keys.proven_window(model, if set > 0 { set } else if model == cfg.model && cfg.window > 0 { cfg.window } else { window_of(model) })
+    cfg.keys.proven_window(model, if set > 0 { set } else if model == cfg.model && cfg.window > 0 { cfg.window } else { Model.window(model) })
+}
+
+/// The same, or what is assumed when nobody says it.
+fn AgentConfig.window_for(cfg: AgentConfig, model: str) -> u64 needs { Model, std.sys.Fs } {
+    let known = cfg.known_window(model)
+    if known == 0 { DEFAULT_WINDOW } else { known }
 }
 
 /// The window the conversation is fitted into. `window` is what was settled for the step, or 0.
@@ -64,7 +70,7 @@ fn Room.retreat(
     // What was counted before a compaction in this very step is of a longer conversation.
     let counted = if room.last == .Some(step) { 0 } else { room.counted(step, reported) }
     let before = gambit.compaction.count_tokens(messages)
-    let estimated = room.overhead + before
+    let estimated = room.overhead + before - std.num.min(room.withheld, before)
     let size = std.num.max(cfg.keys.counted_like(model, estimated), counted)
     let is_shared = problem.may_be_of_others()
     // What the server itself says, or 0. Not what is assumed when it says nothing, nor what the user set, which
@@ -91,11 +97,19 @@ fn Room.retreat(
     room.last = .None
     room.is_crowded = is_shared
     room.is_too_long = true
+    let was_counted = cfg.keys.has_counted(model)
     messages = room.fit(cfg, board, model, narrow, std.mem.take(mut messages), estimated, step, size, mut usage)
     room.is_crowded = false
     room.is_too_long = false
     if gambit.compaction.count_tokens(messages) >= before {
         return false
+    }
+    // The summary can have been the first request that the provider counted. What was only estimated until then
+    // is brought to its measure, in which the window is kept.
+    if !was_counted && size > counted && cfg.keys.has_counted(model) {
+        guess = cfg.keys.counted_like(model, guess)
+        size = cfg.keys.counted_like(model, size)
+        narrow = if window > 0 { std.num.min(guess, window) } else { guess }
     }
     if !is_shared {
         cfg.keys.narrow_window(model, narrow, size)
