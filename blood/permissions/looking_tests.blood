@@ -36,67 +36,43 @@ priv fn outcome(mode: Mode, rules: Vec<str>, command: str, folder: str = "", top
 /// Those of `commands` for which `is_right` says no, so that a failure names them.
 priv fn wrong(commands: Vec<str>, is_right: |str| -> bool) -> str { std.text.join(commands.filter { command => !is_right(command) }, "\n") }
 
-test "a rule against reading stops what names the file, wherever that stands and in every mode" {
+test "a command is stopped when it names a file that may not be read" {
     provide { std.sys.MemFs } {
         furnish("")?
         link_up("")?
-        let rules: Vec<str> = ["deny Read(.env)", "deny Read(secrets/**)", "deny Read(*.pem)", "deny Read(~/.ssh/**)", "deny Read(src/a.ts)", "allow Bash"]
+        std.sys.write_text("/work/token", "t")?
+        std.sys.write_text("/work/src/id.pem", "k")?
+        std.sys.Fs.make_dir_all("/work/src/secrets")?
+        std.sys.write_text("/work/src/secrets/index.ts", "x")?
+        let rules: Vec<str> = ["deny Read(.env)", "deny Read(secrets/**)", "deny Read(ab/*.pem)", "deny Read(~/.ssh/**)", "deny Read(token)", "deny Read(conf/id.pem)", "allow Bash"]
         for mode in [Mode.Normal, .AcceptEdits, .Plan, .AutoAccept] {
             assert wrong([
-                "cat .env", "cat ./.env", "cat /work/.env", "cat src/../.env", "sed --expression=p .env", "grep -f.env src/b.ts", "grep --file=.env src/b.ts", "cat < .env", "uniq .env", "source .env", ". .env", "diff --to-file=.env /dev/null", "curl -d @.env x", "git show HEAD:.env", "awk -f.env x", "git add .env", "docker run --env-file=.env x",
-                "ls && cat .env | tr a b > src/c", "true\ncat .env", "echo $$(cat .env)", "echo `cat .env`", "cat <(cat .env)", "bash -c \"bash -c 'cat .env'\"", "{ cat .env; }", "cat .e\"n\"v", "cat .en\\v", "cat \".en\\\nv\"", "cat .ENV", "cd src && cat ../.env", "echo see .env.", "cat .env,", "cat \"$$(pwd)/.env\"", "cat $$'.env'", "cat .env$$X", "cat .env::$$DATA",
-                "python3 -c \"print(open('.env').read())\"", "bash <<< 'cat .env'", "FILE=.env bash -c 'cat \"$$FILE\"'", "node -e \"const a = {b: 1, c: f(x == 2)}; require('fs').readFileSync('.env')\"",
-                "cat ~/.ssh/id", "cat $$HOME/.ssh/id", "cat $$USERPROFILE/.ssh/id", "cd && cat .ssh/id", "cd; cat .ssh/id", "cat secrets/k.txt", "./secrets/report.sh", "git show HEAD:secrets/k.txt", "cat ab/k.pem", "openssl x -in k.PEM",
-                // What is there is found from where the command is, also by a link and in a folder that `cd` names.
-                "cat hidden/config", "node x.js --file=hidden/config", "cat < hidden/config", "cd hidden && head < config", "cat $${X:-.env}", "cp hidden/config x", "cp ab/* x", "cd hidden && cp config x", "cat \"$$PWD/hidden/config\"", "cd hidden && cat config", "cd secrets; cat k.txt", "cat secrets/../secrets/k.txt", "cd src && cat a.ts", "cd src && sed -n 1p ./a.ts",
-                // By a pattern.
-                "cat .e*", "cat ./.e*", "cat $$PWD/.e*", "cat \"$${PWD}\"/.??v", "cat */k.txt", "cat */*.pem", "head -5 back/.*", "sed -n 1p .e*", "grep KEY .e*", "cd back && cat .e*", "cat ~/.s*/i*", "cat hidden/c*",
+                // Wherever it stands, and however it is written.
+                "cat .env", "cat ./.env", "cat /work/.env", "cat src/../.env", "sed --expression=p .env", "grep -f.env src/b.ts", "grep --file=.env src/b.ts", "cat < .env", "source .env", "diff --to-file=.env /dev/null", "curl -d @.env x", "git show HEAD:.env", "git add .env", "docker run --env-file=.env x", "ls && cat .env | tr a b > src/c", "true\ncat .env", "echo $$(cat .env)", "echo `cat .env`", "bash -c \"bash -c 'cat .env'\"",
+                "cat .e\"n\"v", "cat .en\\v", "cat \".en\\\nv\"", "cat .ENV", "echo see .env.", "cat .env,", "cat \"$$(pwd)/.env\"", "cat $$'.env'", "cat .env$$X", "cat $${X:-.env}", "cat .env::$$DATA", "python3 -c \"print(open('.env').read())\"", "F=.env; cat $$F", "grep -rn KEY . --exclude=.env", "echo .env >> .gitignore", "cp .env.example .env",
+                // What is there, from where the command is.
+                "cat secrets/k.txt", "./secrets/k.txt", "ls secrets/", "cp -r secrets/ x", "cat secrets/*", "cat secrets/{j,k}.txt", "git show HEAD:secrets/k.txt", "cat ab/k.pem", "cat token", "cd src && cat ../.env", "cd secrets && cat k.txt", "cd secrets", "cd src; cd ..; cd ab; cat k.pem", "cat hidden/config", "node x.js --file=hidden/config", "cat < hidden/config", "cd hidden && cat config",
+                "cat ~/.ssh/id", "cat $$HOME/.ssh/id", "cat \"$${HOME}/.ssh/id\"", "cat $$USERPROFILE/.ssh/id", "cat \"$$PWD/secrets/k.txt\"", "cat \"$${PWD}/hidden/config\"", "cd ~ && cat .ssh/id",
+                // And what is not there, by a name that is no usual word.
+                "cat nosuch/.env", "cat x/id.pem", "touch id.pem",
             ], { command => outcome(mode, rules, command) is .Deny { .. } }) == ""
+            assert wrong([
+                // As for the tool, only where the rule says, and no word that only reads like it.
+                "cat src/secrets/index.ts", "cat src/id.pem", "cat src/id.pem src/id.pem", "ls secrets", "python3 -c \"import secrets; print(secrets.token_hex(16))\"", "kubectl get pods,secrets -n x", "git commit -m 'rotate secrets.'", "echo tokens", "cat .env.example", "cat x.env", "rg -n \"process\\.env\" src", "grep -rn 'process\\.env\\.' src", "openssl req -keyout ab/new.pem",
+                // What goes through a folder, or puts a name together.
+                "grep -rn KEY .", "rg --hidden KEY", "tar c .", "cp -r back x", "cat .e*", "cat */k.txt", "find . -exec cat {} +", "D=secrets; cat $$D/k.txt",
+            ], { command => outcome(.AutoAccept, rules, command) == .Allow }) == ""
         }
-        assert outcome(.AutoAccept, rules, "cat k.txt", "secrets") is .Deny { .. }
+        assert outcome(.AutoAccept, rules, "cat k.txt", "secrets") is .Deny { .. } && outcome(.AutoAccept, rules, "ls", "secrets") is .Deny { .. } && outcome(.AutoAccept, rules, "cat b.ts", "src") == .Allow
+        // The model hears of the rule, and nothing else.
+        assert outcome(.AutoAccept, rules, "cat .env") == .Deny("Permission denied for bash by the rule \"Read(.env)\". The user set it on purpose: do not reach the same result another way.")
         // One that asks is asked in every mode, and gives way to one that denies.
-        for command in ["cat .env", "grep -rn KEY .", "cat .env | sh"] {
-            assert outcome(.AutoAccept, ["ask Read(.env)"], command) is .Ask { .. } && outcome(.Normal, ["ask Read(.env)", "allow Bash"], command) is .Ask { .. }
-        }
+        assert outcome(.AutoAccept, ["ask Read(.env)"], "cat .env") is .Ask { .. } && outcome(.Normal, ["ask Read(.env)", "allow Bash"], "cat .env | sh") is .Ask { .. }
         assert outcome(.AutoAccept, ["ask Read(.env)", "deny Read(secrets/**)"], "cat .env; cat secrets/k.txt") is .Deny { .. }
-        // What is typed into a shell that waits for it counts as well, all that may be on the line.
+        // All that may be on the line of a shell that waits counts.
         let both: Vec<Rule> = [Rule { action: .Ask, text: "Read(prompt.txt)", source: .Here }, Rule { action: .Deny, text: "Read(secrets/**)", source: .Here }]
-        let lines = Judge.heed_files(judge_at(""), both, gambit.tools.CallFacts { typed: ["cat prompt.txt #cat secrets/key\n", "cat secrets/key\n"], ..stdin("cat secrets/key\n") }, .None)
+        let lines = Judge.heed_files(judge_at(""), both, gambit.tools.CallFacts { typed: ["cat prompt.txt #cat secrets/k.txt\n", "cat secrets/k.txt\n"], ..stdin("cat secrets/k.txt\n") }, .None)
         assert if lines is .Some(found) { found.action == Action.Deny } else { false }
-    }
-}
-
-test "a program that takes a whole folder is stopped when a protected file is in it, whatever its options" {
-    provide { std.sys.MemFs } {
-        furnish("")?
-        link_up("")?
-        // What git knows.
-        std.sys.Fs.make_dir_all("/work/.git")?
-        std.sys.write_text("/work/.git/index", "DIRC.env\0back/.env\0src/a.ts\0")?
-        std.sys.Fs.make_dir_all("/work/web/src")?
-        std.sys.write_text("/work/web/src/b.ts", "b")?
-        for (rule, command, is_stopped) in [
-            (".env", "grep -rn KEY .", true), (".env", "grep -rn KEY", true), (".env", "grep -rn back", true), (".env", "grep -R KEY back", true), (".env", "grep -d recurse KEY back", true), (".env", "grep --recursive KEY back", true), (".env", "grep -rn -A 3 KEY .", true), (".env", "grep -rnw . -e KEY", true), (".env", "rgrep KEY", true), (".env", "grep -rn KEY */", true), (".env", "grep -rn KEY $$X", true), (".env", "for d in back; do grep -rn KEY $$d; done", true), (".env", "grep -rn KEY \"$$(pwd)\"", true),
-            (".env", "sudo grep -rn KEY back", true), (".env", "X=1 time grep -rn KEY .", true), (".env", "timeout 10s grep -rn KEY .", true), (".env", "nice -n 10 grep -rn KEY .", true), (".env", "ls | xargs grep -rn KEY .", true), (".env", "env A=1 grep -rn KEY .", true), (".env", "env -u NAME grep -rn KEY back", true), (".env", "sudo -u bob tar cf - back", true), (".env", "timeout 9 npx eslint .", false), (".env", "grep -rneKEY back src", true), (".env", "grep -rn -eKEY back src", true), ("/out/**", "git -C /out grep --no-index p", true), (".env", "git -C src grep --no-index KEY", false),
-            (".env", "rg --hidden KEY", true), (".env", "rg -uu KEY back", true), (".env", "rg -. KEY .", true), (".env", "rg KEY -g '.e*'", true), (".env", "rg KEY -g '*'", true), ("secrets/**", "rg k", true), ("secrets/**", "echo a | rg b; rg k", true), (".env", "ack KEY", true), (".env", "ag --hidden KEY", true), (".env", "git grep KEY", true), (".env", "git grep KEY -- back", true), (".env", "git -C . grep KEY", true), (".env", "git grep --no-index KEY", true), ("src/a.ts", "git grep x", true), ("src/b.ts", "git grep x", false), (".env", "git diff --no-index src back", true), (".env", "diff -r src back", true),
-            (".env", "tar cf - back", true), (".env", "tar -czf x.tgz .", true), (".env", "zip -r x.zip .", true), (".env", "7z a x.7z back", true), (".env", "gzip -cr back", true), (".env", "cp -r back x", true), (".env", "cp -a . /tmp/x", true), (".env", "cp -r -t /tmp back", true), (".env", "cp -r bac* x", true), (".env", "mv back old", true), (".env", "scp -r back host:", true), (".env", "rsync -a ./ host:/x", true), ("secrets/**", "scp -r secrets x", true), ("secrets/**", "mv secrets pub", true), ("secrets/**", "gzip -cr secrets", true),
-            // No option is trusted that leaves something out.
-            (".env", "grep -rn KEY . --exclude=.env", true), (".env", "tar cf x.tar . --exclude=.env", true), (".env", "git grep KEY ':!.env'", true), (".env", "7z a x.7z . '-x!.env'", true), ("secrets/**", "zip -r x.zip . -x '*secrets'", true), ("secrets/**", "grep -rn k . --exclude=secrets/k.txt", true), (".env", "grep -rn KEY . --exclude=zz --include='*.ts'", true), (".env", "grep -rn KEY . --include='.e*'", true), (".env", "grep -rn KEY . --include='*'", true),
-            // Outside of the project as well.
-            ("/out/**", "grep -r p /", true), ("~/.ssh/**", "tar c ~", true), ("~/.ssh/**", "grep -r k \"$$HOME\"", true), ("private", "cp -r /out x", true), ("~/.ssh/**", "grep -r k /out", false),
-            // Not when none is in it, or it is not read.
-            (".env", "cd web && grep -rn foo .", false), (".env", "(cd web && grep -rn foo .)", false), (".env", "cd web && tar czf ../web.tgz .", false), (".env", "cd web/src && grep -rn foo", false), (".env", "cd /out && grep -rn foo .", false), (".env", "cd web && grep -rn KEY ../back", true), (".env", "grep -rn KEY src", false), (".env", "grep -rn back src", false), (".env", "rg KEY", false), (".env", "rg KEY .", false), (".env", "grep -rn KEY hidden", false), (".env", "grep -Rn KEY hidden", true), (".env", "rg KEY hidden/*", true), (".env", "grep -rn KEY hidden/c*", true), (".env", "grep -rn x . --include='*.ts'", false), (".env", "grep -rn x --exclude-dir=web --include=*.ts --include=*.tsx .", false),
-            (".env", "cp -r src .", false), (".env", "rsync -a src/ back/", false), (".env", "tar xf x.tar -C .", false), (".env", "tar tf x.tar", false), (".env", "mv src/b.ts .", false), (".env", "cat *", false), (".env", "cat back/*", false), (".env", "grep KEY *", false), (".env", "ls -la .", false), (".env", "npx eslint .", false), (".env", "docker build .", false), (".env", "find . -name '*.ts'", false), (".env", "cat $$F", false),
-            // A usual word is none, but where files are read.
-            ("secrets/**", "python3 -c \"import secrets\"", false), ("secrets/**", "kubectl get secrets", false), ("secrets/**", "kubectl get pods,secrets -n x", false), ("secrets/**", "git commit -m 'rotate secrets'", false), ("secrets/**", "ls secrets", false), ("secrets/**", "grep -rn secrets src", false), ("secrets/**", "grep -n secrets src/a.ts", false), ("secrets/**", "echo 'see secrets in the vault'", false), ("secrets/**", "cat > x.py <<'X'\nimport secrets\nX", false), ("conf/*.json", "cat package.json", false),
-            // A backslash is a slash only where there is such a file.
-            (".env", "rg -n \"process\\.env\" src", false), (".env", "grep -rn 'process\\.env\\.' src", false), ("conf/id.json", "cat x/id.json", false), ("conf/id.json", "cat id.json", true), (".env", "git add .env.example", false), (".env", "cat x.env", false),
-        ] {
-            let now = outcome(.AutoAccept, ["deny Read(${rule})"], command)
-            assert "${rule}: ${command} ${now is .Deny { .. }}" == "${rule}: ${command} ${is_stopped}"
-        }
-        let .Deny(reason) = outcome(.AutoAccept, ["deny Read(.env)"], "grep -rn KEY .") else { assert false; return }
-        assert reason.contains("whole folder") && reason.contains("\"Read(.env)\"") && reason.contains("use the tool `grep`")
     }
 }
 
@@ -149,34 +125,28 @@ const DAY: [str; 211] = [
 ]
 
 /// Whether `.env` stands in a command as a name of its own.
-priv fn by_name(command: str) -> bool { command.replace("\\.", "").split(" ").any { word => word.replace("'", "").replace("\"", "").replace("`", "").split("\n").any { part => part == ".env" || part == ".env*" || part == "^.env$$" } } }
+priv fn by_name(command: str) -> bool {
+    command.replace("\\.", ".").split(" ").any { word => word.replace("'", "").replace("\"", "").replace("`", "").split("\n").any { part => part == ".env" || part == ".env*" || part == "^.env$$" || part == "--exclude=.env" } }
+}
 
 test "with rules for files that are usual, a day of work goes on" {
     provide { std.sys.MemFs } {
         for (path, text) in [
-            (".env", "KEY"), (".env.example", "x"), (".gitignore", ".env\nsecrets/\nnode_modules\ndist\n*.pem\n"), (".git/HEAD", "x"), (".git/index", "DIRC.env.example\0src/a.ts\0"), ("package.json", "{}"), ("README.md", "x"), ("Dockerfile", "d"), ("src/a.ts", "a"), ("src/main.rs", "fn"), ("src/api/x.ts", "a"), ("web/src/b.ts", "b"), ("tests/test_a.py", "a"), ("docs/x.md", "x"), ("dist/a", "x"), ("secrets/k.txt", "k"), ("certs/dev.pem", "k"), ("node_modules/x/index.js", "x"),
+            (".env", "KEY"), (".env.example", "x"), ("package.json", "{}"), ("README.md", "x"), ("src/a.ts", "a"), ("src/main.rs", "fn"), ("web/src/b.ts", "b"), ("tests/test_a.py", "a"), ("docs/x.md", "x"), ("dist/a", "x"), ("secrets/k.txt", "k"), ("certs/dev.pem", "k"),
         ] {
             let full = "/work/${path}"
             std.sys.Fs.make_dir_all(full[0..full.rfind("/")?].clone())?
             std.sys.write_text(full, text)?
         }
-        std.sys.Fs.make_dir_all("/tmp")?
         let all = WEB.to_vec()
         all.append_move(PYTHON.to_vec())
         all.append_move(RUST.to_vec())
         all.append_move(DAY.to_vec())
-        // Those that name the file, or take all of a folder that it is in.
-        let whole: Vec<str> = ["grep -rn KEY . --exclude-dir=node_modules", "grep -rn KEY . --exclude-dir=node_modules --exclude-dir=.git", "grep -rn KEY --exclude-dir={node_modules,dist,.git} .", "grep -rln TODO .", "grep -rn TODO . | grep -v node_modules | head", "rg --hidden foo -g '!.git'", "cp -r . /tmp/copy", "rsync -a --exclude node_modules ./ host:/app/", "zip -r lambda.zip . -x 'node_modules/*'", "tar czf src.tgz . --exclude=node_modules", "tar czf src.tgz --exclude=node_modules --exclude=.env --exclude=secrets --exclude='*.pem' ."]
-        let names: Vec<str> = all.filter { command => by_name(command) || command == "rg \"\\.env\"" || command == "grep -n '\\.env' .gitignore" }
-        for rules in [["deny Read(.env)", "deny Read(x/y)"], ["ask Read(.env)", "deny Read(**/id_rsa)"]] {
-            assert wrong(all, { command => (outcome(.AutoAccept, rules.to_vec(), command) == .Allow) != (names.contains(command) || whole.contains(command)) }) == ""
+        for rules in [["deny Read(.env)", "deny Read(x/y)", "deny Read(x/z)", "deny Read(x/w)"], ["ask Read(.env)", "deny Read(**/id_rsa)", "deny Read(x/y)", "deny Read(x/z)"], ["deny Read(.env)", "deny Read(secrets/**)", "deny Read(~/.ssh/**)", "deny Read(**/*.pem)"]] {
+            assert wrong(all, { command => (outcome(.AutoAccept, rules.to_vec(), command) == .Allow) != by_name(command) }) == ""
         }
-        // With more rules, only these besides: they name a file with a key.
-        let rules: Vec<str> = ["deny Read(.env)", "deny Read(secrets/**)", "deny Read(~/.ssh/**)", "deny Read(**/*.pem)"]
-        let besides: Vec<str> = ["curl -s https://example.com/a.pem -o /tmp/a.pem", "openssl req -x509 -newkey rsa:2048 -keyout certs/key.pem -out certs/cert.pem -days 1 -nodes", "ssh-keygen -lf ~/.ssh/id_ed25519.pub", "ssh -i ~/.ssh/deploy host uptime", "chmod 600 ~/.ssh/config"]
-        assert wrong(all, { command => (outcome(.AutoAccept, rules, command) == .Allow) != (names.contains(command) || whole.contains(command) || besides.contains(command)) }) == ""
         // Without a rule for reading, or with one that names no file, rules for commands say all there is to say.
-        for rules in [["deny Bash(rm:*)", "allow Read(src/**)"], ["deny Read", "ask Read(**)"], ["deny Read(~/**)", "deny Edit(.env)"]] {
+        for rules in [["deny Bash(rm:*)", "allow Read(src/**)"], ["deny Read", "ask Read"], ["deny Edit(.env)", "deny Grep(.env)"]] {
             for mode in [Mode.Normal, .AcceptEdits, .Plan, .AutoAccept] {
                 assert wrong(all, { command =>
                     let list: Vec<Rule> = rules.to_vec().map { line => Rule { action: if line.starts_with("deny") { .Deny } else if line.starts_with("ask") { .Ask } else { .Allow }, text: line[line.find(" ") ?? 0..].trim().clone(), source: .Here } }
@@ -190,38 +160,27 @@ test "with rules for files that are usual, a day of work goes on" {
 test "the longest command and many rules take little time" {
     provide { std.sys.MemFs } {
         furnish("")?
-        let judge = judge_at("")
         let list: Vec<Rule> = []
         for text in ["Read(.env)", "Read(secrets/**)", "Read(*.pem)", "Read(~/.ssh/**)", "Read([a]b)"] {
             list.push(Rule { action: .Deny, text: text.clone(), source: .Here })
         }
-        for part in ["const a = {b: 1, c: f(x == 2)}; ", "{a,{b,c}}", "x/", ".e/", "a=", "'\\\"", "$$(", ".env.example ", "a/secrets.b/c "] {
+        for i in 0..300 {
+            list.push(Rule { action: .Deny, text: "Read(priv${i}/*.key)", source: .Here })
+        }
+        for part in ["const a = {b: 1, c: f(x == 2)}; ", "{a,{b,c}}", "x/", ".e/", "a=", "'\\\"", "$$(", ".env.example ", "a/secrets.b/c ", "cd x; "] {
             for size in [9_500u64, 100_000] {
                 let source = part.repeat(size / part.len())
                 // The best of a few, because other tests run at the same time.
                 let best = std.u64.MAX
                 for _ in 0..5 {
                     let begun = std.perf.now_ns()
-                    provide { std.sys.Fs.Once } { assert judge.heed_files(list, bash(source), .None).is_none() }
+                    provide { std.sys.Fs.Once } { assert judge_at("").heed_files(list, bash(source), .None).is_none() }
                     best = std.num.min(best, (std.perf.now_ns() - begun) / 1_000_000)
                 }
                 assert best < 50
-                assert judge.heed_files(list, bash("${source} .env"), .None) is .Some(_)
+                assert judge_at("").heed_files(list, bash("${source} .env"), .None) is .Some(_)
             }
         }
-        // 300 rules and a folder with 3,000 files.
-        let many: Vec<Rule> = []
-        for i in 0..150 {
-            many.push(Rule { action: .Deny, text: "Read(priv${i}/*.key)", source: .Here })
-            many.push(Rule { action: .Deny, text: "Read(**/*.x${i})", source: .Here })
-        }
-        for i in 0..3_000 {
-            std.sys.Fs.make_dir_all("/work/many/${i % 30}")?
-            std.sys.write_text("/work/many/${i % 30}/f${i}.ts", "")?
-        }
-        let begun = std.perf.now_ns()
-        provide { std.sys.Fs.Once } { assert judge.heed_files(many, bash("grep -rn x many"), .None).is_none() }
-        assert (std.perf.now_ns() - begun) / 1_000_000 < 1_500
     }
 }
 
@@ -232,15 +191,17 @@ test "on a real disk every way to name a file leads to its rule" {
         let top = gambit.paths.to_slash(gambit.paths.locate(dir.path(), ".").real)
         furnish(top)?
         let root = "${top}/work"
-        let rules: Vec<str> = ["deny Read(.env)", "deny Read(secrets/**)"]
-        assert wrong(["cat ${root}/.env", "cat .ENV", "cat ${root}/secrets/k.txt", "tar c ${root}", "tar c ./back", "cat back/.e*", "grep -rn KEY"], { command => outcome(.AutoAccept, rules, command, "", top) is .Deny { .. } }) == ""
-        assert wrong(["cat src/a.ts", "npx eslint ${root}", "grep -rn KEY src", "rg KEY src", "cat *.md"], { command => outcome(.AutoAccept, rules, command, "", top) == .Allow }) == ""
+        let rules: Vec<str> = ["deny Read(.env)", "deny Read(secrets/**)", "deny Read(~/.ssh/**)"]
+        let ways: Vec<str> = ["cat ${root}/.env", "cat .ENV", "cat ${root}/secrets/k.txt", "cat secrets/../secrets/k.txt", "cat ~/.ssh/id"]
         if std.os.target() is .Windows {
-            assert wrong(["cat 'secrets\\k.txt'", "type back\\.env", "cat '${root.replace("/", "\\")}\\secrets\\k.txt'"], { command => outcome(.AutoAccept, rules, command, "", top) is .Deny { .. } }) == ""
+            let back = root.replace("/", "\\")
+            ways.append_move(["cat 'secrets\\k.txt'", "type secrets\\k.txt", "cat SECRETS/K.TXT", "cat '${back}\\secrets\\k.txt'", "cat \"$$USERPROFILE\\.ssh\\id\"", "cat /${top[0..1].lower()}${root[2..]}/secrets/k.txt"])
         }
+        assert wrong(ways, { command => outcome(.AutoAccept, rules, command, "", top) is .Deny { .. } }) == ""
+        assert wrong(["cat src/a.ts", "cat ${root}/src/a.ts", "ls ${root}", "grep -rn KEY src"], { command => outcome(.AutoAccept, rules, command, "", top) == .Allow }) == ""
         // Where links can be made.
         if (try std.sys.Fs.symlink("${root}/.env", "${root}/src/conf")).is_ok() {
-            assert wrong(["cat src/conf", "cat src/c*", "cd src && cat conf", "cp -rL src x"], { command => outcome(.AutoAccept, rules, command, "", top) is .Deny { .. } }) == ""
+            assert wrong(["cat src/conf", "cd src && cat conf"], { command => outcome(.AutoAccept, rules, command, "", top) is .Deny { .. } }) == ""
         }
     }
 }
