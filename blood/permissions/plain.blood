@@ -1,0 +1,254 @@
+/// What may run without a question, like the tools `read`, `grep` and `glob`: a command in which every letter
+/// is understood. Not a list of what is dangerous, which would never end, but a small grammar of what is
+/// harmless. Whatever it does not know asks, as it did before.
+///
+/// Words have only letters, digits and a few signs, or are quoted without anything that the shell would work
+/// out. They are joined by `|`, `&&` and `;`. Each program may have the options that are listed here, and its
+/// files have to be in the folder that was opened.
+namespace gambit.permissions
+
+/// A word, and whether the shell may make names of files of it.
+struct Plain {
+    text: str,
+    is_quoted: bool,
+    is_pattern: bool,
+}
+
+/// Options of a program. Letters that stand alone, those with a number behind them, those with a text, and
+/// long ones, which have a text behind `=`.
+struct Known {
+    program: str,
+    flags: str,
+    numbers: str = "",
+    texts: str = "",
+    long: str = "",
+}
+
+const KNOWN: [Known; 7] = [
+    Known { program: "cat", flags: "nbsAET" },
+    Known { program: "head", flags: "qv", numbers: "nc" },
+    Known { program: "tail", flags: "qv", numbers: "nc" },
+    Known { program: "wc", flags: "lwcmL" },
+    Known { program: "ls", flags: "aAlh1trSRdFpisgoGn" },
+    // Not `-R`, which follows links, nor `-f` and `-d`.
+    Known { program: "grep", flags: "nrilLcohHwxvEFsqa", numbers: "ABCm", texts: "e", long: "--include --exclude --exclude-dir" },
+    Known { program: "rg", flags: "nilcowvFSsNH", numbers: "ABCm", texts: "egt", long: "--glob --type" },
+]
+
+/// Takes a command apart, or `.None` when something in it is not plain.
+fn plain_commands(source: str) -> Option<Vec<Vec<Plain>>> {
+    let out: Vec<Vec<Plain>> = [[]]
+    let word = Plain { text: "", is_quoted: false, is_pattern: false }
+    let in_word = false
+    let i: u64 = 0
+    while i <= source.len() {
+        let c: u8 = if i < source.len() { source.byte(i) } else { ' ' }
+        let next: u8 = if i + 1 < source.len() { source.byte(i + 1) } else { 0 }
+        if c == ' ' || c == '|' || c == ';' || c == '&' {
+            if in_word {
+                out[out.len() - 1].push(word.clone())
+                word = Plain { text: "", is_quoted: false, is_pattern: false }
+                in_word = false
+            }
+            if c != ' ' {
+                if (c == '&') != (next == '&') || next == '|' || out[out.len() - 1].is_empty() {
+                    return .None
+                }
+                out.push([])
+                i += if c == '&' { 1 } else { 0 }
+            }
+            i += 1
+            continue
+        }
+        in_word = true
+        if c == '\'' || c == '"' {
+            let end = i + 1
+            while end < source.len() && source.byte(end) != c {
+                if source.byte(end) < 32 || (c == '"' && has_byte("$$`\\", source.byte(end))) {
+                    return .None
+                }
+                end += 1
+            }
+            if end >= source.len() {
+                return .None
+            }
+            word.text.push(source[i + 1..end])
+            word.is_quoted = true
+            i = end + 1
+            continue
+        }
+        if c == '*' || c == '?' {
+            word.is_pattern = true
+        } else if !is_letter(c) && !(c >= '0' && c <= '9') && !has_byte("_./:=,@%+-", c) {
+            return .None
+        }
+        word.text.push(source[i..i + 1])
+        i += 1
+    }
+    if out[out.len() - 1].is_empty() { .None } else { .Some(out) }
+}
+
+/// A count, such as `20`, `+5` or `-3`.
+fn is_count(word: Plain) -> bool {
+    let text = word.text
+    !word.is_pattern && is_number(if text.starts_with("+") || text.starts_with("-") { text[1..].clone() } else { text.clone() })
+}
+
+/// `12p`, `1,80p` or `5,$p`.
+fn prints_lines(word: Plain) -> bool {
+    let text = word.text
+    if word.is_pattern || !text.ends_with("p") {
+        return false
+    }
+    let lines: str = text[0..text.len() - 1].clone()
+    let ends = lines.split(",")
+    (ends.len() == 1 && is_number(ends[0])) || (ends.len() == 2 && is_number(ends[0]) && (is_number(ends[1]) || ends[1] == "$$"))
+}
+
+/// Where a command looks.
+struct Lookout {
+    /// The folder it runs in, and the one that was opened, both as they really are.
+    base: str,
+    root: str,
+}
+
+/// Whether a word names only what is in the folder that was opened.
+fn Lookout.holds(place: Lookout, word: Plain) -> bool needs { std.sys.Fs } {
+    let text = word.text
+    // `..` behind a link goes somewhere else than it reads, and Windows has more ways to write a name.
+    if text.is_empty() || text.contains("\\") || text.starts_with("//") || text.split("/").any({ part => part == ".." }) {
+        return false
+    }
+    if is_windows() && (text.contains("~") || (if text.len() > 2 && is_letter(text.byte(0)) && text.byte(2) == '/' { text[2..].clone() } else { text.clone() }).contains(":")) {
+        return false
+    }
+    let paths: Vec<str> = [shell_path(place.base, text)]
+    if word.is_pattern {
+        // Without a folder in front of it, the name of a file could become an option.
+        let first = std.num.min(text.find("*") ?? text.len(), text.find("?") ?? text.len())
+        if word.is_quoted || !text[0..first].contains("/") {
+            return false
+        }
+        paths = expand(place.base, text, true) ?? return false
+    }
+    paths.all { path => gambit.paths.contains(place.root, std.sys.Fs.resolve(path) ?? path) }
+}
+
+/// Whether each word behind a program is one that is known to be harmless.
+fn Known.allows(known: Known, args: Vec<Plain>, place: Lookout) -> bool needs { std.sys.Fs } {
+    let has_text = known.texts.is_empty()
+    let files: Vec<Plain> = []
+    let at: u64 = 0
+    while at < args.len() {
+        let word = args[at]
+        let text = word.text
+        at += 1
+        if !text.starts_with("-") {
+            files.push(word.clone())
+            continue
+        }
+        if text.starts_with("--") {
+            // What the shell makes of a pattern behind the `=` is the same option with another value.
+            let end = text.find("=") ?? return false
+            let name = text[0..end]
+            if !known.long.split(" ").any({ one => one == name }) || name.contains("*") || name.contains("?") || text[end..].contains("/") {
+                return false
+            }
+            continue
+        }
+        if text.len() > 1 && is_number(text[1..].clone()) && has_byte(known.numbers, 'n') {
+            continue
+        }
+        if text.len() == 1 || word.is_pattern {
+            return false
+        }
+        for i in 1..text.len() {
+            let c = text.byte(i)
+            if has_byte(known.flags, c) {
+                continue
+            }
+            let is_count_next = has_byte(known.numbers, c)
+            if !is_count_next && !has_byte(known.texts, c) {
+                return false
+            }
+            // The value is the rest of the word or the next one.
+            let value = Plain { text: text[i + 1..].clone(), ..word.clone() }
+            if value.text.is_empty() {
+                if at == args.len() {
+                    return false
+                }
+                value = args[at].clone()
+                at += 1
+            }
+            if value.is_pattern || (is_count_next && !is_count(value)) {
+                return false
+            }
+            has_text = has_text || c == 'e'
+            break
+        }
+    }
+    if !has_text {
+        // The first word is what to look for.
+        if files.is_empty() || files[0].is_pattern {
+            return false
+        }
+        files = files.slice(1, files.len())
+    }
+    files.all { file => place.holds(file) }
+}
+
+/// The folders of `find`, and then only what these say.
+fn find_looks(args: Vec<Plain>, place: Lookout) -> bool needs { std.sys.Fs } {
+    let at: u64 = 0
+    while at < args.len() && !args[at].text.starts_with("-") {
+        if !place.holds(args[at]) {
+            return false
+        }
+        at += 1
+    }
+    while at < args.len() {
+        if at + 1 == args.len() || args[at + 1].is_pattern {
+            return false
+        }
+        let value = args[at + 1]
+        let is_known = match args[at].text {
+            "-name" => true,
+            "-type" => value.text == "f" || value.text == "d",
+            "-maxdepth" => is_number(value.text),
+            _ => false,
+        }
+        if !is_known {
+            return false
+        }
+        at += 2
+    }
+    true
+}
+
+/// Whether a command surely does nothing but look at files in `root`, when it runs in `base`.
+fn surely_looks(command: str, base: str, root: str) -> bool needs { std.sys.Fs } {
+    let commands = plain_commands(command) ?? return false
+    let place = Lookout { base: std.sys.Fs.resolve(base) ?? base.clone(), root: std.sys.Fs.resolve(root) ?? root.clone() }
+    if !gambit.paths.contains(place.root, place.base) {
+        return false
+    }
+    commands.all { words =>
+        let program = words[0]
+        let args = words.slice(1, words.len())
+        if program.is_quoted || program.is_pattern {
+            false
+        } else if program.text == "echo" {
+            args.all { word => !word.is_pattern }
+        } else if program.text == "find" {
+            find_looks(args, place)
+        } else if program.text == "sed" {
+            args.len() > 1 && args[0].text == "-n" && prints_lines(args[1]) && args.slice(2, args.len()).all({ word => !word.text.starts_with("-") && place.holds(word) })
+        } else {
+            let allowed = false
+            for known in KNOWN {
+                allowed = allowed || (known.program == program.text && known.allows(args, place))
+            }
+            allowed
+        }
+    }
+}
