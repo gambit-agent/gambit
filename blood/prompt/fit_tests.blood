@@ -66,3 +66,49 @@ test "who cannot save memories is not told to, and still reads those there are" 
     }
     assert fit("${policy}\n\n${saved}", ["read"]) == saved && fit(policy, ["read"]) == ""
 }
+
+/// Whether every sentence of `said` is in the instructions, so that nothing new is told.
+priv fn says_nothing_new(said: str) -> bool {
+    for line in said.lines() {
+        for sentence in line.split(". ") {
+            if !BUILTIN.contains(sentence) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+test "what a run without a user leaves out is in the instructions" {
+    for mode in MODES {
+        for (start, begin, after) in unseen(Unattended { mode: if mode == "Auto" { "Plan" } else { "Auto" } }) {
+            let lines = BUILTIN.lines().filter { line => line.starts_with(start) }
+            let (gap, gap_end) = gap_in(lines[0], [(start.clone(), begin.clone(), after.clone())])
+            assert lines.len() == 1 && gap_end > gap && (gap == 0) == begin.is_empty()
+        }
+    }
+}
+
+test "a run without a user is not told how to work with one" {
+    let own = BUILTIN.trim()
+    let tools = every_tool()
+    let alone = Unattended { mode: "Normal" }
+    let said = fit("${own}${DOC_SEPARATOR}- **Tables** of the project\n\nYou work asynchronously.", tools, .Some(alone.clone()))
+    assert said.ends_with("${DOC_SEPARATOR}- **Tables** of the project\n\nYou work asynchronously.")
+    let instructions = said.split(DOC_SEPARATOR)[0].clone()
+    assert says_nothing_new(instructions) && !instructions.contains("\n\n\n") && own.len() - instructions.len() > 2_000
+    for gone in ["## Tool preambles", "checking how submit", "You work asynchronously", "a new message as its own job", "things are going", "real grids", "sandbox", "after `!`", "- **Auto**", "- **Accept edits**", "- **Plan**", "can change during a turn"] {
+        assert own.contains(gone) && !instructions.contains(gone)
+    }
+    // These hold whoever is there.
+    for kept in [
+        "- Start work that takes long in the background", "- If you were waiting for something", "what is still running. Call jobs by their name",
+        "run on the user's machine with their account. The user picks a permission mode", "- **Normal**: edits", "use it without mentioning it.\n", "instead of editing the files", "nobody can answer, so a call that would ask is denied",
+        "## Working style", "- **Tone**",
+    ] {
+        assert instructions.contains(kept)
+    }
+    // What somebody sees is asked for.
+    let seen = fit(own, tools, .Some(Unattended { has_sandbox: true, shows_reasons: true, ..alone }))
+    assert seen.contains("## Tool preambles") && seen.contains("`unsandboxed: true`") && !seen.contains("You work asynchronously")
+}

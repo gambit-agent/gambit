@@ -1,6 +1,60 @@
-/// The built-in instructions for someone who does not have every tool. A model that reads about a
-/// tool believes that it has it, and an agent sends what it was told with every request.
+/// The built-in instructions for someone who does not have every tool, or whom nobody watches. A model
+/// that reads about a tool believes that it has it, and an agent sends what it was told with every request.
 namespace gambit.prompt
+
+/// A run that gets one prompt and ends with it, such as `gambit -p`: nobody writes to it or changes its
+/// mode meanwhile. Says what of it somebody sees.
+@derive(std.Eq, std.Show)
+pub struct Unattended {
+    /// The permission mode, by its name in the instructions.
+    pub mode: str,
+    /// Commands are confined, so the rules for that count.
+    pub has_sandbox: bool = false,
+    /// What the model writes before a call is shown.
+    pub shows_reasons: bool = false,
+    /// A program is given the calls, and could draw the todo list from them.
+    pub shows_calls: bool = false,
+}
+
+/// The lines with the permission modes start like this.
+const MODES: [str; 4] = ["Auto", "Accept edits", "Normal", "Plan"]
+
+/// What of a line makes no sense without someone at the screen: how the line starts, where that part of
+/// it begins, and what comes after it. Empty for the whole line, and for its end. A heading goes with
+/// all that is under it.
+fn unseen(run: Unattended) -> Vec<(str, str, str)> {
+    let out: Vec<(str, str, str)> = [
+        ("You work asynchronously.", "", ""),
+        ("- Treat a new message as its own job", "", ""),
+        ("- When a result arrives, tell the user", " When they ask how things are going", " Call jobs by their name"),
+        ("- **Tables**", "", ""),
+        ("The `<turn_context>` at the end", " The mode can change during a turn.", ""),
+    ]
+    if !run.has_sandbox {
+        out.push(("Commands run on the user's machine", " If the user turned on the command sandbox", " The user picks a permission mode"))
+    }
+    if !run.shows_reasons {
+        out.push(("## Tool preambles", "", ""))
+    }
+    for mode in MODES {
+        if mode != run.mode {
+            out.push(("- **${mode}**", "", ""))
+        }
+    }
+    out
+}
+
+/// The part of `line` that goes, from where to where. All of it for a whole line.
+fn gap_in(line: str, cuts: Vec<(str, str, str)>) -> (u64, u64) {
+    for (start, begin, after) in cuts {
+        if line.starts_with(start) {
+            let at = line.find(begin) ?? return (0, 0)
+            let end = if after.is_empty() { line.len() } else { line.find_from(after, at) ?? return (0, 0) }
+            return (at, end)
+        }
+    }
+    (0, 0)
+}
 
 /// Parts that are only about certain tools, by how their first line starts, with the names of the tools.
 /// One is left out when none of them is there. `mcp__` stands for any tool of a server.
@@ -79,19 +133,19 @@ fn needless_policy(text: str, tools: Vec<str>) -> (u64, u64) {
     if text[0..at].ends_with("\n\n") { (at - 2, end) } else { (at, std.num.min(end + 2, text.len())) }
 }
 
-/// `text` without what Gambit says in it about tools that are not among `tools`. What the workspace
-/// added stays as it is, and so do instructions of its own.
-pub fn fit(text: str, tools: Vec<str>) -> str {
+/// `text` without what Gambit says in it about tools that are not among `tools`, and without what makes
+/// no sense in the run `alone`. What the workspace added stays as it is, and so do instructions of its own.
+pub fn fit(text: str, tools: Vec<str>, alone: Option<Unattended> = .None) -> str {
     let own = BUILTIN.trim()
     let has_own = text.starts_with(own)
-    let (from, head): (u64, str) = if has_own { (own.len(), fit_own(own, tools)) } else { (0, "") }
+    let (from, head): (u64, str) = if has_own { (own.len(), fit_own(own, tools, if alone is .Some(run) { unseen(run) } else { [] })) } else { (0, "") }
     let (at, end) = needless_policy(text, tools)
     "${head}${text[from..at]}${text[end..]}"
 }
 
 /// The same for the built-in instructions. A thousand agents can begin at once, so this looks at every
 /// line only once.
-fn fit_own(own: str, tools: Vec<str>) -> str {
+fn fit_own(own: str, tools: Vec<str>, cuts: Vec<(str, str, str)>) -> str {
     let gone = unwanted(tools)
     let out = ""
     // It gets no longer than what it is made of. A text that grows line by line is copied again and
@@ -105,8 +159,9 @@ fn fit_own(own: str, tools: Vec<str>) -> str {
         at = end + 1
         let is_section = line.starts_with("## ")
         let is_part = line.starts_with("**") && line.ends_with("**")
-        // All that can be left out starts with one of these.
-        let is_wanted = !((is_section || is_part || line.starts_with("- ")) && (gone.any({ start => line.starts_with(start) }) || is_about_others(line, tools)))
+        let (gap, gap_end) = gap_in(line, cuts)
+        // All that is about tools starts with one of these.
+        let is_wanted = (line.is_empty() || gap_end - gap < line.len()) && !((is_section || is_part || line.starts_with("- ")) && (gone.any({ start => line.starts_with(start) }) || is_about_others(line, tools)))
         if is_section {
             in_section = is_wanted
             in_part = true
@@ -117,7 +172,8 @@ fn fit_own(own: str, tools: Vec<str>) -> str {
             continue
         }
         was_empty = line.is_empty()
-        out.push(line)
+        out.push(line[0..gap])
+        out.push(line[gap_end..])
         out.push("\n")
     }
     out.trim().clone()

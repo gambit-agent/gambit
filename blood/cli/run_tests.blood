@@ -362,3 +362,57 @@ test "a run says how many requests it made and how much came from the cache" {
         assert used.field("input_tokens")?.as_u64()? == 2_000 && used.field("cache_read_input_tokens")?.as_u64()? == 1_800
     }
 }
+
+priv fn system_in(question: std.json.Value) -> str {
+    let messages = question.get_view("messages") ?? return ""
+    let first = messages.at_view(0) ?? return ""
+    text_in(first.to_owned(), "content")
+}
+
+/// The names of the tools in a request.
+priv fn tools_in(question: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    if question.get_view("tools") is .Some(tools) {
+        for i in 0..tools.len() {
+            if tools.at_view(i) is .Some(tool) && tool.get_view("function") is .Some(about) {
+                out.push(text_in(about.to_owned(), "name"))
+            }
+        }
+    }
+    out
+}
+
+test "every request of a run begins like the one before it, and has nothing for someone who watches" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, std.sys.ProcSys, std.tasks.PoolTasks, http.DnsLookup, crypto.Unaudited, tls.Unaudited, http.tls.Live, http.Client.Reactor(gambit.providers.client_config()), gambit.session.AgentFiles } {
+        let answers = read_and_answer()
+        answers.append_move(read_and_answer())
+        answers.append_move(read_and_answer())
+        let asked = record([
+            ["-p", "look", "--model", "m", "--output-format", "json"],
+            ["-p", "again", "-c", "--model", "m", "--output-format", "json"],
+            ["-p", "look", "--model", "m", "--output-format", "stream-json", "--verbose"],
+        ], answers)?.questions
+        assert asked.len() == 6
+        // What the provider has cached is used again, also by a later run of the conversation.
+        let sent: Vec<str> = []
+        for question in asked.slice(0, 4) {
+            let messages = (question.get_view("messages") ?? question).encode()
+            let all = "${(question.get_view("tools") ?? question).encode()}${messages[0..messages.len() - 1]}"
+            assert sent.is_empty() || all.starts_with(sent[sent.len() - 1])
+            sent.push(all)
+        }
+        let (system, tools) = (system_in(asked[0]), tools_in(asked[0]))
+        assert system.contains("- `bash` — ") && !system.contains("updateTodos") && !system.contains("## Tool preambles") && !system.contains("You work asynchronously")
+        assert tools.contains("bash") && tools.contains("runAgents") && tools.contains("writeMemory") && !tools.contains("updateTodos")
+        for line in system.lines() {
+            // Each tool it is told about is there.
+            if line.starts_with("- `") && line.contains(" — ") {
+                assert text_in(asked[0], "tools").contains(line.split("`")[1])
+            }
+        }
+        // It is sent with every step, so it must not grow unnoticed.
+        assert text_in(asked[0], "tools").len() + system.len() < 36_500
+        // A program that gets the calls can show the list.
+        assert tools_in(asked[4]).contains("updateTodos") && system_in(asked[4]).contains("**Todo list**")
+    }
+}
