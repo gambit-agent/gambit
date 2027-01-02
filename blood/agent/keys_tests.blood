@@ -118,6 +118,25 @@ test "a mark that is typed into a terminal in two pieces is refused" {
     }
 }
 
+test "a command that reads the .env files of all folders gets marks, in the first call and after a checkout" {
+    provide { Outside.Nothing, std.sys.Host, Frontend.Free } {
+        let dir = std.r#test.TempDir.with_prefix("gambit-deep-keys")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = gambit.paths.to_slash(std.sys.Fs.resolve(dir.path())?)
+        for name in ["web", "api"] {
+            std.sys.Fs.make_dir_all("${root}/apps/${name}")?
+            std.sys.write_text("${root}/apps/${name}/.env", "S_TOKEN=${name}-9x8y-1a2b3c\n")?
+        }
+        let cfg = AgentConfig { workspace: gambit.tools.Workspace { bash: gambit.paths.bash_program(), ..keyed(root).workspace.clone() }, ..keyed(root) }
+        let (results, _) = played(cfg, [
+            ("bash", text_args([("command", "cat apps/*/.env; grep -rh TOKEN apps; for d in apps/web; do cat $$d/.env; done")])),
+            ("bash", text_args([("command", "sleep 0.3; mkdir -p new/deep; echo S_TOKEN=new-9x8y-1a2b3c > new/deep/.env; cat new/*/.env")])),
+        ])
+        assert results[0].split("S_TOKEN=[hidden: S_TOKEN]").len() == 6 && results[1].contains("S_TOKEN=[hidden: S_TOKEN]")
+        assert !std.text.join(results, "").contains("9x8y")
+    }
+}
+
 test "a script gets marks, and its calls obey the same rules" {
     provide { Outside.Nothing, std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Capture, Frontend.Free, Model.Lua } {
         std.sys.Fs.make_dir_all("/w")?

@@ -444,6 +444,8 @@ fn clear_call(cfg: AgentConfig, board: Option<Board>, active: Vec<gambit.tools.A
     if Frontend.stopped() {
         return .Err((plain_result(CANCELLED_RESULT, false), .Cancelled))
     }
+    // Before the first tool runs, if the search beside the start is not done yet.
+    cfg.workspace.vault.search()
     let call = asked.clone()
     // A side conversation may not use this tool at all, so neither hooks nor the user hear of it.
     if cfg.side && !is_side_tool(call.function.name) {
@@ -492,12 +494,25 @@ fn clear_call(cfg: AgentConfig, board: Option<Board>, active: Vec<gambit.tools.A
     .Ok(ClearedCall { call, about, notes: before.context.clone(), picture })
 }
 
+/// Whether a call can have brought new files into the project, such as a checkout with `.env` files.
+fn changes_files(call: gambit.providers.ToolCall) -> bool {
+    let facts = gambit.tools.call_facts(call.function.name, call.function.arguments)
+    match facts.tool {
+        "bash" => !gambit.permissions.is_read_only(facts.command),
+        "read" | "glob" | "grep" | "viewImage" | "write" | "edit" | "patchFile" | "webFetch" | "webSearch" => false,
+        _ => true,
+    }
+}
+
 /// Runs the hooks after a call, and adds what they and those before had to say. Also tells whether
 /// they put something else in the place of the result. `room` is what a command may put into the
 /// conversation, and 0 for a script, which gets all of it. Nobody gets a key that is in the result,
 /// neither the hooks nor whoever asked, and none that a hook adds.
 fn close_call(cfg: AgentConfig, ready: ClearedCall, move result: gambit.tools.ToolResult, room: u64 = 0) -> (gambit.tools.ToolResult, ToolStatus, bool) needs { Frontend, Outside, std.sys.Fs, std.sys.Process, std.sys.Random } {
     let vault = cfg.workspace.vault
+    if changes_files(ready.call) {
+        vault.search(true)
+    }
     result.text = vault.hide(std.mem.take(mut result.text))
     if result.answer is .Some(list) {
         result.answer = .Some(vault.hide_latest(list.clone()))

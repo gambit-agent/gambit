@@ -90,6 +90,32 @@ test "signing in waits for the user, and a login is renewed" {
     }
 }
 
+test "a renewed login is used at once, and hidden from then on like the one before" {
+    provide { crypto.Unaudited, http.DnsLookup, std.sys.Host, tls.Unaudited, http.tls.Live, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("gambit-renew")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path().clone()
+        let (old, renewal) = ("old-1a2b3c4d5e6f", "r1-9z8y7x6w5v4u")
+        let fresh = token("{\"https://api.openai.com/auth\":{\"chatgpt_account_id\":\"acc\"},\"exp\":99999999999}")
+        std.sys.write_text("${root}/config.json", "{\"providers\":{\"chatgpt\":{\"accessToken\":\"${old}\",\"refreshToken\":\"${renewal}\",\"expiresAt\":1,\"accountId\":\"acc\"}}}")?
+        let mine = Keys { data_dir: root.clone(), home: root.clone(), vault: gambit.secrets.Vault.open([], [gambit.secrets.Place { path: "${root}/config.json", kind: .Json }]) }
+        // A moment ago somebody has looked for keys. The new one has to be known all the same.
+        mine.vault.look()
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let issuer = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}"
+        let (access, asked) = scope {
+            let server = fork { serve(listener, [("200 OK", "{\"access_token\":\"${fresh}\",\"refresh_token\":\"r2-0a9b8c7d6e5f\",\"expires_in\":3600}")]) }
+            let access = try mine.chatgpt_access(issuer)
+            mine.vault.look(0)
+            (access, std.tasks.Task.join_ok(move server))
+        }
+        assert access?.key == fresh && asked.len() == 1 && asked[0].contains(renewal)
+        assert !mine.vault.hide_latest("${old} ${renewal} ${fresh} r2-0a9b8c7d6e5f").contains("a9b8") && mine.vault.hide_latest(fresh.clone()) == "[hidden: chatgpt accessToken]"
+        assert mine.vault.hide_latest(old.clone()) == "[hidden: chatgpt accessToken]"
+    }
+}
+
 test "the login of codex is read from its own file" {
     provide { std.sys.Host, http.DnsLookup, tls.Unaudited, http.tls.Live } {
         let dir = std.r#test.TempDir.with_prefix("gambit-codex")?
