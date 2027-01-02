@@ -232,3 +232,87 @@ test "tools that are only named at first are given, by useTool and by their own 
         }
     }
 }
+
+/// A run with `--allowed-tools`.
+priv fn limited_to(entries: str) -> AgentConfig {
+    let cfg = AgentConfig { tools: .Some(gambit.permissions.listed_tools(entries.split(","))), ..lead() }
+    cfg.let_follow()
+    cfg
+}
+
+test "what starts work in the background brings what follows it, and nothing else does" {
+    let tasks = ["readTaskOutput", "listTasks", "getTaskStatus", "waitForTasks", "cancelTask"]
+    let team = ["sendMessage", "teamTasks", "messageTeam"]
+    for (entries, more) in [("Bash", tasks.to_vec()), ("Bash(git log:*)", tasks.to_vec()), ("Read", []), ("Skill,Edit,Write,WebFetch,mcp__docs", [])] {
+        let cfg = limited_to(entries)
+        assert cfg.along == more && cfg.has_tool("waitForTasks") == (more.len() > 0) && !cfg.has_tool("teamTasks") && !cfg.has_tool("sendMessage")
+    }
+    let agents = limited_to("Agent")
+    assert agents.along.len() == 8 && tasks.to_vec().all({ tool => agents.along.contains(tool) }) && team.to_vec().all({ tool => agents.along.contains(tool) })
+    for name in ["bash", "writeStdin", "workflow", "schedule", "runScript", "write"] {
+        assert !agents.has_tool(name)
+    }
+    // What the user has named is theirs, without a limit to this run.
+    assert !limited_to("Bash,waitForTasks").along.contains("waitForTasks") && limited_to("Bash,waitForTasks").along.contains("cancelTask")
+    let free = lead()
+    free.let_follow()
+    assert free.tools.is_none() && free.along.is_empty()
+}
+
+test "a limited run follows only work that it has started" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Capture, Frontend.Print } {
+        let ran = with_board({ board =>
+            let run = AgentConfig { data_dir: "/data", ..limited_to("Bash,Agent") }
+            for (id, starter) in [("mine", ""), ("below", "mine"), ("old", ""), ("under-old", "old")] {
+                board.add(task(id, starter, true), work("", 0))
+            }
+            board.add(Task { session: "other", ..task("foreign", "", true) }, work("", 0))
+            board.state.with { mut state => state.earlier.append_move(["old", "under-old"]) }
+            for id in ["old", " old ", "foreign", "nobody", "under-old"] {
+                for (tool, arguments) in [
+                    ("waitForTasks", "{\"taskIds\":[\"mine\",\"${id}\"],\"timeoutMs\":1}"), ("readTaskOutput", "{\"taskId\":\"${id}\"}"), ("getTaskStatus", "{\"taskId\":\"${id}\"}"),
+                    ("cancelTask", "{\"taskId\":\"${id}\"}"), ("sendMessage", "{\"taskId\":\"${id}\",\"message\":\"x\",\"background\":true}"),
+                ] {
+                    assert use_tool(run, board, tool, arguments).contains("is no task that this run started")
+                }
+            }
+            assert !seen(board, "old").status.is_over() && !seen(board, "foreign").status.is_over()
+            let listed = use_tool(run, board, "listTasks", "{}")
+            assert listed.contains("\"mine\"") && listed.contains("\"below\"") && !listed.contains("old\"") && !listed.contains("foreign")
+            assert use_tool(run, board, "waitForTasks", "{\"taskIds\":[\"mine\"],\"timeoutMs\":1}").starts_with("The time is up") && use_tool(run, board, "readTaskOutput", "{\"taskId\":\"below\"}").starts_with("(no output yet")
+            // An agent of the run has what is below it, and not what others have started.
+            let agent = AgentConfig { me: "mine", ..run.clone() }
+            assert use_tool(agent, board, "getTaskStatus", "{\"taskId\":\"below\"}").contains("below") && use_tool(agent, board, "cancelTask", "{\"taskId\":\"mine\"}").contains("is no task that you started")
+            assert !use_tool(agent, board, "listTasks", "{}").contains("\"mine\"")
+            // Without a list nothing has changed, and a name the user has given reaches all of the conversation.
+            assert use_tool(lead(), board, "getTaskStatus", "{\"taskId\":\"old\"}").contains("old") && use_tool(lead(), board, "listTasks", "{}").contains("under-old")
+            assert use_tool(limited_to("Bash,getTaskStatus"), board, "getTaskStatus", "{\"taskId\":\"old\"}").contains("\"id\"")
+            assert use_tool(run, board, "cancelTask", "{\"taskId\":\"mine\"}").starts_with("Cancelled")
+            // The team of an earlier run is in a file.
+            gambit.files.save(team_file("/data", "s"), "{}") ?? ()
+            for action in ["resume", "results"] {
+                assert use_tool(run, board, "teamTasks", "{\"action\":\"${action}\",\"id\":1}") == "ERROR This run has started no team."
+            }
+            assert use_tool(run, board, "teamTasks", "{\"action\":\"list\"}") == "There is no team at work."
+        })
+        assert ran
+    }
+}
+
+test "what an earlier run has started is known after a restart" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Capture, Frontend.Print } {
+        let base = AgentConfig { data_dir: "/data", ends_with_turn: true, ..lead() }
+        let first = with_board({ board =>
+            board.add(task("a", "", true), Work.Agent(AgentWork { role: gambit.roles.built_in()[3].clone(), prompt: "p", isolated: false, config: base.clone() }))
+            board.finish(1, .Completed, "secret", "", 1)
+            board.save(1)
+        })
+        let second = with_board({ board =>
+            board.restore(base, saved_tasks("/data", "s"))
+            assert use_tool(base, board, "readTaskOutput", "{\"taskId\":\"a\"}") == "secret"
+            let run = AgentConfig { data_dir: "/data", ends_with_turn: true, ..limited_to("Agent") }
+            assert use_tool(run, board, "readTaskOutput", "{\"taskId\":\"a\"}").contains("is no task that this run started") && use_tool(run, board, "listTasks", "{}") == "[]"
+        })
+        assert first && second
+    }
+}

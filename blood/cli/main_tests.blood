@@ -281,3 +281,32 @@ test "/context is told the window of the model, and nothing else asks for it" {
         assert other.window == 24_000 && other.reach("custom:coder", other.window, other.window_most).window == 24_000
     }
 }
+
+test "--allowed-tools lets a run wait for what it starts, and says as before what it does not list" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Capture, Silent, std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", "/home/u")])?) } {
+        let judge = gambit.permissions.Judge { store: gambit.permissions.RuleStore { data_dir: "/data", project: "/w", trusted: false }, root: "/w", home: .None }
+        let session = gambit.session.Session { id: "s", data_dir: "/data", project: "/w" }
+        let cases: Vec<(str, bool, bool, gambit.agent.AgentConfig)> = []
+        for (list, waits, talks) in [("Bash", true, false), ("Bash(git log:*)", true, false), ("Agent", true, true), ("Read", false, false), ("Skill,mcp__docs", false, false)] {
+            let agent = gambit.agent.AgentConfig { workspace: gambit.tools.Workspace { root: "/w" }, model: "m" }
+            parse(["-p", "x", "--allowed-tools", list.clone()])?.leave_tools(mut agent)
+            cases.push((list.clone(), waits, talks, agent))
+        }
+        let slot = std.sync.Mutex.new(gambit.guardian.State.new(false, .None))
+        let review = gambit.guardian.Watch { state: slot }
+        for (list, waits, talks, agent) in cases {
+            let settings = RunSettings { format: .Text, verbose: false, partial: false, mode: .AutoAccept, allowed: list.split(","), along: agent.along.clone(), workspace: agent.workspace.clone() }
+            provide { Headless(settings, judge, session, review, .None) } {
+                for (tool, runs) in [("waitForTasks", waits), ("readTaskOutput", waits), ("cancelTask", waits), ("listTasks", waits), ("getTaskStatus", waits), ("teamTasks", talks), ("messageTeam", talks), ("sendMessage", talks), ("write", false), ("workflow", false), ("runScript", false)] {
+                    let call = gambit.providers.ToolCall { id: "1", kind: "function", function: gambit.providers.FunctionCall { name: tool.clone(), arguments: "{}" } }
+                    let said = gambit.agent.Frontend.authorize(call, agent.bounds, gambit.permissions.Advice {})
+                    assert (said is .Allow) == runs && agent.has_tool(tool) == runs
+                    if said is .Deny(why) {
+                        assert why.starts_with("${tool} is not permitted here: --allowed-tools limits this run to ${std.text.join(list.split(","), ", ")}.")
+                    }
+                }
+            }
+        }
+        let _ = std.sync.Mutex.into_inner(move slot)
+    }
+}
