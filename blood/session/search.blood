@@ -66,6 +66,47 @@ struct Seen {
     records: Vec<str>,
 }
 
+/// What Claude Code writes around what is not from the user, in messages of theirs: commands of the shell and
+/// what they printed, news of background work, and notes for the model.
+const FOREIGN_TAGS: [str; 9] = [
+    "<bash-input>", "<bash-stdout>", "<bash-stderr>", "<bash-exit-code>", "<local-command-stdout>", "<local-command-stderr>",
+    "<local-command-caveat>", "<task-notification>", "<system-reminder>",
+]
+
+/// What may be found of something the user sent. Of an imported message with something foreign in it nothing
+/// is: where that ends is not worth guessing.
+fn typed_part(text: str, is_imported: bool) -> str {
+    if is_imported {
+        for tag in FOREIGN_TAGS {
+            if text.contains(tag) {
+                return ""
+            }
+        }
+    }
+    // What is attached to a message comes after it.
+    gambit.mentions.typed_text(text)
+}
+
+/// What may be found of something Gambit said.
+fn answer_part(text: str) -> str {
+    // Until July 2026 thinking was saved in front of an answer, or without one, with nothing to tell where it
+    // ends. The model and the screen get all of it. Here such an answer is missed rather than thinking shown.
+    if text.starts_with("Reasoning:\n") { "" } else { text.clone() }
+}
+
+/// What may be found of a report.
+fn report_part(text: str) -> str {
+    // The result of a command is its output. A workflow or a loop can also hand on what a tool gave back.
+    if text.starts_with("Background ") && !text.starts_with("Background agent \"") && !text.starts_with("Background review \"") {
+        return ""
+    }
+    // Other work that goes on is named at the end, a command by all of its text.
+    let end = text.find("\n\nStill working: \"") ?? text.len()
+    text[0..end].clone()
+}
+
+fn has_context(record: Record) -> bool { if record.metadata is .Some(data) { data.turnContext.is_some() } else { false } }
+
 /// Who said this record, when it is something a search may find.
 fn speaker_of(record: Record, before: Option<view Record>) -> Option<Speaker> {
     if (record.hidden ?? false) || is_local(record) || record.content.trim().is_empty() {
@@ -76,13 +117,12 @@ fn speaker_of(record: Record, before: Option<view Record>) -> Option<Speaker> {
         "assistant" => {
             // What a command of the user printed is saved as if Gambit had said it. A prompt that only begins
             // like a command has been saved with what the model was told beside it.
-            let is_output = if before is .Some(asked) { asked.role == "user" && asked.metadata.is_none() && asked.content.starts_with("!") } else { false }
+            let is_output = if before is .Some(asked) { asked.role == "user" && !has_context(asked) && asked.content.starts_with("!") } else { false }
             if is_output { .None } else { .Some(.Gambit) }
         }
         "system" => {
             let is_report = if record.metadata is .Some(data) { data.runtimeNotice ?? false } else { false }
-            // The result of a command is its output.
-            if is_report && !record.content.starts_with("Background command \"") { .Some(.Agent) } else { .None }
+            if is_report { .Some(.Agent) } else { .None }
         }
         _ => .None,
     }
@@ -186,6 +226,7 @@ struct SpokenData {
     reasoningText: Option<str> = .None,
     localOutput: Option<bool> = .None,
     runtimeNotice: Option<bool> = .None,
+    turnContext: Option<str> = .None,
 }
 
 /// The same records as `read_records`, with no more than is in `Spoken`, and nothing of what tools did.
@@ -199,7 +240,7 @@ fn read_spoken(path: str) -> Vec<Record> needs { std.sys.Fs } fails { std.sys.Io
         if kind == "turn" || role.is_empty() {
             continue
         }
-        let data: Option<Metadata> = if metadata is .Some(more) { .Some(Metadata { reasoningText: more.reasoningText.clone(), localOutput: more.localOutput, runtimeNotice: more.runtimeNotice }) } else { .None }
+        let data: Option<Metadata> = if metadata is .Some(more) { .Some(Metadata { reasoningText: more.reasoningText.clone(), localOutput: more.localOutput, runtimeNotice: more.runtimeNotice, turnContext: more.turnContext.clone() }) } else { .None }
         out.push(Record { kind, id, role, content, timestamp, hidden, metadata: data })
     }
     out
@@ -222,15 +263,19 @@ fn look_in(place: str, id: str, project: str, unassigned: bool, words: [str]) ->
     for back in 1..=records.len() {
         let i = records.len() - back
         let .Some(by) = speaker_of(records[i], if i > 0 { records.get_view(i - 1) } else { .None }) else { continue }
-        // What is attached to a message comes after it.
-        let text = if by is .User { gambit.mentions.typed_text(records[i].content) } else { std.mem.take(mut records[i].content) }
+        let text = match by {
+            .User => typed_part(records[i].content, !summary.imported.is_empty()),
+            .Gambit => answer_part(records[i].content),
+            _ => report_part(records[i].content),
+        }
         let .Some(places) = places_in(text, words) else { continue }
         found.push(records[i].id.clone())
         if passages.len() < MAX_PASSAGES {
             passages.push(passage_of(records[i].id, by, records[i].timestamp, text, places, words))
         }
     }
-    if passages.len() < MAX_PASSAGES && places_in(summary.title, words) is .Some(places) {
+    // It can be the beginning of such a message.
+    if passages.len() < MAX_PASSAGES && places_in(typed_part(summary.title, !summary.imported.is_empty()), words) is .Some(places) {
         passages.push(passage_of("", .Title, summary.updated, summary.title, places, words))
     }
     if passages.is_empty() && found.is_empty() { .None } else { .Some(Seen { found: Found { summary, passages }, records: found }) }

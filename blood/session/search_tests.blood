@@ -52,6 +52,50 @@ test "only what people and agents said is found, and the title" {
     }
 }
 
+test "a report is found without the names of other work, which are whole commands" {
+    provide { Machine, std.tasks.PoolTasks } {
+        let notice = ",\"metadata\":{\"runtimeNotice\":true}"
+        let text = ""
+        text.push(line_of("1", "system", "Background agent \"look\" finished (task a).\n\nIts result:\n\nIt is an apricot.\n\nStill working: \"curl -H token:cherry x\n\nStill working: \" (task b), \"make damson\" (task c)", notice))
+        text.push(line_of("2", "system", "Background workflow \"w\" finished (task d).\n\nIts result:\n\nelderberry", notice))
+        text.push(line_of("3", "system", "Background agent \"look\" failed: no fig (task e).\n\nStill working: \"echo grape\" (task f)", notice))
+        text.push(line_of("4", "system", "The team \"lime\" has finished.", notice))
+        save("a", MINE, text)?
+        for word in ["apricot", "fig", "lime"] {
+            assert find(word).len() == 1
+        }
+        for word in ["cherry", "damson", "elderberry", "grape", "Still working"] {
+            assert find(word).is_empty()
+        }
+    }
+}
+
+test "old thinking without a mark is not found" {
+    provide { Machine, std.tasks.PoolTasks } {
+        save("a", MINE, "${line_of("1", "assistant", "Reasoning:\nmaybe an apricot\n\nor a banana\n\nIt is a cherry.")}${line_of("2", "assistant", "Reasoning:\nonly damson\n\nand elderberry")}${line_of("3", "assistant", "My Reasoning:\na fig")}")?
+        for word in ["apricot", "banana", "damson", "elderberry", "Reasoning: cherry"] {
+            assert find(word).is_empty()
+        }
+        assert hits("fig") == ["a: a fig"]
+    }
+}
+
+test "what a shell printed in an imported chat is not found" {
+    provide { Machine, std.tasks.PoolTasks } {
+        let text = line_of("0", "user", "A question about the kiwi")
+        for tag in ["bash-input", "bash-stdout", "bash-stderr", "bash-exit-code", "local-command-stdout", "local-command-stderr", "local-command-caveat", "task-notification", "system-reminder"] {
+            text.push(line_of("1", "user", "<${tag}>plum ${tag}</${tag}>"))
+        }
+        // Several parts of a message are put together when it is imported.
+        text.push(line_of("2", "user", "first\n<bash-stdout></bash-stdout><bash-stderr>plum</bash-stderr>"))
+        save("a", "{\"project\":\"/repo\",\"importedFrom\":\"claude-code\"}", "${text}${line_of("title", "system", "Conversation title:\n<bash-input>plum", ",\"hidden\":true,\"metadata\":{\"localOutput\":true}")}")?
+        assert find("plum").is_empty() && find("kiwi").len() == 1
+        // Who writes about them here has written it.
+        save("b", MINE, line_of("1", "user", "Why does it say <bash-stdout> before the plum?"))?
+        assert find("plum").len() == 1
+    }
+}
+
 test "all words have to be in one message, and capitals make no difference" {
     provide { Machine, std.tasks.PoolTasks } {
         save("a", MINE, "${line_of("1", "user", "The Webhook is slow")}${line_of("2", "assistant", "It retries TOO often.\nCall \"it\" Zebra\\finch: straße ÉTÉ 東京タワー")}")?
