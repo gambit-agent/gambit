@@ -1,24 +1,39 @@
 /// `gambit trace [conversation]`: a page with everything that was sent to models in a conversation.
 namespace gambit.cli
 
-/// Shows what was sent to models: every request with its system prompt, tools and messages, what changed since the one before, and what it cost.
+/// Shows what was sent to models: every request with its messages, what changed since the one before, and what it cost. Without a conversation it takes the newest one of this project.
 @derive(cli.Command)
 @cli.Command(name: "gambit trace", after_help: """
-Requests are recorded only when you want that: with /settings trace on, or with
-GAMBIT_TRACE=1 in the environment for one run. They are kept in the folder of the
-conversation and deleted with it. Your keys to providers are never recorded,
-but everything else the model was sent is, also what it read in files.
+Every conversation can be shown, as far as it is saved: messages, calls, results,
+tokens and costs. The system prompt, the tools and the requests as they were sent
+are only there when they were recorded. Turn that on with /settings trace on, or
+with GAMBIT_TRACE=1 in the environment for one run. Recordings are kept in the
+folder of the conversation and deleted with it.
+
+A page holds the whole conversation, with what was read in files. Your keys to
+providers are left out, and what looks like a key of a well-known service. Look
+at it before you pass it on.
 """)
 pub struct TraceOptions {
-    @cli.Command(positional: true, value_name: "CONVERSATION", help: "Id of the conversation. Without it, the one of this project that was recorded last")
+    @cli.Command(positional: true, value_name: "CONVERSATION", conflicts: "list,project,all", help: "Id of the conversation")
     pub conversation: Option<str>,
-    @cli.Command(short: "o", last_wins: true, value_name: "FILE", help: "Write the page to this file instead of the folder of the conversation")
+    @cli.Command(conflicts: "project,all", help: "List the last 20 conversations of this project")
+    pub list: bool,
+    @cli.Command(conflicts: "all", help: "A page over all conversations of this project: what they cost, and why")
+    pub project: bool,
+    @cli.Command(help: "The same over the conversations of all projects")
+    pub all: bool,
+    @cli.Command(help: "Show what is saved of the conversation, also when some of it was recorded")
+    pub saved: bool,
+    @cli.Command(help: "Leave nothing out, however large the page gets")
+    pub whole: bool,
+    @cli.Command(short: "o", last_wins: true, value_name: "FILE", help: "Write the page to this file instead of Gambit's own folder")
     pub output: Option<str>,
     @cli.Command(help: "Only write the page, and do not open it in the browser")
     pub no_open: bool,
 }
 
-const TURN_ON: str = "To record requests, use /settings trace on, or start Gambit with GAMBIT_TRACE=1 for one run."
+const LISTED: u64 = 20
 
 /// The address of a file on this computer.
 fn file_url(path: str) -> str {
@@ -48,16 +63,89 @@ fn save_page(path: str, text: str) needs { std.sys.Fs } fails { gambit.launch.La
 }
 
 /// Which conversation to show, with its title.
-fn find_recorded(data_dir: str, root: str, wanted: Option<str>) -> gambit.session.Summary needs { std.sys.Fs } fails { gambit.launch.LaunchError } {
+fn find_conversation(data_dir: str, root: str, wanted: Option<str>) -> gambit.session.Summary needs { std.sys.Fs } fails { gambit.launch.LaunchError } {
     let id = match wanted {
         .Some(text) => text.trim().lower(),
-        .None => gambit.session.latest_recorded(data_dir, root) ?? fail gambit.launch.LaunchError { message: "Nothing was recorded in this project yet. ${TURN_ON}" },
+        .None => gambit.session.latest(data_dir, root) ?? fail gambit.launch.LaunchError { message: "There is no conversation in this project yet." },
     }
-    let found = gambit.session.summary(data_dir, id) ?? fail gambit.launch.LaunchError { message: "Conversation \"${id}\" was not found." }
-    if gambit.trace.recorded_at(gambit.trace.folder_of(data_dir, id)).is_none() {
-        fail gambit.launch.LaunchError { message: "Nothing was recorded in conversation ${id}. ${TURN_ON}" }
+    gambit.session.summary(data_dir, id) ?? fail gambit.launch.LaunchError { message: "Conversation \"${id}\" was not found. gambit trace --list shows those of this project." }
+}
+
+/// What the page of a conversation shows, and how many of its requests are missing in it.
+fn material(data_dir: str, id: str, from_saved: bool, hidden: gambit.trace.Hidden) -> (gambit.trace.Recorded, str, u64) needs { std.sys.Fs } fails { gambit.launch.LaunchError } {
+    let folder = gambit.trace.folder_of(data_dir, id)
+    if !from_saved && gambit.trace.recorded_at(folder).is_some() {
+        let recorded = gambit.trace.read(folder) catch {
+            error => fail gambit.launch.LaunchError { message: "Could not read ${error.path}: ${std.text.show(error.kind)}." }
+        }
+        // Each that was counted and recorded has its tokens in both.
+        let counted = recorded.requests.filter({ line => line.contains("\"gen_ai.usage.input_tokens\":") }).len()
+        let all = (gambit.usage.Book { data_dir: data_dir.clone(), session: id.clone() }).entries().len()
+        return (recorded.cleaned(hidden), "recorded", all - std.num.min(counted, all))
     }
-    found
+    let made = gambit.launch.rebuild(data_dir, id, hidden.clone())
+    if made.requests.is_empty() {
+        fail gambit.launch.LaunchError { message: "No answer of a model and no usage is saved in conversation ${id}, so there is nothing to show." }
+    }
+    (made, "saved", 0)
+}
+
+fn own_path(options: TraceOptions, here: str, usual: str) -> str { if options.output is .Some(file) { gambit.paths.resolve(here, file) } else { usual.clone() } }
+
+fn finish_page(options: TraceOptions, path: str, text: str) needs { std.sys.Stdio, std.sys.Fs, std.sys.Process } fails { gambit.launch.LaunchError } {
+    save_page(path, text)?
+    std.sys.Stdio.write_out("${path}\n") ?? ()
+    if !options.no_open && !gambit.mcp.open_browser(file_url(path)) {
+        std.sys.Stdio.eprintln("No browser could be opened. Open this file yourself.")
+    }
+}
+
+/// The numbers of a conversation, from its usage alone.
+fn counted_in(data_dir: str, id: str) -> Vec<gambit.trace.Counted> needs { std.sys.Fs } {
+    (gambit.usage.Book { data_dir: data_dir.clone(), session: id.clone() }).entries().map { entry =>
+        gambit.trace.Counted {
+            at: if entry.at is .Some(text) { if (try std.time.parse_rfc3339(text)) is .Ok(time) { time.ns / 1_000_000 } else { 0 } } else { 0 },
+            purpose: entry.source.clone(), model: entry.modelId.clone(), input: entry.input, cached: entry.cacheRead, output: entry.output, cost: entry.costUsd,
+        }
+    }
+}
+
+/// The last conversations of a project as lines of text.
+fn list_conversations(data_dir: str, root: str, hidden: gambit.trace.Hidden) -> str needs { std.sys.Fs } {
+    let all = gambit.session.list(data_dir, root, false)
+    if all.is_empty() {
+        return "There is no conversation in this project yet."
+    }
+    let rows: Vec<(str, str, str, str, str, str)> = [("id", "last used", "requests", "largest", "cost", "")]
+    let titles: Vec<str> = ["title"]
+    for i in 0..std.num.min(all.len(), LISTED) {
+        let one = all[i]
+        let counted = counted_in(data_dir, one.id)
+        let (largest, cost): (u64, f64) = (0, 0.0)
+        for each in counted {
+            largest = std.num.max(largest, each.input)
+            cost += each.cost
+        }
+        let is_recorded = gambit.trace.recorded_at(gambit.trace.folder_of(data_dir, one.id)).is_some()
+        let day = one.updated[0..one.updated.floor_char_boundary(std.num.min(one.updated.len(), 16))].clone().replace("T", " ").clone()
+        // Nothing is known of the tokens of old conversations and of imported ones.
+        rows.push((one.id.clone(), day, if counted.is_empty() { "-" } else { std.text.show(counted.len()) }, if counted.is_empty() { "-" } else { gambit.usage.count_text(largest) }, if counted.is_empty() { "-" } else { gambit.usage.money(cost) }, if is_recorded { "recorded" } else { "" }))
+        titles.push(gambit.files.shorten(gambit.files.one_line(hidden.clean(one.title)), 60))
+    }
+    let lines: Vec<str> = []
+    for i in 0..rows.len() {
+        let (id, day, requests, largest, cost, kind) = rows[i]
+        lines.push("${padded(id, 36, false)}  ${padded(day, 16, false)}  ${padded(requests, 8, true)}  ${padded(largest, 8, true)}  ${padded(cost, 9, true)}  ${padded(kind, 8, false)}  ${titles[i]}".trim_end().clone())
+    }
+    if all.len() > LISTED {
+        lines.push("${all.len() - LISTED} older ones are not listed.")
+    }
+    std.text.join(lines, "\n")
+}
+
+fn padded(text: str, width: u64, is_right: bool) -> str {
+    let gap = " ".repeat(width - std.num.min(text.len(), width))
+    if is_right { "${gap}${text}" } else { "${text}${gap}" }
 }
 
 fn show_trace(options: TraceOptions) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { gambit.launch.LaunchError } {
@@ -65,21 +153,40 @@ fn show_trace(options: TraceOptions) -> u8 needs { std.sys.Stdio, std.sys.Fs, st
     let settings = gambit.config.load_config(here, .None, false) catch {
         error => fail gambit.launch.LaunchError { message: "failed to load configuration: ${std.text.show(error)}" }
     }
-    let found = find_recorded(settings.gambit_dir, settings.workspace_root, options.conversation)?
-    let folder = gambit.trace.folder_of(settings.gambit_dir, found.id)
-    let recorded = gambit.trace.read(folder) catch {
-        error => fail gambit.launch.LaunchError { message: "Could not read ${error.path}: ${std.text.show(error.kind)}." }
+    let (data_dir, root) = (settings.gambit_dir.clone(), settings.workspace_root.clone())
+    let keys = gambit.accounts.Keys { data_dir: data_dir.clone(), home: gambit.paths.home_dir() ?? "", variables: settings.provider_keys.clone() }
+    let hidden = gambit.trace.Hidden { secrets: keys.secrets() }
+    let made = std.sys.Clock.wall().ns / 1_000_000
+    if options.list {
+        std.sys.Stdio.write_out("${list_conversations(data_dir, root, hidden)}\n") ?? ()
+        return 0
     }
+    if options.project || options.all {
+        let wanted: Option<str> = if options.all { .None } else { .Some(root.clone()) }
+        let found: Vec<gambit.trace.Overview> = []
+        for place in gambit.session.places(data_dir, wanted) {
+            let counted = counted_in(data_dir, place.id)
+            if !counted.is_empty() {
+                let is_recorded = gambit.trace.recorded_at(gambit.trace.folder_of(data_dir, place.id)).is_some()
+                found.push(gambit.trace.Overview { id: place.id.clone(), title: gambit.session.quick_title(data_dir, place.id), project: place.project.clone(), is_recorded, requests: counted })
+            }
+        }
+        if found.is_empty() {
+            fail gambit.launch.LaunchError { message: "No usage is saved in ${if options.all { "any conversation" } else { "the conversations of this project" }}." }
+        }
+        let about = gambit.trace.About { conversation: "", title: if options.all { "All projects" } else { "All conversations of this project" }, project: if options.all { "" } else { gambit.paths.project_root(root) }, version: gambit.launch.VERSION.clone(), made, source: "overview" }
+        finish_page(options, own_path(options, here, gambit.paths.join(data_dir, "trace.html")), gambit.trace.overview_page(about, found, hidden))?
+        return 0
+    }
+    let found = find_conversation(data_dir, root, options.conversation)?
+    let (recorded, source, missing) = material(data_dir, found.id, options.saved, hidden)?
+    let (fitting, left_out): (gambit.trace.Recorded, u64) = if options.whole { (recorded.clone(), 0) } else { recorded.fitted(gambit.trace.PAGE_LIMIT) }
     let about = gambit.trace.About {
-        conversation: found.id.clone(), title: found.title.clone(), project: gambit.session.project_of(settings.gambit_dir, found.id) ?? gambit.paths.project_root(settings.workspace_root),
-        version: gambit.launch.VERSION.clone(), made: std.sys.Clock.wall().ns / 1_000_000,
+        conversation: found.id.clone(), title: hidden.clean(found.title), project: gambit.session.project_of(data_dir, found.id) ?? gambit.paths.project_root(root),
+        version: gambit.launch.VERSION.clone(), made, source, missing, left_out,
     }
-    let path = if options.output is .Some(file) { gambit.paths.resolve(here, file) } else { gambit.paths.join(folder, "trace.html") }
-    save_page(path, gambit.trace.page(about, recorded))?
-    std.sys.Stdio.write_out("${path}\n") ?? ()
-    if !options.no_open && !gambit.mcp.open_browser(file_url(path)) {
-        std.sys.Stdio.eprintln("No browser could be opened. Open this file yourself.")
-    }
+    let usual = gambit.paths.join(gambit.paths.join(gambit.paths.join(data_dir, "conversations"), found.id), "trace.html")
+    finish_page(options, own_path(options, here, usual), gambit.trace.page(about, fitting))?
     0
 }
 

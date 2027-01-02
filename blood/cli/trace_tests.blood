@@ -35,25 +35,37 @@ test "a page replaces only another one" {
     }
 }
 
-test "the newest conversation of this project that was recorded is found, and others say why not" {
+/// A conversation with one answer, as it is saved.
+priv fn keep(id: str, project: str, day: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let folder = gambit.paths.join(gambit.paths.join("/d", "conversations"), id)
+    std.sys.Fs.make_dir_all(gambit.paths.join(folder, "trace"))?
+    std.sys.write_text(gambit.paths.join(folder, "meta.json"), "{\"project\":\"${project}\"}")?
+    std.sys.write_text(gambit.paths.join(folder, "transcript.jsonl"), "{\"id\":\"1\",\"role\":\"user\",\"content\":\"${text}\",\"timestamp\":\"${day}T10:00:00Z\"}\n{\"id\":\"2\",\"role\":\"assistant\",\"content\":\"Done\",\"timestamp\":\"${day}T10:00:09.1Z\"}\n")?
+    std.sys.write_text(gambit.paths.join(folder, "usage.jsonl"), "{\"at\":\"${day}T10:00:09Z\",\"source\":\"conversation\",\"modelId\":\"anthropic:claude\",\"input\":250000,\"cacheRead\":9,\"cacheWrite\":0,\"output\":5,\"costUsd\":1.5,\"basis\":\"estimated\"}\n")?
+}
+
+test "the newest conversation is taken, and a recording only when it is that one's" {
     provide { std.sys.MemFs } {
-        let (here, there, mute) = ("11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222", "33333333-3333-4333-8333-333333333333")
-        assert (try find_recorded("/d", "/w", .None)) is .Err(nothing) && nothing.message.contains("/settings trace on")
-        for (id, project) in [(here.clone(), "/w"), (there.clone(), "/other"), (mute.clone(), "/w")] {
-            let folder = gambit.paths.join(gambit.paths.join("/d", "conversations"), id)
-            std.sys.Fs.make_dir_all(gambit.paths.join(folder, "trace"))?
-            std.sys.write_text(gambit.paths.join(folder, "meta.json"), "{\"project\":\"${project}\"}")?
-            std.sys.write_text(gambit.paths.join(folder, "transcript.jsonl"), "{\"id\":\"1\",\"role\":\"user\",\"content\":\"Hello ${project}\",\"timestamp\":\"2027-01-01T00:00:00Z\"}\n")?
-            if id != mute {
-                std.sys.write_text(gambit.paths.join(gambit.paths.join(folder, "trace"), "requests.jsonl"), "{}\n")?
-            }
-        }
-        let found = find_recorded("/d", "/w", .None)?
-        assert found.id == here && found.title == "Hello /w"
-        assert gambit.session.project_of("/d", there) == .Some("/other") && gambit.session.project_of("/d", "none").is_none()
-        assert find_recorded("/d", "/w", .Some(there.clone()))?.id == there
-        assert (try find_recorded("/d", "/w", .Some(mute.clone()))) is .Err(silent) && silent.message.contains("Nothing was recorded in conversation")
-        assert (try find_recorded("/d", "/w", .Some("../x"))) is .Err(wrong) && wrong.message.contains("was not found")
+        let (old, new, other) = ("11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222", "33333333-3333-4333-8333-333333333333")
+        let none = gambit.trace.Hidden {}
+        assert (try find_conversation("/d", "/w", .None)) is .Err(nothing) && nothing.message.contains("no conversation")
+        keep(old, "/w", "2027-01-01", "First sk-Made0up0Key0For0A0Test")?
+        keep(new, "/w", "2027-01-02", "Second")?
+        keep(other, "/other", "2027-01-03", "Third")?
+        std.sys.write_text(gambit.paths.join(gambit.trace.folder_of("/d", old), "requests.jsonl"), "{\"kind\":\"start\"}\n")?
+        assert find_conversation("/d", "/w", .None)?.id == new && find_conversation("/d", "/w", .Some(other.clone()))?.title == "Third"
+        assert (try find_conversation("/d", "/w", .Some("../x"))) is .Err(wrong) && wrong.message.contains("was not found")
+        let (made, source, _) = material("/d", new, false, none)?
+        assert source == "saved" && made.requests.len() == 2
+        let (found, kind, missing) = material("/d", old, false, none)?
+        assert kind == "recorded" && found.requests.len() == 1 && missing == 1
+        assert material("/d", old, true, none)?.1 == "saved"
+        let listed = list_conversations("/d", "/w", none)
+        let lines = listed.lines()
+        assert lines.len() == 3 && lines[1].starts_with(new) && lines[1].contains("250.0k") && lines[1].contains("$$1.50") && lines[2].contains("recorded") && lines[2].contains("First") && !listed.contains("sk-Made")
+        assert gambit.session.places("/d", .Some("/w")).len() == 2 && gambit.session.places("/d", .None).len() == 3
+        assert gambit.session.quick_title("/d", other) == "Third" && counted_in("/d", other)[0].input == 250_000
+        assert gambit.session.project_of("/d", other) == .Some("/other") && gambit.session.project_of("/d", "none").is_none()
     }
 }
 
@@ -62,5 +74,26 @@ test "a file has an address that a browser takes" {
         assert file_url("C:\\Users\\a b\\x#1.html") == "file:///C:/Users/a%20b/x%231.html"
     } else {
         assert file_url("/home/a b/x?.html") == "file:///home/a%20b/x%3F.html"
+    }
+}
+
+/// What the checks of the page say, or why they could not run.
+priv fn check_page() -> str needs { std.sys.Fs, std.sys.Process } {
+    let file = "blood/trace/page/check.mjs"
+    if !gambit.files.exists(file) {
+        return "not in the top folder"
+    }
+    let cmd = std.sys.command("node")
+    std.sys.arg(mut cmd, file)
+    try { std.text.from_utf8_lossy(std.sys.Process.run(cmd)?.stdout) } catch {
+        std.sys.IoError { .. } => "no node here",
+        std.sys.Nonzero { .. } => "failed: node blood/trace/page/check.mjs says which",
+    }
+}
+
+test "the script of the page does what it says" {
+    provide { std.sys.Host } {
+        let said = check_page()
+        assert said.contains("checks passed") || said == "not in the top folder" || said == "no node here"
     }
 }

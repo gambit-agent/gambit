@@ -1,13 +1,14 @@
 /// Recording what is sent to models, for a user who wants to see it. See `gambit.trace`.
 namespace gambit.agent
 
-/// Where a request of this run is recorded, or `.None` when the user does not want that.
+/// Where a request of this run is recorded, or `.None` when the user does not want that. All of a side
+/// conversation is one thing, its summaries too: only its numbers are kept.
 fn AgentConfig.trace_for(cfg: AgentConfig, purpose: gambit.usage.Purpose, step: u64 = 0) -> Option<gambit.providers.Trace> {
     if !cfg.traces || cfg.data_dir.is_empty() || cfg.session.is_empty() {
         return .None
     }
     .Some(gambit.providers.Trace {
-        folder: gambit.trace.folder_of(cfg.data_dir, cfg.session), conversation: cfg.session.clone(), purpose: purpose.word(),
+        folder: gambit.trace.folder_of(cfg.data_dir, cfg.session), conversation: cfg.session.clone(), purpose: if cfg.side { gambit.usage.Purpose.Side.word() } else { purpose.word() },
         agent: cfg.me.clone(), role: cfg.role.clone(), title: cfg.title.clone(), starter: cfg.starter.clone(), step,
     })
 }
@@ -15,12 +16,16 @@ fn AgentConfig.trace_for(cfg: AgentConfig, purpose: gambit.usage.Purpose, step: 
 /// Notes whether requests are recorded. Turning it off counts at once, also for agents at work.
 pub fn Board.note_traces(board: Board, is_on: bool) { board.state.with { mut state => state.traces = is_on } }
 
-/// Where a request of auto-review is recorded, which has no settings of its own.
+/// How many requests this run has recorded, and why it stopped, or nothing.
+pub fn Board.traced(board: Board) -> (u64, str) { board.state.with { mut state => (state.traced, state.trace_problem.clone()) } }
+
+/// Where a request of auto-review is recorded, which has no settings of its own. One for a side
+/// conversation quotes what was asked there, so it counts as a part of that.
 pub fn Board.trace_review(board: Board, data_dir: str, origin: Origin) -> Option<gambit.providers.Trace> {
     if data_dir.is_empty() || origin.session.is_empty() || !board.state.with({ mut state => state.traces }) {
         return .None
     }
-    .Some(gambit.providers.Trace { folder: gambit.trace.folder_of(data_dir, origin.session), conversation: origin.session.clone(), purpose: gambit.usage.Purpose.Review.word(), agent: origin.agent.clone() })
+    .Some(gambit.providers.Trace { folder: gambit.trace.folder_of(data_dir, origin.session), conversation: origin.session.clone(), purpose: if origin.asked.is_empty() { gambit.usage.Purpose.Review.word() } else { gambit.usage.Purpose.Side.word() }, agent: origin.agent.clone() })
 }
 
 /// Text as it may be written down: without the keys to any provider, wherever they turn up.
@@ -38,15 +43,18 @@ fn Board.write_trace(board: Board, traces: std.sync.Mutex<gambit.trace.Ledger>, 
     }
     let secrets: Vec<str> = [access.key.clone(), access.secret_key.clone(), access.session_token.clone(), access.access_key.clone()]
     secrets.append_move(keys.secrets())
+    secrets.append_move(gambit.trace.keys_in_url(access.base_url))
     let now = std.sys.Clock.wall().ns
+    // Nothing of a side conversation is saved: only what it took.
+    let is_mute = about.purpose == gambit.usage.Purpose.Side.word()
     let problem = match event {
         .Sent { url, body, wire, resends } => {
             let model = gambit.providers.model_name(request.model)
             span = gambit.trace.span_of("${about.folder} ${number} ${now} ${std.perf.now_ns()}")
             gambit.trace.write_start(about.folder, gambit.trace.Request {
-                span: span.clone(), started: now, provider: gambit.providers.definition(model.provider).id, model: model.name.clone(), url: url.clone(), wire: wire.clone(),
-                conversation: about.conversation.clone(), purpose: about.purpose.clone(), agent: about.agent.clone(), role: about.role.clone(), title: without_keys(secrets, about.title), starter: about.starter.clone(), step: about.step,
-                resends, is_copy, window: request.window, body: without_keys(secrets, body),
+                span: span.clone(), started: now, provider: gambit.providers.definition(model.provider).id, model: model.name.clone(), url: without_keys(secrets, url), wire: wire.clone(),
+                conversation: about.conversation.clone(), purpose: about.purpose.clone(), agent: about.agent.clone(), role: about.role.clone(), title: if is_mute { "" } else { without_keys(secrets, about.title) }, starter: about.starter.clone(), step: about.step,
+                resends, is_copy, window: request.window, body: if is_mute { body.clone() } else { without_keys(secrets, body) }, is_mute,
             }, traces)
         }
         .Over { turn, error, status, first_byte, first_word, is_stopped } => gambit.trace.write_end(about.folder, gambit.trace.End {
@@ -56,9 +64,16 @@ fn Board.write_trace(board: Board, traces: std.sync.Mutex<gambit.trace.Ledger>, 
             model: (turn.model ?? "").clone(), host: (turn.host ?? "").clone(), finish_reason: (turn.finish_reason ?? "").clone(),
             input: turn.usage.prompt_tokens, cached: turn.usage.cache_read, written: turn.usage.cache_write, output: turn.usage.completion_tokens,
             cost: keys.cost(request.model, turn.usage),
-            text: without_keys(secrets, turn.message.content ?? ""), reasoning: without_keys(secrets, turn.reasoning),
-            calls: turn.message.tool_calls.map { call => (call.id.clone(), call.function.name.clone(), without_keys(secrets, call.function.arguments)) },
+            text: if is_mute { "" } else { without_keys(secrets, turn.message.content ?? "") }, reasoning: if is_mute { "" } else { without_keys(secrets, turn.reasoning) },
+            calls: if is_mute { [] } else { turn.message.tool_calls }.map { call => (call.id.clone(), call.function.name.clone(), without_keys(secrets, call.function.arguments)) },
         }, traces),
+    }
+    board.state.with { mut state =>
+        if problem is .Some(text) {
+            state.trace_problem = text.clone()
+        } else if event is .Sent { .. } && state.trace_problem.is_empty() {
+            state.traced += 1
+        }
     }
     if problem is .Some(text) {
         tell_news(board, "", Event.Notice { text: text.clone() })
