@@ -45,10 +45,10 @@ priv fn steady(system: u64) -> AgentConfig { AgentConfig { keys: gambit.accounts
 
 test "a limit too small for the instructions gives way to that of the window, and never to none" {
     provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live } {
-        let long = long_turn(AgentConfig { window: 120_000, compact_at: 30_000, ..steady(26_000) }, [], 90)
+        let long = long_turn(AgentConfig { window: 120_000, compact: from_tokens(50_000), ..steady(46_000) }, [], 90)
         assert long.done.error.is_none() && long.done.steps == 91
         for size in long.sizes {
-            assert size < 120_000 * FULL_AT / 100
+            assert size < 102_000
         }
         assert long.sizes.any { size => size > 90_000 }
         // A few tries at the small limit, and then one for each time the window is full.
@@ -60,7 +60,7 @@ test "a limit too small for the instructions gives way to that of the window, an
 test "a summary that cannot be had is not tried with every step" {
     provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live } {
         let broke = gambit.providers.ChatError.Status { status: 402, detail: "no credits", wait_ms: .None }
-        let far = long_turn(AgentConfig { compact_at: 40_000, ..steady(1_000) }, [], 60, .Some(broke.clone()))
+        let far = long_turn(AgentConfig { compact: from_tokens(50_000), ..steady(1_000) }, [], 60, .Some(broke.clone()))
         assert far.done.error.is_none() && far.done.steps == 61 && far.notes >= 2 && far.notes <= 5
         // There is much room, so it is not "almost too long".
         assert far.warnings.len() == 1 && far.warnings[0].starts_with("Older messages could not be summarized") && far.warnings[0].contains("no credits")
@@ -87,11 +87,11 @@ test "a hook that says no is asked again later, not with every step" {
     let (notes, steps) = (std.sync.Atomic.new(0u64), std.sync.Atomic.new(0u64))
     provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, Frontend.Warned(warnings), Model.Small(notes, steps) } {
         let .Ok(plugin) = gambit.plugins.read("p", "p.lua", "plugin.on('PreCompact', function(event) return { block = 'Not now.' } end)") else { assert false; return }
-        let cfg = AgentConfig { hooks: gambit.hooks.Hooks { plugins: [plugin], data_dir: "/d" }, compact_at: 40_000, ..steady(0) }
+        let cfg = AgentConfig { hooks: gambit.hooks.Hooks { plugins: [plugin], data_dir: "/d" }, compact: from_tokens(50_000), ..steady(0) }
         let room = Room { window: 1_000_000, overhead: 0 }
         let usage = gambit.providers.Usage {}
-        let kept = room.fit(cfg, .None, "custom:m", 1_000_000, talk(50), 50_000, 7, 0, mut usage)
-        assert kept.len() == 100 && room.failed == .Some((7, 50_000)) && room.waits(1_000_000, 850_000, 52_000, 8)
+        let kept = room.fit(cfg, .None, "custom:m", 1_000_000, talk(50), 52_000, 7, 0, mut usage)
+        assert kept.len() == 100 && room.failed == .Some((7, 52_000)) && room.waits(1_000_000, 850_000, 54_000, 8)
     }
     assert std.sync.Mutex.into_inner(move warnings) == ["A hook keeps the conversation from being compacted: Not now."]
 }
@@ -107,7 +107,7 @@ test "plan, todos, skills, mode and the user's words are still there after sever
             gambit.providers.user_message(skill), gambit.providers.assistant_message(.Some("ok"), []),
         ]
         let base = steady(1_000)
-        let long = long_turn(AgentConfig { compact_at: 30_000, workspace: gambit.tools.Workspace { plan, ..base.workspace.clone() }, ..base }, history, 70)
+        let long = long_turn(AgentConfig { compact: from_tokens(50_000), workspace: gambit.tools.Workspace { plan, ..base.workspace.clone() }, ..base }, history, 110)
         assert long.done.error.is_none() && long.summaries.len() >= 4
         for summary in long.summaries {
             for part in ["PLAN-ALPHA", "First this.", "[~] TODO-ALPHA\n[ ] TODO-BETA", "SKILL-ALPHA", "KEEP-A: port 99."] {
@@ -126,4 +126,37 @@ test "a todo list that was emptied is not taken from an older summary" {
     assert todo_lines([old.clone()]) == "[ ] old" && todo_lines([]) == ""
     let clear = gambit.providers.ToolCall { id: "t", kind: "function", function: gambit.providers.FunctionCall { name: "updateTodos", arguments: "{\"todos\":[]}" } }
     assert todo_lines([old, gambit.providers.assistant_message(.None, [clear])]) == ""
+}
+
+/// Writes `settings` into `config.json` when it has been asked `at` times.
+layer Model.Changing(sizes: view std.sync.Mutex<Vec<u64>>, at: u64, settings: str, files: u64): Model needs { std.sys.Fs } {
+    fn step(request: gambit.providers.ChatRequest, shown: bool) -> gambit.providers.Turn fails { gambit.providers.ChatError } {
+        if !shown {
+            return gambit.providers.Turn { message: gambit.providers.assistant_message(.Some("note"), []), usage: gambit.providers.Usage {}, finish_reason: .None, model: .None, reasoning: "" }
+        }
+        let size = gambit.compaction.count_tokens(request.messages)
+        let step = sizes.with { mut all =>
+            all.push(size)
+            all.len()
+        }
+        if step == at {
+            gambit.files.save("/data/config.json", settings) ?? ()
+        }
+        let calls: Vec<gambit.providers.ToolCall> = if step > files { [] } else { [gambit.providers.ToolCall { id: "c${step}", kind: "function", function: gambit.providers.FunctionCall { name: "read", arguments: "{\"path\":\"a.txt\"}" } }] }
+        gambit.providers.Turn { message: gambit.providers.assistant_message(.Some("x"), calls), usage: gambit.providers.Usage {}, finish_reason: .None, model: .None, reasoning: "" }
+    }
+    fn window(id: str) -> u64 { 200_000 }
+}
+
+test "a limit that is changed while a turn runs counts from its next step on, also for an agent" {
+    for (me, settings) in [("", "{\"compactAt\":\"30%\"}"), ("a1", "{\"compactAt\":60000}"), ("", "{\"models\":{\"custom:m\":{\"compactAt\":\"60k\"}}}")] {
+        let sizes: std.sync.Mutex<Vec<u64>> = std.sync.Mutex.new([])
+        provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live, Outside.Nothing, Frontend.Thrifty, Model.Changing(sizes, 50, settings.clone(), 55) } {
+            gambit.files.save("/w/a.txt", "${"word ".repeat(19)}word\n".repeat(80)) ?? ()
+            assert run_prompt(AgentConfig { data_dir: "/data", me: me.clone(), ..steady(0) }, .None, [], "Read all.").error.is_none()
+        }
+        let all = std.sync.Mutex.into_inner(move sizes)
+        // Nothing was summarized until then, and at once after it.
+        assert all[49] > 90_000 && all[50] < 60_000
+    }
 }

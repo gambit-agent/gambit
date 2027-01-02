@@ -116,7 +116,7 @@ They live in `~/.gambit/config.json` (under `GAMBIT_DATA_HOME` when set), and ev
 | `spendingLimit` | none | US dollars a conversation may cost before Gambit asks, unless it has a limit of its own |
 | `agentModels` | `{}` | [Models for kinds of agents](#models-for-agents) |
 | `compactionModel` | none | Model that summarizes long conversations, instead of the one in use |
-| `compactAt` | 85% of the window | Tokens from which on older messages are summarized, such as `200000` or `"200k"`; at least 30,000, and never later than at 85% of the model's window |
+| `compactAt` | `"85%"` | From when on older messages are summarized: tokens, such as `180000` or `"180k"`, or a share of the window, such as `"70%"`. At least 50,000 tokens or 10%, at most 95%; 16,000 tokens stay free, in small windows 15%. `"off"` is the usual value. For one model: `"models": { "<id as in /model>": { "compactAt": "100k" } }` |
 | `autoReview` | `false` | Have a model judge calls before you are asked; see [Auto-review](permissions.md#auto-review) |
 | `autoReviewModel` | none | Model for that reviewer, instead of the one in use |
 | `keepCacheWarm` | `"working"` | Keep [what the provider has cached](#keeping-the-cache): `working`, `always` or `off` |

@@ -1,0 +1,172 @@
+/// `compactAt`: from when on older messages are summarized, in tokens or as a share of the window.
+namespace gambit.config
+
+/// From when on a conversation is summarized.
+@derive(std.Eq, std.Show, Copy)
+pub enum CompactAt {
+    Tokens { count: u64 },
+    /// In percent of the window.
+    Share { percent: f64 },
+}
+
+/// What counts without a choice. The one place where it is said; 180_000 tokens is what the costs speak for,
+/// `.Tokens { count: 180_000 }`.
+pub fn usual_compact_at() -> CompactAt { .Share { percent: 85.0 } }
+
+/// The choices that can be gone through, after the usual one.
+pub const COMPACT_STEPS: [str; 7] = ["100k", "180k", "250k", "400k", "50%", "70%", "85%"]
+
+/// Fewer tokens cost more than they save: a prompt and what is kept take half of it, so it would be
+/// summarized every few steps.
+const LEAST_TOKENS: u64 = 50_000
+const LEAST_PERCENT: f64 = 10.0
+/// What stays free for an answer with its thinking and for a summary. In a small window that would be too much
+/// of it, and in a large one too little, because sizes are estimates.
+const FREE_TOKENS: u64 = 16_000
+const MOST_FREE_PERCENT: u64 = 15
+const LEAST_FREE_PERCENT: u64 = 5
+
+/// The most a conversation may take of a window before it is summarized.
+pub fn highest_compact_at(window: u64) -> u64 { window - std.num.clamp(FREE_TOKENS, window * LEAST_FREE_PERCENT / 100, window * MOST_FREE_PERCENT / 100) }
+
+/// The tokens it comes to in a window, between what makes sense and what fits.
+pub fn CompactAt.limit(rule: CompactAt, window: u64) -> u64 {
+    let most = highest_compact_at(window)
+    std.num.clamp(rule.wanted(window), std.num.min(LEAST_TOKENS, most), most)
+}
+
+fn CompactAt.wanted(rule: CompactAt, window: u64) -> u64 {
+    match rule {
+        .Tokens(count) => count,
+        .Share(percent) => (window.to_f64() * percent / 100.0).to_u64(),
+    }
+}
+
+/// `180k`, `1.5M` or `999`.
+pub fn short_tokens(tokens: u64) -> str {
+    let (number, unit): (f64, str) = if tokens >= 1_000_000 { (tokens.to_f64() / 1_000_000.0, "M") } else if tokens >= 1_000 { (tokens.to_f64() / 1_000.0, "k") } else { (tokens.to_f64(), "") }
+    let text = std.text.fmt_f64_fixed(number, 1)
+    "${text.strip_suffix(".0") ?? text}${unit}"
+}
+
+/// `180k tokens` or `70%`.
+pub fn CompactAt.text(rule: CompactAt) -> str {
+    match rule {
+        .Tokens(count) => "${short_tokens(count)} tokens",
+        .Share(percent) => {
+            let text = std.text.fmt_f64_fixed(percent, 1)
+            "${text.strip_suffix(".0") ?? text}%"
+        }
+    }
+}
+
+/// A number of tokens as people write it: `200000`, `200,000`, `200k` or `1m`.
+pub fn read_tokens(text: str) -> Option<u64> {
+    let plain = text.trim().lower().replace(",", "").replace("_", "")
+    let (digits, times): (str, f64) = if plain.ends_with("k") { (plain[0..plain.len() - 1].clone(), 1_000.0) } else if plain.ends_with("m") { (plain[0..plain.len() - 1].clone(), 1_000_000.0) } else { (plain, 1.0) }
+    let number = std.num.parse_f64(digits) ?? return .None
+    let tokens = number * times
+    if tokens.is_nan() || tokens < 1.0 || tokens > 1_000_000_000.0 { .None } else { .Some(tokens.to_u64()) }
+}
+
+/// Reads what someone wrote, or says what is wrong with it. `off` is the usual value.
+pub fn read_compact_at(text: str) -> Result<CompactAt, str> {
+    let word = text.trim().lower()
+    if word == "off" {
+        return .Ok(usual_compact_at())
+    }
+    if word.ends_with("%") {
+        let percent = std.num.parse_f64(word[0..word.len() - 1].trim()) ?? return .Err("\"${text.trim()}\" is no share of the window. Write for example 70%.")
+        let most = 100 - LEAST_FREE_PERCENT
+        if percent.is_nan() || percent < LEAST_PERCENT {
+            return .Err("${text.trim()} is too little. A share of the window can be 10% to ${most}%.")
+        }
+        if percent > most.to_f64() {
+            return .Err("${text.trim()} is too much. At most ${most}% of the window, because the answer and the summary need room, too.")
+        }
+        return .Ok(.Share { percent })
+    }
+    let .Some(tokens) = read_tokens(word) else {
+        return .Err("\"${text.trim()}\" is neither a number of tokens, such as 180k, nor a share of the window, such as 70%. off stands for the usual ${usual_compact_at().text()}.")
+    }
+    if tokens <= 100 {
+        return .Err("${tokens} tokens are too few. For a share of the window write ${tokens}%.")
+    }
+    if tokens < LEAST_TOKENS {
+        return .Err("${short_tokens(tokens)} tokens are too few: at least ${short_tokens(LEAST_TOKENS)}, or Gambit would summarize all the time.")
+    }
+    .Ok(.Tokens { count: tokens })
+}
+
+/// What `config.json` says for all models and for single ones, and what in it cannot be used.
+@derive(std.Eq, std.Show)
+pub struct CompactRules {
+    pub all: Option<CompactAt> = .None,
+    /// By the id that `/model` shows.
+    pub models: Vec<(str, CompactAt)> = [],
+    pub problems: Vec<str> = [],
+}
+
+fn read_rule(value: std.json.Value, place: str, mut problems: Vec<str>) -> Option<CompactAt> {
+    if value.is_null() || value.as_bool() == .Some(false) {
+        return .None
+    }
+    // A number can be written as `180000.0`.
+    let text = if value.as_str() is .Some(words) { words.clone() } else { value.encode() }
+    match read_compact_at(text) {
+        .Ok(rule) => if text.trim().lower() == "off" { .None } else { .Some(rule) },
+        .Err(why) => {
+            problems.push("${place} in config.json is not used: ${why}")
+            .None
+        }
+    }
+}
+
+/// Reads the rules from the text of `config.json`: `compactAt`, and `compactAt` in the entries of `models`. What
+/// is wrong there is noted and costs nothing else. `.None` when the text is no settings.
+pub fn compact_rules_in(text: str) -> Option<CompactRules> {
+    let settings = std.json.Value.parse(text) ?? return .None
+    if !settings.is_object() {
+        return .None
+    }
+    let rules = CompactRules {}
+    if settings.get_view("compactAt") is .Some(value) {
+        rules.all = read_rule(value, "`compactAt`", mut rules.problems)
+    }
+    if settings.get_view("models") is .Some(models) && models.to_owned() is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if values.get(i).get_view("compactAt") is .Some(value) && read_rule(value, "`models.${keys.get(i)}.compactAt`", mut rules.problems) is .Some(rule) {
+                rules.models.push((keys.get(i).clone(), rule))
+            }
+        }
+    }
+    .Some(rules)
+}
+
+/// The rules as the file has them now, or `.None` when it cannot be read.
+pub fn compact_rules(gambit_dir: str) -> Option<CompactRules> needs { std.sys.Fs } { compact_rules_in(read_optional_text(gambit.paths.join(gambit_dir, "config.json")) ?? return .None) }
+
+/// What counts for a model.
+pub fn CompactRules.of(rules: CompactRules, model: str) -> CompactAt { rules.own(model) ?? (rules.all ?? usual_compact_at()) }
+
+/// What was set for this model alone.
+pub fn CompactRules.own(rules: CompactRules, model: str) -> Option<CompactAt> {
+    for (id, rule) in rules.models {
+        if id == model {
+            return .Some(rule)
+        }
+    }
+    .None
+}
+
+/// What it comes to in a window of `window` tokens, and why, for the user.
+pub fn CompactRules.explain(rules: CompactRules, model: str, window: u64) -> str {
+    let rule = rules.of(model)
+    let limit = rule.limit(window)
+    let share = if rule is .Share(_) { "${rule.text()} of the window" } else { rule.text() }
+    let source = if rules.own(model).is_some() { "`models.${model}.compactAt` in config.json" } else if rules.all.is_some() { "`compactAt` in config.json" } else { "the usual value" }
+    let wanted = rule.wanted(window)
+    let bound = if wanted > limit { ", which is more than fits into this window with an answer" } else if wanted < limit { ", which is raised because less would mean summarizing all the time" } else { "" }
+    let wrong = rules.problems.map { problem => " ${problem}" }
+    "Older messages are summarized from ${short_tokens(limit)} tokens on: ${share} (${source})${bound}.${std.text.join(wrong, "")}"
+}

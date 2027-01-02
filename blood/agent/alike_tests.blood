@@ -32,9 +32,12 @@ const INSIDE_NOTE: str = "1. Task: from the inside\n5. State: half done\n6. Next
 
 priv fn written(text: str) -> gambit.providers.Message { gambit.providers.assistant_message(.Some(text.clone()), []) }
 
+/// A limit for all models.
+priv fn from_tokens(count: u64) -> gambit.config.CompactRules { gambit.config.CompactRules { all: .Some(.Tokens { count }) } }
+
 priv fn early(session: str) -> AgentConfig needs { std.sys.Fs } {
     gambit.files.save("/w/a.txt", "${"word ".repeat(19)}word\n".repeat(240)) ?? ()
-    AgentConfig { keys: gambit.accounts.Keys { data_dir: "/g" }, session: session.clone(), max_steps: 99, system_prompt: "You are Gambit.", compact_at: 40_000, reasoning_effort: .Some("high"), model_host: .Some("h"), ..config("openrouter:a/b") }
+    AgentConfig { keys: gambit.accounts.Keys { data_dir: "/g" }, session: session.clone(), max_steps: 99, system_prompt: "You are Gambit.", compact: from_tokens(50_000), reasoning_effort: .Some("high"), model_host: .Some("h"), ..config("openrouter:a/b") }
 }
 
 /// Runs a turn and gives what was sent.
@@ -74,7 +77,7 @@ test "a summary begins exactly like the request before it, and ends with what is
 test "without a cache, with another model for it, or with another window, an excerpt is summarized" {
     provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Capture } {
         let cfg = early("s")
-        for (base, cached) in [(cfg.clone(), 0u64), (AgentConfig { compaction_model: .Some("openrouter:c/d"), ..cfg.clone() }, 90u64), (AgentConfig { window: 50_000, ..cfg.clone() }, 90u64)] {
+        for (base, cached) in [(cfg.clone(), 0u64), (AgentConfig { compaction_model: .Some("openrouter:c/d"), ..cfg.clone() }, 90u64), (AgentConfig { window: 64_000, ..cfg.clone() }, 90u64)] {
             let all = sent_for(base, 12, cached, written(INSIDE_NOTE))
             assert !all.notes.is_empty() && !all.notes.any { note => !note.tools.is_empty() }
         }
@@ -109,12 +112,14 @@ test "how a request began is good for five minutes, one conversation and one mod
 }
 
 test "the limit is what the user wants, and never above what the window holds" {
-    assert compact_limit(1_000_000, 0) == 850_000 && compact_limit(1_000_000, 180_000) == 180_000 && compact_limit(128_000, 180_000) == 108_800 && compact_limit(32_768, 0) == 27_852
     // One that was learned counts as well.
     provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Capture } {
+        for (rules, window, limit) in [(gambit.config.CompactRules {}, 1_000_000u64, 850_000u64), (from_tokens(180_000), 1_000_000u64, 180_000u64), (from_tokens(180_000), 128_000u64, 112_000u64), (gambit.config.CompactRules {}, 32_768u64, 27_853u64)] {
+            assert AgentConfig { compact: rules.clone(), ..config("m") }.compact_limit("m", window) == limit
+        }
         let cfg = early("s")
         cfg.keys.narrow_window("openrouter:a/b", 40_000, 50_000)
-        let all = sent_for(AgentConfig { compact_at: 0, ..cfg }, 14, 0, written("x"))
+        let all = sent_for(AgentConfig { compact: gambit.config.CompactRules {}, ..cfg }, 14, 0, written("x"))
         for step in all.steps {
             assert gambit.compaction.count_tokens(step.messages) < 40_000
         }
