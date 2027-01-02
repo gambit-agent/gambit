@@ -48,7 +48,7 @@ network.
 
 | Package | Job | Built on |
 |---|---|---|
-| `gambit.paths` | Path rules of the host, home, project root, which `bash` | `std.path` |
+| `gambit.paths` | Path rules of the host, home, project root, which `bash`. `locate` gives each file its one name, or refuses it, before rules and tools look at it | `std.path` |
 | `gambit.files` | Text files people edit too, with a YAML header | `yaml` |
 | `gambit.config` | `.env`, environment and `~/.gambit` settings | `config` |
 | `gambit.secrets` | Which keys there are, a mark in the place of each in what the model and the disk get, and the key back in files | `regex`, `std.hot` |
@@ -149,6 +149,7 @@ There is one way from the model to a tool, also for scripts, workflows, `useTool
 
 First the list of the run: an agent, `--agent` or `--allowed-tools` leaves it only some tools, and a call of any other
 is refused, whatever the model was offered (`blood/agent/given.blood`). No hook, rule or answer of the user lifts that.
+Then its path is written in full (`blood/tools/spelling.blood`), so that all who follow mean the same file.
 Then `PreToolUse` hooks and plugins, then `allowed-tools` and the limits of the agent, then permission rules (deny, ask,
 allow), then the permission mode. Where these leave the decision to the user, auto-review (`gambit.guardian`) may
 answer first when it is on, and otherwise the user is asked. Then the tool runs, commands in the sandbox

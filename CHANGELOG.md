@@ -26,6 +26,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A summary of older messages is read from the provider's cache when that is possible, which costs less. It also keeps your answers to questions, and which files were read.
 - The spending limit is typed in the dialog of `/settings`, and no longer in the message field.
 - A model needs a window of at least 12,000 tokens instead of 8,000.
+- **Deny and ask rules hold for a file under each of its names**: also through a link, and in other capitals on Linux. One that begins with `**/` also holds outside of the project. See [docs/permissions.md](docs/permissions.md#rules).
+- On Windows, file tools refuse paths on another computer, unless the project or your home folder is there, devices such as `CON`, and names that end in a dot or a space or have a `:`, such as `.env.`, which is `.env` to Windows. See [docs/permissions.md](docs/permissions.md#paths-on-windows).
 
 ### Fixed
 - **A conversation that is too long for the model goes on.** Gambit makes it shorter and asks again. Before, every turn ended with an error until `/compact`. Long work with a small window is no longer given up after three summaries close together.
@@ -37,6 +39,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `gambit -r` without an id opens the list of conversations. Before, it ended with an error.
 - `gambit -p` followed by an option, such as `gambit -p --verbose`, says what is wrong. Before, the option was sent to the model as the prompt.
 - `/context` with `gambit -p` shows the window of the model. Before, it always showed 128,000 tokens.
+- **The files of installed skills are found however their path is written**: as `~/x`, and on Windows as `/c/x`. All file tools and the `workdir` of `bash` take such paths, except in the header of a patch, and hooks get the full path. A skill in your home folder that is a link can be read, too. See [docs/skills.md](docs/skills.md#where-they-are-found).
+- A rule whose path ends in a letter such as `ü`, as in `Read(notes/menü)`, no longer ends Gambit.
 - A `.env` that is a pipe no longer keeps Gambit from starting.
 - Files attached to the first message are no longer part of the title of a conversation.
 

@@ -122,11 +122,14 @@ pub struct Place {
     /// Where paths in a call start, when that is not `root`.
     pub start: str = "",
     pub home: Option<str>,
+    /// Where skills are installed. A rule that stops something holds for the folder that one is a link to.
+    pub shelves: Vec<gambit.skills.Shelf> = [],
 }
 
-/// Only Linux tells `.ENV` from `.env`.
-fn parse_glob(text: str) -> walk.Glob {
-    if std.os.target() is .Linux { walk.Glob.parse(text) } else { walk.Glob.parse_case_insensitive(text) }
+/// Linux tells `.ENV` from `.env`, but not on every disk: those of Windows do not. So a rule that `stops` something
+/// does not go by that.
+fn parse_glob(text: str, stops: bool) -> walk.Glob {
+    if std.os.target() is .Linux && !stops { walk.Glob.parse(text) } else { walk.Glob.parse_case_insensitive(text) }
 }
 
 /// A path rule, ready to compare many files with it.
@@ -137,9 +140,13 @@ struct PathRule {
     is_anchored: bool,
 }
 
+/// Whether a pattern has a slash before its end, so that it names more than one part of a path.
+fn has_folder(pattern: str) -> bool { (pattern.find("/") ?? pattern.len()) + 1 < pattern.len() }
+
 /// A pattern without a slash matches the name in any folder, as in a `.gitignore`. Others start at
-/// the project, at `~/` or at the root of the disk. A folder covers what is in it.
-fn PathRule.new(home: Option<str>, pattern: str) -> Option<PathRule> {
+/// the project, at `~/` or at the root of the disk. A folder covers what is in it. In a rule that `stops`
+/// something, a pattern that begins with `**/` holds outside of the project, too.
+fn PathRule.new(home: Option<str>, pattern: str, stops: bool = false) -> Option<PathRule> {
     if pattern.trim().is_empty() {
         return .None
     }
@@ -159,10 +166,85 @@ fn PathRule.new(home: Option<str>, pattern: str) -> Option<PathRule> {
     }
     let is_absolute = gambit.paths.is_absolute(expanded)
     // `secrets/` names a folder anywhere, `src/lib` and `src/**` one place.
-    let is_anchored = is_absolute || written[0..written.len() - 1].contains("/")
+    let is_anchored = is_absolute || has_folder(written)
     // A leading slash ties a glob to where the path starts.
     let glob = if is_anchored { if base.starts_with("/") { base.clone() } else { "/${base}" } } else { "**/${base}" }
-    .Some(PathRule { itself: parse_glob(glob), inside_it: parse_glob("${glob}/**"), is_absolute, is_anchored })
+    .Some(PathRule { itself: parse_glob(glob, stops), inside_it: parse_glob("${glob}/**", stops), is_absolute, is_anchored: is_anchored && !(stops && written.starts_with("**/")) })
+}
+
+/// All that a pattern can mean. One that allows means what a call would mean by it. One that denies or asks
+/// also covers every other way to read it, and its folder by the name it really has: a file that is forbidden
+/// under one name is forbidden under the other.
+fn PathRule.all(place: Place, pattern: str, stops: bool) -> Vec<PathRule> needs { std.sys.Fs } {
+    let written = pattern.trim().clone()
+    // `/c/x` can be a disk or a folder, as in a call.
+    let meant = gambit.paths.plain("", written, place.root, place.folders())
+    if meant.starts_with("/") {
+        // On Windows that is on the disk of the project.
+        meant = gambit.paths.to_slash(gambit.paths.resolve(place.root, meant))
+    }
+    if !stops {
+        return if PathRule.new(place.home, meant) is .Some(one) { [one.clone()] } else { [] }
+    }
+    let texts: Vec<str> = [written.clone(), gambit.paths.plain("", written)]
+    if written.starts_with("~/") {
+        // Also a folder of the project that is really called so.
+        texts.push("./${written}")
+    }
+    let folders: Vec<str> = [place.root.clone()]
+    folders.append_move(place.beyond.clone())
+    let known = folders.clone()
+    if place.home is .Some(home) {
+        known.push(home.clone())
+        texts.push(gambit.paths.to_slash(gambit.paths.plain(home, written)))
+    }
+    let all: Vec<str> = []
+    for text in texts {
+        add_new(mut all, text)
+        for folder in folders {
+            for name in names_of_pattern(folder, text, known) {
+                add_new(mut all, name)
+            }
+        }
+    }
+    let out: Vec<PathRule> = []
+    for text in all {
+        if PathRule.new(place.home, text, true) is .Some(one) {
+            out.push(one.clone())
+        }
+    }
+    out
+}
+
+fn add_new(mut list: Vec<str>, text: str) {
+    if !list.contains(text) {
+        list.push(text.clone())
+    }
+}
+
+/// The place a pattern stands for when it is measured from `folder`, in full: with the part before its first
+/// sign as it is written, and as it is after following links. Nothing for a pattern that holds in any folder.
+fn names_of_pattern(folder: str, pattern: str, known: Vec<str>) -> Vec<str> needs { std.sys.Fs } {
+    let (start, rest) = gambit.paths.split_pattern(pattern)
+    // A name alone, also with a slash behind it, is one in any folder.
+    if start.is_empty() || start.starts_with("~") || (!gambit.paths.is_absolute(pattern) && !has_folder(gambit.paths.to_slash(pattern))) {
+        return []
+    }
+    let at = gambit.paths.locate(folder, start, known)
+    let out: Vec<str> = []
+    for name in [at.full.clone(), at.real.clone()] {
+        add_new(mut out, if rest.is_empty() { as_pattern(name) } else { "${as_pattern(name)}/${rest}" })
+    }
+    out
+}
+
+/// A path as a pattern for itself. A sign in it stands for one letter, whichever that is.
+fn as_pattern(path: str) -> str {
+    let out = gambit.paths.to_slash(path)
+    for sign in ["[", "]", "{", "}", "*", "\\"] {
+        out = out.replace(sign, "?")
+    }
+    if out.ends_with("/") { out[0..out.len() - 1].clone() } else { out }
 }
 
 /// One name of a file: its full path, and the one from the project when it is inside.
@@ -198,41 +280,62 @@ struct Names {
 
 /// A file as a call names it and as it is after following links: a link to a forbidden file is that
 /// file.
-fn names_from(root: str, full: str, real: str) -> Vec<FileName> needs { std.sys.Fs } {
-    let out: Vec<FileName> = [FileName.new(root, full)]
+fn names_from(root: str, at: gambit.paths.Located) -> Vec<FileName> needs { std.sys.Fs } {
+    let out: Vec<FileName> = [FileName.new(root, at.full)]
     // No link is left in `real`. When it is in the folder all the same, then that has none either.
-    let real_root = if gambit.paths.contains(root, real) { root.clone() } else { std.sys.Fs.resolve(root) ?? root.clone() }
+    let real_root = if gambit.paths.contains(root, at.real) { root.clone() } else { gambit.paths.locate(root, ".").real }
     // The call can also name the real file while the folder is a link.
-    if real != full || real_root != root {
-        out.push(FileName.new(real_root, real))
+    if at.real != at.full || real_root != root {
+        out.push(FileName.new(real_root, at.real))
     }
     out
 }
 
 fn names_of(place: Place, target: str) -> Names needs { std.sys.Fs } {
-    let full = gambit.paths.resolve(if place.start.is_empty() { place.root } else { place.start }, target)
-    let real = std.sys.Fs.resolve(full) ?? full.clone()
-    let names = Names { own: names_from(place.root, full, real) }
+    let at = gambit.paths.locate(if place.start.is_empty() { place.root } else { place.start }, target, place.folders())
+    let names = Names { own: names_from(place.root, at) }
     for folder in place.beyond {
-        names.beyond.append_move(names_from(folder, full, real))
+        names.beyond.append_move(names_from(folder, at))
+    }
+    // Nothing in the project is a skill that is installed as a link.
+    if !place.shelves.is_empty() && !gambit.paths.contains(place.root, at.real) {
+        for name in names_on_shelf(gambit.skills.linked_folders(place.shelves), at.real) {
+            names.beyond.push(FileName.new(place.root, name))
+        }
     }
     if !place.start.is_empty() {
-        let usual = gambit.paths.resolve(place.root, target)
-        names.usual = .Some(names_from(place.root, usual, std.sys.Fs.resolve(usual) ?? usual.clone()))
+        names.usual = .Some(names_from(place.root, gambit.paths.locate(place.root, target, place.folders())))
     }
     names
 }
 
+/// The names of a file in the skills that are links to the folder it is in.
+fn names_on_shelf(linked: Vec<(str, str)>, real: str) -> Vec<str> {
+    linked.filter({ one => gambit.paths.contains(one.1, real) }).map { one => gambit.paths.join(one.0, gambit.paths.display(one.1, real)) }
+}
+
+/// The folders the user works in; see `gambit.paths.locate`.
+fn Place.folders(place: Place) -> Vec<str> {
+    let out = place.beyond.clone()
+    out.push(place.root.clone())
+    if place.home is .Some(home) {
+        out.push(home.clone())
+    }
+    out
+}
+
 /// Whether a path rule covers a file. `stops` tells rules that deny or ask from those that allow.
-fn is_named(place: Place, pattern: str, names: Names, stops: bool) -> bool {
-    let .Some(rule) = PathRule.new(place.home, pattern) else { return false }
-    let is_own = names.own.any { name => rule.matches(name) }
+fn is_named(place: Place, pattern: str, names: Names, stops: bool) -> bool needs { std.sys.Fs } { are_named(PathRule.all(place, pattern, stops), names, stops) }
+
+fn are_named(rules: Vec<PathRule>, names: Names, stops: bool) -> bool {
+    let is_near = names.own.any({ file => rules.any { rule => rule.matches(file) } })
+    let is_far = names.beyond.any({ file => rules.any { rule => rule.matches(file) } })
     if stops {
-        return is_own || names.beyond.any({ name => rule.matches(name) })
+        return is_near || is_far
     }
     match names.usual {
-        .Some(usual) => usual.any({ name => rule.matches(name) }) && (is_own || names.beyond.any({ name => rule.matches(name) })),
-        .None => is_own,
+        .Some(usual) => usual.any({ file => rules.any { rule => rule.matches(file) } }) && (is_near || is_far),
+        .None => is_near,
     }
 }
 
@@ -241,7 +344,7 @@ fn rule_matches(place: Place, rule: Rule, call: gambit.tools.CallFacts) -> bool 
 }
 
 /// The same with the names of `call.paths`.
-fn rule_names(place: Place, rule: Rule, call: gambit.tools.CallFacts, files: Vec<Names>) -> bool {
+fn rule_names(place: Place, rule: Rule, call: gambit.tools.CallFacts, files: Vec<Names>) -> bool needs { std.sys.Fs } {
     let (name, limit) = split_rule(rule.text)
     if !names_call(name, call) && (call.also.is_empty() || !names_tool(name, call.also)) {
         return false
@@ -267,8 +370,9 @@ fn rule_names(place: Place, rule: Rule, call: gambit.tools.CallFacts, files: Vec
     if !call.roles.is_empty() {
         return if stops { call.roles.contains(argument) } else { !call.roles.any({ role => role != argument }) }
     }
+    let rules = if files.is_empty() { [] } else { PathRule.all(place, argument, stops) }
     for names in files {
-        if is_named(place, argument, names, stops) == stops {
+        if are_named(rules, names, stops) == stops {
             return stops
         }
     }
@@ -374,6 +478,8 @@ pub struct ReadGuard {
     /// Folders that rules are measured from, as written and after following links.
     roots: Vec<(str, str)> = [],
     denied: Vec<PathRule> = [],
+    /// Skills that are links, and where each really is.
+    linked: Vec<(str, str)> = [],
     is_shut: bool = false,
 }
 
@@ -388,15 +494,16 @@ fn ReadGuard.new(place: Place, rules: Vec<Rule>, tool: str) -> ReadGuard needs {
     let denied: Vec<PathRule> = []
     for rule in rules {
         let (name, limit) = split_rule(rule.text)
-        if rule.action == Action.Deny && limit is .Some(pattern) && one_of(tool, rule_tools(name)) && PathRule.new(place.home, pattern) is .Some(one) {
-            denied.push(one.clone())
+        if rule.action == Action.Deny && limit is .Some(pattern) && one_of(tool, rule_tools(name)) {
+            denied.append_move(PathRule.all(place, pattern, true))
         }
     }
-    let guard = ReadGuard { start: if place.start.is_empty() { place.root.clone() } else { place.start.clone() }, denied }
+    let guard = ReadGuard { start: if place.start.is_empty() { place.root.clone() } else { place.start.clone() }, denied, linked: if denied.is_empty() { [] } else { gambit.skills.linked_folders(place.shelves) } }
     if !guard.denied.is_empty() {
-        guard.roots.push((place.root.clone(), std.sys.Fs.resolve(place.root) ?? place.root.clone()))
-        for folder in place.beyond {
-            guard.roots.push((folder.clone(), std.sys.Fs.resolve(folder) ?? folder.clone()))
+        let folders = place.beyond.clone()
+        folders.push(place.root.clone())
+        for folder in folders {
+            guard.roots.push((folder.clone(), gambit.paths.locate(folder, ".").real))
         }
     }
     guard
@@ -413,6 +520,9 @@ pub fn ReadGuard.allows(guard: ReadGuard, name: str, real: str) -> bool {
     for (root, real_root) in guard.roots {
         names.push(FileName.new(root, full))
         names.push(FileName.new(real_root, real))
+    }
+    for other in names_on_shelf(guard.linked, real) {
+        names.push(FileName.new(guard.start, other))
     }
     !guard.denied.any { rule => names.any { file => rule.matches(file) } }
 }

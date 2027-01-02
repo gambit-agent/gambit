@@ -53,8 +53,18 @@ A change counts from the next call on, also while Gambit works.
 - **Deny and ask are not.** They also find the command in chains, in `$(…)`, behind `sudo` and in `bash -c "…"`.
 - **They are guard rails, not a sandbox.** A script can still do what a rule forbids typing, and `Read(.env)` does not stop `cat .env`. Keys that Gambit knows are [hidden](#hidden-keys) in what the command prints. The [sandbox](sandbox.md) limits where commands write and whether they use the network, but they can still read everything you can. For code you do not trust, use a container or a separate account.
 - **Leaving the sandbox always asks**, also in Auto, unless a rule names that command. See [Running a command outside](sandbox.md#running-a-command-outside).
+- **No file tool gets past a deny or ask rule by another name of the file.** These rules also hold when a call names the file through a link, as `~/x`, or in other capitals, on Linux, too. One that begins with `**/`, such as `Read(**/private.md)`, also holds outside of the project. An allow rule covers no more than it says.
 - Allow rules do not apply in Plan mode where it forbids something.
 - For an agent in a worktree, deny and ask rules hold for its folder and for the project. Allow rules cover what they cover in the project.
+
+### Paths on Windows
+
+Rules and file tools take `/c/Users/me/x`, as Git Bash writes it, for `C:/Users/me/x`. File tools refuse a path that could get around a rule, in every mode:
+
+- one on another computer, such as `//server/share/x`, unless the project or your home folder is there;
+- a device, such as `CON` or `NUL`;
+- a name that ends in a dot or a space or has a `:` in it: to Windows, `.env.` is the file `.env`;
+- a link that leads to one of these.
 
 ### Text typed into a program
 
@@ -99,7 +109,7 @@ Gambit looks for keys on your computer and keeps them from the model. Where a co
 It knows the keys in:
 
 - your environment: variables with names such as `GITHUB_TOKEN` or `DB_PASSWORD`, and passwords in addresses;
-- `.env` files of the project and of the folders in it, such as `.env.local`, and others when a tool or a command names them. Samples such as `.env.example` do not count;
+- `.env` files of the project and of the folders in it, such as `.env.local`, and others when a tool or a command names them. For file tools, a link to one counts as well, whatever it is called. Samples such as `.env.example` do not count;
 - the settings of Gambit and its MCP servers, the login of `codex`, `~/.aws`, and what an editor gives to its servers.
 
 What happens then:

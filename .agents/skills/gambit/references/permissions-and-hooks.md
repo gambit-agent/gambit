@@ -38,6 +38,8 @@ Rules come before the mode: `deny`, then `ask`, then `allow`.
 
 Yours are in `~/.gambit/permission-rules.json`, for all projects or one. A repository can share some in `.gambit/permissions.json`; its `allow` rules count only when the folder is trusted. `/permissions` lists all that apply. `/permissions deny Bash(git push:*)` adds one for this project, with `everywhere` at the end for all; `allow` and `ask` work the same, and `/permissions remove <rule>` takes one away. `A` in a permission question adds an `allow` rule. Changes apply to the next call, also while Gambit works.
 
+`deny` and `ask` rules for files also hold when a call names the file through a link, as `~/x` or in other capitals, and with `**/` at the start also outside of the project. `allow` covers no more than it says.
+
 Rules are guard rails, not a sandbox (there is one, see below): `Read(.env)` does not stop a script that reads the file. Known keys are hidden in what it prints, see below. They do not limit what the user types after `!`.
 
 ## Auto-review
