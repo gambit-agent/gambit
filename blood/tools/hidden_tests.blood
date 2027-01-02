@@ -1,0 +1,293 @@
+/// What tools print must not have a key in it, wherever it was cut.
+namespace gambit.tools
+
+const SECRET: str = "sk-FAKE-0123456789abcdefghijklmnop"
+const HIDDEN: str = "[hidden: OPENAI_API_KEY]"
+
+priv fn knowing(root: str) -> Workspace {
+    Workspace { root: root.clone(), vault: gambit.secrets.Vault.open([("OPENAI_API_KEY", SECRET.clone())], [gambit.secrets.Place { path: root.clone(), kind: .Folder }]) }
+}
+
+/// Whether ten letters of the key stand somewhere.
+priv fn has_part(text: str) -> bool {
+    for i in 8..SECRET.len() - 9 {
+        if text.contains(SECRET[i..i + 10]) {
+            return true
+        }
+    }
+    false
+}
+
+/// Runs a command as the board does. Answers with the result and all that was heard of it.
+priv fn heard(ws: Workspace, text: str, keep_end: bool = false) -> (str, str) needs { std.sys.Fs, std.sys.Process } {
+    let all = std.bytes.Bytes.new()
+    let result = match try run_command(ws, Command { text: text.clone(), folder: ws.root.clone(), timeout_ms: .Some(20_000) }, { => false }, { bytes => all.push_bytes(bytes) }, keep_end) {
+        .Ok((said, _)) => said.clone(),
+        .Err(error) => error.message.clone(),
+    }
+    (result, std.text.from_utf8_lossy(all))
+}
+
+test "a command prints no key, not even in two pieces or to the other stream" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("hidden")?
+        let ws = Workspace { bash: gambit.paths.bash_program(), ..knowing(temp.path()) }
+        let (one, heard_one) = heard(ws, "printf 'a ${SECRET[0..14]}'; sleep 0.3; printf '${SECRET[14..]} b\\n'; echo ${SECRET} >&2")
+        // Stopped in the middle of it.
+        let (half, heard_half) = heard(ws, "printf 'a ${SECRET[0..24]}'")
+        // A key that is made while the command runs.
+        let (fresh, heard_fresh) = heard(ws, "echo NEW_TOKEN=aqwe1111bqwe > .env; cat .env")
+        temp.close()?
+        assert one.contains("stdout:\na ${HIDDEN} b\n") && one.contains("stderr:\n${HIDDEN}")
+        // The two streams are heard as they come, so the other one can stand in between.
+        assert heard_one.split(HIDDEN).len() == 3 && !has_part(one) && !has_part(heard_one)
+        assert half.contains("a ${HIDDEN}") && !has_part(half) && !has_part(heard_half)
+        assert fresh.contains("NEW_TOKEN=[hidden: NEW_TOKEN]") && heard_fresh == "NEW_TOKEN=[hidden: NEW_TOKEN]\n"
+    }
+}
+
+test "a command that names a .env in a folder below shows marks" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("hidden")?
+        let ws = Workspace { bash: gambit.paths.bash_program(), ..knowing(temp.path()) }
+        for name in ["one", "two", "three"] {
+            std.sys.Fs.make_dir_all("${ws.root}/${name}") ?? ()
+            std.sys.write_text("${ws.root}/${name}/.env", "DEEP_TOKEN=${name}-1234-qwert\n") ?? ()
+        }
+        let (direct, _) = heard(ws, "cat ./one/.env")
+        let (moved, _) = heard(ws, "cd two && cat .env")
+        let (sourced, _) = heard(ws, "set -a; . \"three/.env\"; env | grep DEEP")
+        temp.close()?
+        for said in [direct, moved, sourced] {
+            assert said.contains("DEEP_TOKEN=[hidden: DEEP_TOKEN]") && !said.contains("1234-qwert")
+        }
+    }
+}
+
+test "no part of a key is left where an output was cut" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("hidden")?
+        let ws = Workspace { bash: gambit.paths.bash_program(), ..knowing(temp.path()) }
+        // Lines of 39 bytes, so that every cut goes through some key: at 60,000, at half of it and at 1 MB.
+        let (start, all) = heard(ws, "yes '${SECRET}123' | head -n 30000")
+        let (both, _) = heard(ws, "yes '${SECRET}123' | head -n 30000", true)
+        temp.close()?
+        assert start.contains(HIDDEN) && !has_part(start) && !has_part(both) && !has_part(all)
+        assert all == "${HIDDEN}123\n".repeat(30000)    }
+}
+
+test "scripts and commands in files get no key either" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("hidden")?
+        let ws = Workspace { bash: gambit.paths.bash_program(), ..knowing(temp.path()) }
+        let plain = run_bash_plain(ws, "{\"command\":\"echo ${SECRET}; echo ${SECRET} >&2; exit 1\"}", { => false })
+        let quiet = try run_quietly(ws, "echo ${SECRET}", 20_000_000_000, { => false })
+        // A hook may have to give a key to a call, so what it prints is left alone.
+        let hook = try run_with_input(shell_command(ws, Command { text: "echo ${SECRET}", folder: ws.root.clone(), timeout_ms: .None }), "", 20_000_000_000, { => false })
+        temp.close()?
+        assert plain.text.contains(HIDDEN) && !has_part(plain.text) && !has_part(plain.shown)
+        assert quiet?.stdout == "${HIDDEN}\n"
+        assert hook?.stdout == "${SECRET}\n"
+    }
+}
+
+test "reading a file shows marks, and every line where it is" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed } {
+        std.sys.Fs.make_dir_all("/w/app")?
+        let ws = Workspace { bash: "bash", ..knowing("/w") }
+        // At the place where a long line is cut, and where one piece of the file ends.
+        let long = "${"x".repeat(MAX_LINE_CHARS - 20)}${SECRET}"
+        let text = "one ${SECRET}\n${long}\n${"y".repeat(99)}\n"
+        while text.len() < CHUNK - 10 {
+            text.push("${"z".repeat(99)}\n")
+        }
+        text.push("${SECRET}\nlast\n")
+        std.sys.write_text("/w/a.txt", text)?
+        let shown = run_read(ws, "{\"path\":\"a.txt\"}")
+        assert shown.contains("1: one ${HIDDEN}\n") && !has_part(shown) && shown.contains("... (line truncated")
+        let total = text.lines().len()
+        let end = run_read(ws, "{\"path\":\"a.txt\",\"offset\":${total - 1}}")
+        assert end.contains("${total - 1}: ${HIDDEN}\n${total}: last\n") && end.contains("total ${total} lines")
+        // A file with keys in a folder that is not looked after.
+        std.sys.write_text("/w/app/.env", "A=1\nDEEP_TOKEN=aqwe1111bqwe\nTLS_KEY=\"${PEM}\"\n")?
+        let deep = run_read(ws, "{\"path\":\"app/.env\"}")
+        assert deep.contains("2: DEEP_TOKEN=[hidden: DEEP_TOKEN]\n3: TLS_KEY=\"-----BEGIN PRIVATE KEY-----\n4: [hidden: TLS_KEY line 2]\n5: [hidden: TLS_KEY line 3]\n6: -----END")
+    }
+}
+
+priv fn run_read(ws: Workspace, arguments: str, name: str = "read") -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } { alone(ws, name, arguments, { _, _ => true }, { => false }).text.clone() }
+
+test "what was just written is read with marks, too" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/w")?
+        let ws = Workspace { bash: "bash", ..knowing("/w") }
+        std.sys.write_text("/w/.env", "K=${SECRET}\n")?
+        let latest = "K=${SECRET}\nL=${"x".repeat(1_990)}${SECRET}\n"
+        let shown = provide { Drafts.Of(move latest) } { read_path(ws, ReadArgs { path: ".env" })? }
+        assert shown.contains("1: K=${HIDDEN}\n") && !has_part(shown)
+    }
+}
+
+/// Remembers one text for every file.
+layer Drafts.Of(move text: str): Drafts {
+    fn claim(paths: Vec<str>) {}
+    fn release(paths: Vec<str>) {}
+    fn recall(path: str) -> Option<str> { .Some(text.clone()) }
+    fn keep(path: str, text: str) {}
+}
+
+test "a search shows marks, also where it cuts a long line" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed } {
+        std.sys.Fs.make_dir_all("/w/app")?
+        let ws = Workspace { bash: "bash", ..knowing("/w") }
+        std.sys.write_text("/w/a.txt", "key ${SECRET}\nkey ${"x".repeat(MAX_LINE_CHARS - 20)}${SECRET}\n")?
+        let found = run_read(ws, "{\"pattern\":\"key\"}", "grep")
+        assert found.contains("a.txt:1:key ${HIDDEN}\n") && found.contains("a.txt:2:key x") && !has_part(found)
+        std.sys.write_text("/w/app/.env", "DEEP_TOKEN=aqwe1111bqwe\n")?
+        assert run_read(ws, "{\"pattern\":\"TOKEN\",\"path\":\"app/.env\"}", "grep").contains("DEEP_TOKEN=[hidden: DEEP_TOKEN]")
+    }
+}
+
+test "the result of a change has no key, even where it is cut" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed } {
+        std.sys.Fs.make_dir_all("/w")?
+        let ws = Workspace { bash: "bash", ..knowing("/w") }
+        let lines = "K=${SECRET} 123\n".repeat(3_000)
+        std.sys.write_text("/w/.env", "A=1\n${lines}")?
+        let result = alone(ws, "write", "{\"path\":\".env\",\"content\":${std.json.encode("${"K=${HIDDEN} 123\nL=1\n".repeat(3_000)}")}}", { _, _ => true }, { => false })
+        assert result.ok && result.text.contains(HIDDEN) && !has_part(result.text)
+        assert (std.sys.Fs.read_text("/w/.env") ?? "") == "K=${SECRET} 123\nL=1\n".repeat(3_000)
+    }
+}
+
+priv fn say(mut p: Plain, vault: gambit.secrets.Vault, text: str, is_over: bool = false) -> str {
+    let _ = p.feed(std.bytes.of_str(text))
+    p.take_new(vault, is_over)
+}
+
+test "a terminal shows no key, whether it wraps the line or the program does" {
+    let vault = knowing("/w").vault
+    let p = Plain.new()
+    // The terminal breaks it after column 80.
+    let first = say(mut p, vault, "${"x".repeat(60)}${SECRET} end\r\n")
+    assert first == "${"x".repeat(60)}${HIDDEN} end"
+    // A program with the whole screen breaks its lines itself.
+    let screen = say(mut p, vault, "\x1b[?1049h\x1b[2J\x1b[H${"x".repeat(60)}${SECRET[0..20]}\x1b[2;1H${SECRET[20..]} end")
+    assert screen.contains(HIDDEN) && !has_part(screen)
+    assert p.full(vault).contains(HIDDEN) && !has_part(p.full(vault))
+}
+
+test "a key that a terminal prints in two goes is hidden in both answers" {
+    let vault = knowing("/w").vault
+    for cut in 1..SECRET.len() {
+        let p = Plain.new()
+        let one = say(mut p, vault, "Key: ${SECRET[0..cut]}")
+        let two = say(mut p, vault, "${SECRET[cut..]}\r\nNext: ")
+        assert one.starts_with("Key: ") && one.len() < "Key: ".len() + LEAST_KEPT_BACK
+        let live = Plain.new()
+        let _ = live.feed(std.bytes.of_str("Key: ${SECRET[0..cut]}"))
+        assert live.full(vault).len() < "Key: ".len() + LEAST_KEPT_BACK
+        assert two.contains("${HIDDEN}\nNext:") && !two.contains(SECRET[SECRET.len() - 10..])
+    }
+}
+
+test "what only looks like the beginning of a key is told later, and nothing is lost" {
+    let vault = knowing("/w").vault
+    let p = Plain.new()
+    assert say(mut p, vault, "a sk-FAKE-") == "a "
+    assert say(mut p, vault, "no b") == "sk-FAKE-no b"
+    let q = Plain.new()
+    assert say(mut q, vault, "a sk-FAKE-") == "a "
+    assert say(mut q, vault, "", true) == "sk-FAKE-"
+    // A question is told at once.
+    let r = Plain.new()
+    assert say(mut r, vault, "Go on? s") == "Go on? s"}
+
+test "a memory has no key, and says which one is meant" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed } {
+        std.sys.Fs.make_dir_all("/w")?
+        let store = gambit.memory.Store { dir: "/m", project: "/w" }
+        let ws = Workspace { memory: .Some(store.clone()), ..knowing("/w") }
+        let result = alone(ws, "writeMemory", "{\"type\":\"project\",\"name\":\"key\",\"description\":\"d ${SECRET}\",\"content\":\"It is ${SECRET}\"}", { _, _ => true }, { => false })
+        assert result.ok
+        let all = ""
+        for memory in store.list() {
+            all.push("${memory.description} ${memory.content}")
+        }
+        assert all.contains("d ${HIDDEN}") && all.contains("It is ${HIDDEN}") && !all.contains("0123456789")
+    }
+}
+
+test "a .env is found in quotes, in a folder with a space and in capitals" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("hidden")?
+        let ws = Workspace { bash: gambit.paths.bash_program(), ..knowing(temp.path()) }
+        let said: Vec<str> = []
+        for (i, folder, name, command) in [(1u64, "my one", ".env", "cat \"my one/.env\""), (2, "my two", ".env", "cd 'my two' && cat .env"), (3, "my three", ".env", "cat my\\ three/.env"), (4, "four", ".env", "bash -c \"cat four/.env\""), (5, "five", ".ENV", "cat five/.ENV"), (6, "six", ".DEV.VARS", "cat six/.DEV.VARS")] {
+            std.sys.Fs.make_dir_all("${ws.root}/${folder}") ?? ()
+            std.sys.write_text("${ws.root}/${folder}/${name}", "DEEP_TOKEN=deep${i}-1234-qwert\n") ?? ()
+            said.push(heard(ws, command).0.clone())
+        }
+        temp.close()?
+        assert said.all { one => one.contains("DEEP_TOKEN=[hidden: DEEP_TOKEN]") && !one.contains("1234-qwert") }
+    }
+}
+
+test "rows of a full screen stay apart, except within a key" {
+    let vault = knowing("/w").vault
+    let rows: Vec<str> = ["o".repeat(80), "${"x".repeat(60)}${SECRET[0..20]}", "${SECRET[20..]} end", "p".repeat(80), "last"]
+    assert hidden_rows(vault, rows) == "${"o".repeat(80)}\n${"x".repeat(60)}${HIDDEN} end\n${"p".repeat(80)}\nlast"
+    // Half a key waits for the rest there as well.
+    let p = Plain.new()
+    let first = say(mut p, vault, "\x1b[?1049h\x1b[2J\x1b[HKey: ${SECRET[0..20]}")
+    assert first.contains("Key: ") && !first.contains("sk-FAKE") && !p.full(vault).contains("sk-FAKE")
+    assert say(mut p, vault, SECRET[20..]).contains("Key: ${HIDDEN}")
+}
+
+test "a key that ends as it begins is not cut before it is hidden" {
+    let vault = gambit.secrets.Vault.open([("A_TOKEN", "abCD1234efGH5678abCD")], [])
+    let p = Plain.new()
+    assert say(mut p, vault, "Key: abCD1234efGH5678abCD") == "Key: "
+    assert say(mut p, vault, "\r\n").contains("[hidden: A_TOKEN]")
+}
+
+test "a memory with a key in its name is refused, so that no other is written over" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed } {
+        std.sys.Fs.make_dir_all("/w")?
+        let store = gambit.memory.Store { dir: "/m", project: "/w" }
+        let ws = Workspace { memory: .Some(store.clone()), ..knowing("/w") }
+        let result = alone(ws, "writeMemory", "{\"type\":\"project\",\"name\":\"about ${SECRET}\",\"description\":\"d\",\"content\":\"c\"}", { _, _ => true }, { => false })
+        assert !result.ok && result.text.contains("Name the memory without it") && !result.text.contains("0123456789") && store.list().is_empty()
+    }
+}
+
+test "a .env in the home folder is known however the command names it" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/home/me/my app")?
+        std.sys.write_text("/home/me/my app/.env", "HOME_TOKEN=home-1234-qwert\n")?
+        for text in ["cat ~/'my app'/.env", "cat \"$$HOME/my app/.env\"", "cat \"$${HOME}/my app/.env\"", "cd ~ && cat 'my app/.env'", "cd \"$$HOME/my app\" && cat .env"] {
+            let ws = Workspace { home: "/home/me", ..knowing("/w") }
+            learn_from(ws, Command { text: text.clone(), folder: "/w", timeout_ms: .None })
+            assert ws.vault.hide("home-1234-qwert") == "[hidden: HOME_TOKEN]"
+        }
+    }
+    assert as_bash_reads(.Windows, "C:/Users/me", "/d/app/.env") == "d:/app/.env" && as_bash_reads(.Windows, "", "/d") == "d:/" && as_bash_reads(.Posix, "/home/me", "/d/app") == "/d/app"
+    assert as_bash_reads(.Posix, "/home/me", "~you/x") == "~you/x" && as_bash_reads(.Posix, "", "~/x") == "~/x" && as_bash_reads(.Posix, "/home/me", "$$HOMES") == "$$HOMES"
+}
+
+test "a key after a row of wide letters is found in both rows" {
+    let vault = knowing("/w").vault
+    let row = "${"漢".repeat(30)}${SECRET[0..20]}"
+    assert std.text.str_width(row) == 80 && hidden_rows(vault, [row, SECRET[20..].clone()]) == "${"漢".repeat(30)}${HIDDEN}"
+}
+
+test "half a key at the end of a program in a terminal is hidden, also over two rows, and a few letters are not" {
+    let vault = knowing("/w").vault
+    for (text, wanted) in [("Key: ${SECRET[0..20]}", "Key: ${HIDDEN}"), ("${"x".repeat(70)}${SECRET[0..20]}", "${"x".repeat(70)}${HIDDEN}"), ("Key: ${SECRET[0..8]}", "Key: ${SECRET[0..8]}"), ("Key: ${SECRET}", "Key: ${HIDDEN}")] {
+        let p = Plain.new()
+        assert say(mut p, vault, text, true) == wanted && p.full(vault, true) == wanted
+        let screen = Plain.new()
+        let _ = screen.feed(std.bytes.of_str("\x1b[?1049h\x1b[2J\x1b[H${text}"))
+        assert screen.full(vault, true) == wanted
+    }
+}

@@ -90,6 +90,32 @@ test "signing in waits for the user, and a login is renewed" {
     }
 }
 
+test "a renewed login is used at once, and hidden from then on like the one before" {
+    provide { crypto.Unaudited, http.DnsLookup, std.sys.Host, tls.Unaudited, http.tls.Live, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("gambit-renew")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path().clone()
+        let (old, renewal) = ("old-1a2b3c4d5e6f", "r1-9z8y7x6w5v4u")
+        let fresh = token("{\"https://api.openai.com/auth\":{\"chatgpt_account_id\":\"acc\"},\"exp\":99999999999}")
+        std.sys.write_text("${root}/config.json", "{\"providers\":{\"chatgpt\":{\"accessToken\":\"${old}\",\"refreshToken\":\"${renewal}\",\"expiresAt\":1,\"accountId\":\"acc\"}}}")?
+        let mine = Keys { data_dir: root.clone(), home: root.clone(), vault: gambit.secrets.Vault.open([], [gambit.secrets.Place { path: "${root}/config.json", kind: .Json }]) }
+        // A moment ago somebody has looked for keys. The new one has to be known all the same.
+        mine.vault.look()
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let issuer = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}"
+        let (access, asked) = scope {
+            let server = fork { serve(listener, [("200 OK", "{\"access_token\":\"${fresh}\",\"refresh_token\":\"r2-0a9b8c7d6e5f\",\"expires_in\":3600}")]) }
+            let access = try mine.chatgpt_access(issuer)
+            mine.vault.look(0)
+            (access, std.tasks.Task.join_ok(move server))
+        }
+        assert access?.key == fresh && asked.len() == 1 && asked[0].contains(renewal)
+        assert !mine.vault.hide_latest("${old} ${renewal} ${fresh} r2-0a9b8c7d6e5f").contains("a9b8") && mine.vault.hide_latest(fresh.clone()) == "[hidden: chatgpt accessToken]"
+        assert mine.vault.hide_latest(old.clone()) == "[hidden: chatgpt accessToken]"
+    }
+}
+
 test "the login of codex is read from its own file" {
     provide { std.sys.Host, http.DnsLookup, tls.Unaudited, http.tls.Live } {
         let dir = std.r#test.TempDir.with_prefix("gambit-codex")?
@@ -259,6 +285,14 @@ test "what was learned about a server is gone when another Gambit connects anoth
         write_server(folder, "http://one/v1", "b", "yy")?
         let _ = (mine.saved(.OpenAI), mine.saved(.Custom))
         assert mine.proven_window("custom:m", 0) == 30_000
+        // Nor is a file that is half written, or gone for a moment.
+        let file = gambit.paths.join(folder, "config.json")
+        std.sys.write_text(file, "{\"providers\": {\"custom\"")?
+        assert mine.saved(.Custom) == Credential {}
+        std.sys.Fs.remove(file)?
+        assert mine.saved(.Custom) == Credential {}
+        write_server(folder, "http://one/v1", "b", "yyyy")?
+        assert mine.saved(.Custom).baseURL == .Some("http://one/v1") && mine.proven_window("custom:m", 0) == 30_000
         write_server(folder, "http://two/v1", "b", "zzz")?
         let _ = (mine.saved(.OpenAI), mine.saved(.Custom))
         assert mine.proven_window("custom:m", 0) == 0 && mine.proven_window("openai:m", 0) == 30_000
@@ -280,6 +314,17 @@ test "a key is not remembered from settings that are a link to another file" {
     }
 }
 
+test "a login that could not be saved is hidden all the same" {
+    let vault = gambit.secrets.Vault.open([("MY_TOKEN", "envi1234ment")], [])
+    vault.add_new("chatgpt", ["", "envi1234ment", "fresh-0a9b8c7d6e5f"])
+    assert vault.hide_latest("envi1234ment fresh-0a9b8c7d6e5f") == "[hidden: MY_TOKEN] [hidden: chatgpt key]"
+    provide { crypto.Unaudited, http.DnsLookup, std.sys.Host, tls.Unaudited, http.tls.Live } {
+        // A key that no file has.
+        let keys = Keys { variables: [("GAMBIT_CUSTOM_BASE_URL", "http://127.0.0.1:1/v1"), ("GAMBIT_CUSTOM_API_KEY", "sk-FAKE-0123456789abcdef")], vault: gambit.secrets.Vault.open([], []) }
+        assert keys.access(.Custom)?.vault.hide_latest("sk-FAKE-0123456789abcdef") == "[hidden: custom key]"
+    }
+}
+
 test "the secrets of all providers are known, and nothing else" {
     provide { std.sys.MemFs } {
         std.sys.Fs.make_dir_all("/d")?
@@ -293,7 +338,7 @@ test "the addresses of all providers are known" {
     provide { std.sys.MemFs } {
         std.sys.Fs.make_dir_all("/g")?
         std.sys.write_text("/g/config.json", "{\"providers\":{\"custom\":{\"baseURL\":\"https://a.test/k3y\"},\"zai\":{\"apiKey\":\"x\"}}}")?
-        assert Keys { data_dir: "/g", variables: [("LMSTUDIO_BASE_URL", "http://b.test"), ("GAMBIT_MODEL", "m")] }.addresses() == ["http://b.test", "https://a.test/k3y"]
+        assert Keys { data_dir: "/g", variables: [("LMSTUDIO_BASE_URL", "http://b.test"), ("OLLAMA_HOST", "http://c.test"), ("AWS_ENDPOINT_URL_BEDROCK_RUNTIME", "http://d.test"), ("GAMBIT_MODEL", "m")] }.addresses() == ["http://b.test", "http://c.test", "http://d.test", "https://a.test/k3y"]
     }
 }
 
@@ -307,6 +352,19 @@ test "the logins of other programs are secrets, too" {
         for wanted in ["codex-made-up-key", "codex-made-up-at", "codex-made-up-rt", "AKIAMADEUP", "aws-made-up-1", "aws-made-up-2", "aws-made-up-3"] {
             assert found.contains(wanted)
         }
+        // Without a home folder, when a variable says where they are.
+        assert Keys { variables: [("AWS_CONFIG_FILE", "/h/.aws/credentials")] }.secrets().contains("aws-made-up-1")
         assert !found.contains("me") && !found.contains("eu-west-1") && Keys {}.secrets().is_empty()
     }
+}
+
+test "the id of a key for AWS is hidden with the key, also one for a while" {
+    provide { crypto.Unaudited, http.DnsLookup, std.sys.Host, tls.Unaudited, http.tls.Live } {
+        let id = "ASIAMADEUP12345678"
+        let keys = Keys { variables: [("AWS_ENDPOINT_URL", "http://127.0.0.1:1"), ("AWS_REGION", "eu-west-1"), ("AWS_ACCESS_KEY_ID", id.clone()), ("AWS_SECRET_ACCESS_KEY", "aws/9x8y/1a2b3c"), ("AWS_SESSION_TOKEN", "tok-9x8y-1a2b3c")], vault: gambit.secrets.Vault.open([], []) }
+        assert keys.access(.Bedrock)?.access_key == id
+        assert !keys.vault.hide_latest("${id} aws/9x8y/1a2b3c tok-9x8y-1a2b3c").contains("9x8y") && !keys.vault.hide_latest(id.clone()).contains("MADEUP")
+    }
+    // From the environment, before anybody has asked for it.
+    assert !gambit.secrets.Vault.open([("AWS_ACCESS_KEY_ID", "ASIAMADEUP1234567890")], []).hide_latest("ASIAMADEUP1234567890").contains("MADEUP")
 }

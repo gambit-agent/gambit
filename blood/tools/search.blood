@@ -88,8 +88,8 @@ fn compile_search(pattern: str) -> LineSearch fails { ToolError } {
     }
 }
 
-/// Appends `name:line:text` for each matching line of `data`.
-fn search_text(search: LineSearch, name: str, data: [u8], mut out: std.bytes.Bytes) {
+/// Appends `name:line:text` for each matching line of `data`, without the keys in it.
+fn search_text(ws: Workspace, search: LineSearch, name: str, data: [u8], mut out: std.bytes.Bytes) {
     let line_number: u64 = 1
     let counted: u64 = 0
     let from: u64 = 0
@@ -110,7 +110,7 @@ fn search_text(search: LineSearch, name: str, data: [u8], mut out: std.bytes.Byt
         let stop = if end > start && data[end - 1] == '\r' { end - 1 } else { end }
         if regex.is_match_bytes(search.line, data[start..stop]) {
             out.push_str("${name}:${line_number}:")
-            out.push_str(clip_line(std.text.from_utf8_lossy(data[start..stop])))
+            out.push_str(clip_line(ws.vault.hide_latest(std.text.from_utf8_lossy(data[start..stop]))))
             out.push_byte('\n')
         }
         from = end + 1
@@ -131,6 +131,7 @@ fn search_files(ws: Workspace, args: GrepArgs, visible: |str, str| -> bool) -> s
     let filter: Option<walk.Glob> = if glob.is_empty() { .None } else { .Some(walk.Glob.parse(gambit.paths.to_slash(glob))) }
     let out = std.bytes.Bytes.new()
     let data = std.bytes.Bytes.new()
+    ws.vault.look()
     each_file(ws, args.path, filter, visible, { name, path =>
         data.clear()
         let read = try {
@@ -139,8 +140,12 @@ fn search_files(ws: Workspace, args: GrepArgs, visible: |str, str| -> bool) -> s
         } catch {
             std.sys.IoError { .. } => false
         }
+        if gambit.secrets.is_env_file(std.path.file_name(path) ?? "") {
+            ws.vault.learn(path)
+            ws.vault.look()
+        }
         if read && !is_binary(data) {
-            search_text(search, name, data, mut out)
+            search_text(ws, search, name, data, mut out)
         }
         out.len() <= MAX_RESULT_CHARS
     })?

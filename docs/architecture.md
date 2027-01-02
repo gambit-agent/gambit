@@ -18,6 +18,7 @@ flowchart TD
   TOOLS["gambit.tools, web, mcp, script"]
   GUARD["gambit.permissions, hooks"]
   MODELS["gambit.providers, accounts"]
+  KEYS["gambit.secrets"]
   SAVED["gambit.session, usage, changes, memory, trace"]
 
   APP --> TUI
@@ -33,6 +34,9 @@ flowchart TD
   AGENT --> GUARD
   AGENT --> MODELS
   LAUNCH --> SAVED
+  TOOLS --> KEYS
+  MODELS --> KEYS
+  SAVED --> KEYS
 ```
 
 The three front ends share everything below `gambit.launch`. Each implements the service `Frontend`
@@ -47,6 +51,7 @@ network.
 | `gambit.paths` | Path rules of the host, home, project root, which `bash` | `std.path` |
 | `gambit.files` | Text files people edit too, with a YAML header | `yaml` |
 | `gambit.config` | `.env`, environment and `~/.gambit` settings | `config` |
+| `gambit.secrets` | Which keys there are, a mark in the place of each in what the model and the disk get, and the key back in files | `regex`, `std.hot` |
 | `gambit.providers` | Models of all providers behind one request and one answer: chat completions, OpenAI's responses, Anthropic's messages, Ollama's chat, Bedrock's Converse | `http`, `crypto`, `s3.sigv4`, `schedule`, `std.Json` |
 | `gambit.accounts` | Keys and logins, ChatGPT sign-in, lists of models with windows and prices | `http` |
 | `gambit.tools` | What the model can do. One struct per tool gives parser and JSON Schema | `walk`, `regex`, `diff`, `std.JsonSchema` |
