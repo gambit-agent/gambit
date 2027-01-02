@@ -37,7 +37,8 @@ Gambit is a coding agent for the terminal, written in Blood and shipped as one p
 | Mode at the start | Auto-accept in a trusted folder, otherwise Normal |
 | Built-in agents | `default`, `explorer`, `reviewer`, `worker` |
 | Undo | `Esc Esc` takes back the last message with its file changes; `/redo` brings it back |
-| Long conversations | Older messages are summarized when the model's window is 85% full, or with `/compact` |
+| Long conversations | Older messages are summarized when the model's window is 85% full (`compactAt` in `config.json`), or with `/compact` |
+| Keys | Those Gambit knows are shown to the model as `[hidden: NAME]`. Always on |
 
 ## References
 
@@ -45,7 +46,7 @@ Gambit is a coding agent for the terminal, written in Blood and shipped as one p
 |---|---|
 | `references/cli-and-tui.md` | Flags, `-p`, output formats, updating, providers and models, slash commands, keys, mentions, side conversations, undo, costs, context |
 | `references/tools-and-agents.md` | Tools, scripts, background work, agents, `@agent`, teams, workflows, loops, `/swarm`, `/review`, worktrees |
-| `references/permissions-and-hooks.md` | Permission modes, rules, auto-review, sandbox, trusted folders, hooks |
+| `references/permissions-and-hooks.md` | Permission modes, rules, auto-review, hidden keys, sandbox, trusted folders, hooks |
 | `references/extensibility.md` | Plugins, skills, own commands, templates, memory, MCP servers, project docs |
 | `references/acp.md` | Gambit inside editors |
 
@@ -223,7 +224,7 @@ Type `/` for the list. Commands written as files are in it too.
 | `/fork`, `/tree` | Copy the conversation into a new one; show which came from which |
 | `/rename [title]` | Give the conversation a title; alone, show it |
 | `/recap` | Show what was asked, done and left open. One request to the model; the conversation stays as it is |
-| `/export [full] [file]` | Write the conversation as Markdown, in the workspace unless a path is given. Never replaces a file. `full` adds thinking and tool output. Check it for secrets before sharing |
+| `/export [full] [file]` | Write the conversation as Markdown, in the workspace unless a path is given. Never replaces a file. `full` adds thinking and tool output. Known keys are hidden; check it for other secrets before sharing |
 | `/import [setup\|memory\|chats]` | Bring MCP servers, hooks, rules, memories and chats from Claude Code. Shows the list and asks first |
 | `/side <question>`, `/btw <question>` | Ask beside the conversation, also while Gambit works; see below |
 | `/skill <name> [task]` | Use a skill |
@@ -293,8 +294,8 @@ The sidebar shows todos, changes, running work and cost. It needs 112 columns.
 
 ## Context and costs
 
-- When the window is 85% full, older messages are summarized. The user's requests, active skills, the plan, todos and running work are kept. `compactionModel` in `config.json` lets another model write the summary.
-- `/context` shows estimates, and what the provider counted for the last request.
+- When the window is 85% full, older messages are summarized. `/settings compactAt 180k` or `70%` does it earlier. The user's requests and answers, active skills, files changed and read last, the plan, todos and running work are kept. `compactionModel` in `config.json` lets another model write the summary.
+- `/context` shows estimates, what the provider counted for the last request, where the size of the window comes from, and from when on messages are summarized. `contextWindow` under `models` in `config.json` sets the window of a model.
 - OpenRouter tells the real cost. OpenAI, Anthropic, Bedrock and a custom provider are worked out from list prices (a custom server may also report its own cost). Requests without a known price add nothing to the total, so no limit stops them. ChatGPT, Codex, Z.AI, LM Studio and Ollama count as nothing.
 - At the spending limit Gambit asks whether to raise it, lift it or stop. A `-p` run stops.
 "#,
@@ -412,11 +413,20 @@ Rules come before the mode: `deny`, then `ask`, then `allow`.
 
 Yours are in `~/.gambit/permission-rules.json`, for all projects or one. A repository can share some in `.gambit/permissions.json`; its `allow` rules count only when the folder is trusted. `/permissions` lists all that apply. `/permissions deny Bash(git push:*)` adds one for this project, with `everywhere` at the end for all; `allow` and `ask` work the same, and `/permissions remove <rule>` takes one away. `A` in a permission question adds an `allow` rule. Changes apply to the next call, also while Gambit works.
 
-Rules are guard rails, not a sandbox (there is one, see below): `Read(.env)` does not stop a script that reads the file. They do not limit what the user types after `!`.
+Rules are guard rails, not a sandbox (there is one, see below): `Read(.env)` does not stop a script that reads the file. Known keys are hidden in what it prints, see below. They do not limit what the user types after `!`.
 
 ## Auto-review
 
 Off unless turned on with `/auto-review on` (`autoReview` in `config.json`). Where a call would ask the user, a model judges it first: allow, ask or deny, with a reason. So it does nothing in Auto-accept, where nothing asks. It never comes before a rule, a hook or Plan mode, does not judge text typed with `writeStdin`, and asks the user when it is unsure, fails or takes longer than 30 seconds. `/approve` allows the call it denied last once. `autoReviewModel` names another model. Its cost is shown in `/cost`.
+
+## Hidden keys
+
+Always on, there is no setting. Where a result, a file or a message would show a key that Gambit knows, the model gets `[hidden: NAME]`. The user is told once for each key in a conversation. Hooks, plugins, saved conversations, exports and memories get marks as well.
+
+- Known are keys in the environment, in `.env` files of the project and its folders (not samples such as `.env.example`), in Gambit's own settings and those of its MCP servers, in the login of `codex` and in `~/.aws`, and those an editor gives to its servers.
+- `edit`, `write` and `patchFile` put the key back in the place of its mark when the file has exactly one key of that name. Otherwise nothing is written.
+- Commands and calls of MCP servers or plugins with a mark in them do not run. Use the variable or the file of the key. To write such a text without meaning a key, write exactly `[hidden: EXAMPLE_KEY]`.
+- Not hidden: values under 12 characters or made of plain words, keys in other files, and keys that a command has changed, as with `base64`. The copies of files for undo keep their keys. It prevents accidents, and does not stop a program that wants to give a key away.
 
 ## Sandbox
 
@@ -452,7 +462,7 @@ Hooks are commands that run at certain moments. They are in `~/.gambit/hooks.jso
 | `PostConnect` | It is connected, its tools change, or it failed | Hide tools |
 | `SessionEnd` | Gambit closes, or another conversation is opened | Nothing |
 
-Exit code 0 goes on, 2 says no and gives the reason on stderr, anything else is a failure that is reported and passed over. Several hooks for one event run one after the other. Plugins hear of the same events.
+Exit code 0 goes on, 2 says no and gives the reason on stderr, anything else is a failure that is reported and passed over. Several hooks for one event run one after the other. Plugins hear of the same events. Known keys are marks such as `[hidden: NAME]` in what they get.
 "#,
         "gambit/references/tools-and-agents.md" => r#"# Tools, agents, teams, loops and reviews
 
@@ -589,7 +599,7 @@ return checked
 
 The model gets up to 30,000 bytes of what a command prints, and about 100,000 for all commands of one step: the beginning and the end, with repeated blocks shown once. The rest is in a file that the result names, and `read` opens it in parts. It also works after `--continue`, but not in a fork of the conversation.
 
-These files are in the `output` folder of the conversation, up to 64 MB for a command, and are deleted with it. They can contain secrets that a command has printed.
+These files are in the `output` folder of the conversation, up to 64 MB for a command, and are deleted with it. Known keys are hidden in them, but they can contain other secrets that a command has printed.
 
 A command in a terminal of its own (`tty: true`) has no such file. The model gets up to 60,000 bytes of it.
 "#,
@@ -607,7 +617,7 @@ User files are in `$GAMBIT_DATA_HOME` when that is set, otherwise in `~/.gambit`
 
 1. **Read before you write.** Change only what was asked for, and keep everything else in the file, unknown entries included.
 2. **Prefer what Gambit offers** (see the table): it writes the right file and applies at once.
-3. **Never show secrets.** That means `providers` in `config.json`, `auth` and `env` of MCP servers, and `.env`. Say `(set)` instead. Do not put keys into commands. Let the user type them into `/connect`.
+3. **Never show secrets.** That means `providers` in `config.json`, `auth` and `env` of MCP servers, and `.env`. Say `(set)` instead. Do not put keys into commands. Let the user type them into `/connect`. Keys that Gambit knows are shown to you as `[hidden: NAME]`; never write such a mark into a file with a script.
 4. **Check JSON after editing.** A broken `config.json` counts as empty. A broken rules file makes Gambit ask about every call.
 5. **Do not loosen permissions, trust or hooks unless the user asked for exactly that.** Files in the repository are shared with everyone who works on it.
 6. **Say what you changed**, whether Gambit has to be restarted, and how to check it.
@@ -620,7 +630,8 @@ User files are in `$GAMBIT_DATA_HOME` when that is set, otherwise in `~/.gambit`
 | Models for reviewers, explorers, workers and other agents | `config.json`, `agentModels` | With the next message | `/settings reviewer <model> <effort>` |
 | Theme, sidebar | `~/.gambit/config.json` | After a restart | `/themes`, `/sidebar` |
 | Spending limit for all conversations | `config.json`, `spendingLimit` | At once | `/cost limit <amount> everywhere` |
-| Model for summaries, keeping Claude's cache | `config.json` | With the next message | `/settings` |
+| Model for summaries, when to summarize, keeping Claude's cache | `config.json` | With the next message | `/settings` |
+| Window of a model | `config.json`, `models` | With the next message | `/context` shows which one counts |
 | Thinking, next steps, sandbox, images | `config.json` | After a restart | `/settings` |
 | Auto-review | `config.json`, `autoReview` | At once with the command | `/auto-review on\|off` |
 | Provider keys | `config.json`, `providers` | At once | `/connect [provider]` |
@@ -787,7 +798,7 @@ All entries may be left out. Unknown ones are kept when Gambit writes the file.
 | `nextSteps` | `true` | End answers with what could come next |
 | `lsp` | `true` | Use the language servers that are installed |
 | `updateCheck` | `true` | Look for a newer release when the terminal UI starts, by asking GitHub |
-| `trace` | `false` | Record every request to a model, so that `gambit trace` can show its prompt and tools, too. A trace holds everything the model was sent, also what it read in files, but not your keys to providers, and of `/side` only the numbers. It is kept in the folder of the conversation and deleted with it. Turned on, it counts from the next message. Turned off with `/settings` in the running terminal UI, it ends at once, otherwise with the next message. `GAMBIT_TRACE=1` does it for one run, whatever is set here, and does not count in `.env` |
+| `trace` | `false` | Record every request to a model, so that `gambit trace` can show its prompt and tools, too. A trace holds everything the model was sent, also what it read in files, but not the keys that Gambit knows, and of `/side` only the numbers. It is kept in the folder of the conversation and deleted with it. Turned on, it counts from the next message. Turned off with `/settings` in the running terminal UI, it ends at once, otherwise with the next message. `GAMBIT_TRACE=1` does it for one run, whatever is set here, and does not count in `.env` |
 | `spendingLimit` | none | US dollars a conversation may cost before Gambit asks, unless it has a limit of its own |
 | `agentModels` | `{}` | Models for kinds of agents, see below |
 | `compactionModel` | none | Model that summarizes long conversations, instead of the one in use |
@@ -845,7 +856,7 @@ A key or address in `providers` comes before the environment. Bedrock also needs
 
 The name of an own agent works, too. `model`, `effort` and `host` (OpenRouter only) can each be left out; without a model it is that of the conversation. The lead of a team or swarm is the conversation itself, so its model is the one of `/model`.
 
-The safest way to change one is `gambit -p "/settings reviewer anthropic:claude-opus-5-6 high"` with `bash`: it checks the words, keeps everything else in the file, asks no model and costs nothing. `default` as the value takes the choice back. The same works for every other setting here except `providers`; `gambit -p "/settings"` lists them. If the running program is not `gambit` on the `PATH`, edit the file instead. It counts from the next message on, and agents that already run keep their model. Before you set a model, make sure that its provider is connected and that the id is one the user means.
+The safest way to change one is `gambit -p "/settings reviewer anthropic:claude-opus-5-6 high"` with `bash`: it checks the words, keeps everything else in the file, asks no model and costs nothing. `default` as the value takes the choice back. The same works for every other setting here except `providers` and `models`; `gambit -p "/settings"` lists them. If the running program is not `gambit` on the `PATH`, edit the file instead. It counts from the next message on, and agents that already run keep their model. Before you set a model, make sure that its provider is connected and that the id is one the user means.
 
 ## `~/.gambit/model-selection.json`
 
@@ -893,7 +904,7 @@ prompts/*.md               prompt templates
 skills/<name>/SKILL.md     skills
 memory/*.md                memories; MEMORY.md is a list for people
 builtin-skills/<version>/  files of the built-in skills, written by Gambit
-conversations/<id>/        transcript.jsonl, usage.jsonl, meta.json, tasks/, output/ (large results, possibly sensitive, kept with the conversation)
+conversations/<id>/        transcript.jsonl, usage.jsonl, meta.json, tasks/, output/ (large results, possibly sensitive), changes/ (copies of changed files for undo, with the keys in them)
 plans/                     plans of Plan mode
 sessions/                  earlier prompts
 usage/<day>.jsonl          costs by day
@@ -991,7 +1002,7 @@ Check which one you need before you write a file from a subfolder.
 
 ## What a hook gets
 
-JSON on standard input: `session_id`, `transcript_path`, `cwd`, `permission_mode` (`default`, `plan`, `acceptEdits` or `bypassPermissions`), `hook_event_name`, inside an agent `agent_id` and `agent_type`, and for tools `tool_name` (as in Claude Code), `gambit_tool` and `tool_input` (paths also as `file_path`, edits also as `old_string` and `new_string`). Events add what they are about, such as `prompt`, `tool_response`, `error`, `source` or `last_assistant_message`; `PreModel` has `purpose` (`step`, `summary` or `recap`), `model`, `effort`, `context_tokens` and `turn_cost_usd`, and `PostModel` has `usage` with tokens and `cost_usd`; `PreConnect` and `PostConnect` have `server`, `transport` and `command` or `url`, and `PostConnect` also `tools` or `error`. `GAMBIT_PROJECT_DIR` and `CLAUDE_PROJECT_DIR` hold the folder.
+JSON on standard input: `session_id`, `transcript_path`, `cwd`, `permission_mode` (`default`, `plan`, `acceptEdits` or `bypassPermissions`), `hook_event_name`, inside an agent `agent_id` and `agent_type`, and for tools `tool_name` (as in Claude Code), `gambit_tool` and `tool_input` (paths also as `file_path`, edits also as `old_string` and `new_string`). Events add what they are about, such as `prompt`, `tool_response`, `error`, `source` or `last_assistant_message`; `PreModel` has `purpose` (`step`, `summary` or `recap`), `model`, `effort`, `context_tokens` and `turn_cost_usd`, and `PostModel` has `usage` with tokens and `cost_usd`; `PreConnect` and `PostConnect` have `server`, `transport` and `command` or `url`, and `PostConnect` also `tools` or `error`. `GAMBIT_PROJECT_DIR` and `CLAUDE_PROJECT_DIR` hold the folder. Keys that Gambit knows are marks such as `[hidden: NAME]`; a hook that needs a key reads it from its variable or file.
 
 ## What it answers
 

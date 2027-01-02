@@ -14,7 +14,7 @@ gambit --agent <name>        # run the conversation as an agent
 
 ![The list of saved conversations, newest first](images/resume.png)
 
-`gambit -r` and `/resume` show this list. Type to search it.
+`gambit -r` and `/resume` show this list. Type to search titles and what was said.
 
 Other entry points: `gambit acp` serves [ACP](acp.md) over stdio, `gambit install [--install-dir PATH] [--no-modify-path]` copies the running binary into the user bin directory, and `gambit update [latest|VERSION]` updates from GitHub Releases. If you have Gambit from Homebrew or Scoop, it tells you how to [update it there](../INSTALL.md#package-managers).
 
@@ -195,7 +195,7 @@ The answer comes in a view of its own, marked `SIDE`. It knows the conversation 
 | `/export notes/login.md` | This file. A path outside the project works, too |
 | `/export full ~/login.md` | Also thinking and the output of tools |
 
-It never replaces a file. **Look through it before you share it**: what Gambit has read is in there, and that can include secrets.
+It never replaces a file. **Look through it before you share it**: what Gambit has read is in there. Keys that it knows are [hidden](permissions.md#hidden-keys), but there can be other secrets.
 
 ## Undo
 
@@ -244,11 +244,13 @@ For a rule everyone on a repository should follow, use `AGENTS.md` instead.
 
 ![What fills the window: instructions, project docs, tools, messages, replies and tool results](images/context.png)
 
-`/context` shows what fills the context window: instructions, project docs, memory, tools, your messages and attached files, replies and tool results. Below that are the largest single items and tool definitions, and what would free up room. Sizes are estimates; after a request, the provider's own count is shown as well. All of it is sent with every request, so a smaller context also costs less.
+`/context` shows what fills the context window: instructions, project docs, memory, tools, your messages and attached files, replies and tool results. Below that are the largest single items and tool definitions, and what would free up room. Sizes are estimates; after a request, the provider's own count is shown as well. It also says how large the window is and who says so, and from when on older messages are summarized. All of it is sent with every request, so a smaller context also costs less.
 
 ## Long conversations
 
-When a conversation fills 85% of the model's context window, Gambit replaces the older part with a summary written by the model. It keeps your requests in your own words, along with active skills, recently changed files, the plan and running tasks. This also happens in the middle of a long turn and inside subagents. `/compact` does it right away, and `/compact <focus>` says what to concentrate on. Set `"compactionModel": "<model-id>"` in `~/.gambit/config.json` to have a cheaper model write the summaries.
+When a conversation fills 85% of the model's context window, Gambit replaces the older part with a summary written by the model. It keeps your requests and your answers to questions in your own words, along with active skills, the files it changed and read last, the todo list, the plan and running tasks. This also happens in the middle of a long turn and inside subagents. `/compact` does it right away, and `/compact <focus>` says what to concentrate on.
+
+`/settings compactAt 180k`, or a share such as `70%`, summarizes [earlier](configuration.md#settings). That costs less, but less is kept word for word. Set `"compactionModel": "<model-id>"` in `~/.gambit/config.json` to have a cheaper model write the summaries.
 
 ## Costs
 
@@ -340,12 +342,12 @@ The agent can load pages with `webFetch` and search with `webSearch`. Both ask f
 
 When the model asks for several things in one step, commands, web pages, web searches, tools of MCP servers and agents run at the same time. Changes of files, commands that change git and questions to you come one after the other.
 
-Tools read and change files only inside the workspace, except that `viewImage` can [open images elsewhere](permissions.md#images-outside-of-the-folder) and `read` opens the [saved output](#long-output-of-commands) of commands. They never change what is in `.git`. When you start Gambit in a folder of a repository you trust, they [reach the rest of it](permissions.md#folders-inside-a-repository), too. A few tools, such as those for teams and for managing MCP servers, are only listed by name until the model needs them; see [Tools on demand](mcp.md#tools-on-demand).
+Tools read and change files only inside the workspace, except that `viewImage` can [open images elsewhere](permissions.md#images-outside-of-the-folder) and `read` opens the [saved output](#long-output-of-commands) of commands. They never change what is in `.git`. When you start Gambit in a folder of a repository you trust, they [reach the rest of it](permissions.md#folders-inside-a-repository), too. A conversation begins with the tools for files, commands, web pages, todos and questions. The others, such as those for agents, memory, Plan mode and MCP servers, are loaded when they are needed; see [Tools on demand](mcp.md#tools-on-demand).
 
 ## Long output of commands
 
 The model gets up to 30,000 bytes of what a command prints, and about 100,000 for all commands of one step: the beginning and the end, with repeated blocks shown once. The rest is in a file that the result names, and `read` opens it in parts. It also works after `--continue`, but not in a fork of the conversation.
 
-These files are in the `output` folder of the conversation, up to 64 MB for a command, and are deleted with it. They can contain secrets that a command has printed.
+These files are in the `output` folder of the conversation, up to 64 MB for a command, and are deleted with it. Keys that Gambit knows are [hidden](permissions.md#hidden-keys) in them, but they can contain other secrets that a command has printed.
 
 A command in a terminal of its own (`tty: true`) has no such file. The model gets up to 60,000 bytes of it.

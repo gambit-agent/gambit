@@ -13,12 +13,12 @@ Flags:
 
 | Flag | Meaning |
 |---|---|
-| `-p`, `--prompt`, `--print TEXT` | The prompt |
+| `-p`, `--prompt`, `--print TEXT` | The prompt. One that looks like an option has to be in one word with it: `--prompt=--version` |
 | `--output-format text\|json\|stream-json` | `text` is the default; `json` prints one result line, `stream-json` one line per event |
 | `--events` | Same as `--output-format stream-json` |
 | `--verbose` | Show thinking and token usage; with `stream-json`, also tool calls. The result of a command has its `exit_code`; `is_error` says that the call itself failed. Those of agents have `agent_id` and `agent`, the title of the agent, or its id when the title is not known any more |
 | `--include-partial-messages` | With `--verbose` and `stream-json`, text as it arrives |
-| `--allowed-tools LIST` | Only these tools, such as `Read,Grep,Bash(git log:*)` |
+| `--allowed-tools LIST` | Only these tools, such as `Read,Grep,Bash(git log:*)`. A call of any other is refused |
 | `--image PATH` | Attach an [image](guide.md#images); may be repeated |
 | `--system-prompt TEXT` | Replace the system prompt |
 | `--append-system-prompt TEXT`, `--append-system-prompt-file FILE` | Add to it; may be repeated |

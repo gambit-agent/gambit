@@ -38,11 +38,20 @@ Rules come before the mode: `deny`, then `ask`, then `allow`.
 
 Yours are in `~/.gambit/permission-rules.json`, for all projects or one. A repository can share some in `.gambit/permissions.json`; its `allow` rules count only when the folder is trusted. `/permissions` lists all that apply. `/permissions deny Bash(git push:*)` adds one for this project, with `everywhere` at the end for all; `allow` and `ask` work the same, and `/permissions remove <rule>` takes one away. `A` in a permission question adds an `allow` rule. Changes apply to the next call, also while Gambit works.
 
-Rules are guard rails, not a sandbox (there is one, see below): `Read(.env)` does not stop a script that reads the file. They do not limit what the user types after `!`.
+Rules are guard rails, not a sandbox (there is one, see below): `Read(.env)` does not stop a script that reads the file. Known keys are hidden in what it prints, see below. They do not limit what the user types after `!`.
 
 ## Auto-review
 
 Off unless turned on with `/auto-review on` (`autoReview` in `config.json`). Where a call would ask the user, a model judges it first: allow, ask or deny, with a reason. So it does nothing in Auto-accept, where nothing asks. It never comes before a rule, a hook or Plan mode, does not judge text typed with `writeStdin`, and asks the user when it is unsure, fails or takes longer than 30 seconds. `/approve` allows the call it denied last once. `autoReviewModel` names another model. Its cost is shown in `/cost`.
+
+## Hidden keys
+
+Always on, there is no setting. Where a result, a file or a message would show a key that Gambit knows, the model gets `[hidden: NAME]`. The user is told once for each key in a conversation. Hooks, plugins, saved conversations, exports and memories get marks as well.
+
+- Known are keys in the environment, in `.env` files of the project and its folders (not samples such as `.env.example`), in Gambit's own settings and those of its MCP servers, in the login of `codex` and in `~/.aws`, and those an editor gives to its servers.
+- `edit`, `write` and `patchFile` put the key back in the place of its mark when the file has exactly one key of that name. Otherwise nothing is written.
+- Commands and calls of MCP servers or plugins with a mark in them do not run. Use the variable or the file of the key. To write such a text without meaning a key, write exactly `[hidden: EXAMPLE_KEY]`.
+- Not hidden: values under 12 characters or made of plain words, keys in other files, and keys that a command has changed, as with `base64`. The copies of files for undo keep their keys. It prevents accidents, and does not stop a program that wants to give a key away.
 
 ## Sandbox
 
@@ -78,4 +87,4 @@ Hooks are commands that run at certain moments. They are in `~/.gambit/hooks.jso
 | `PostConnect` | It is connected, its tools change, or it failed | Hide tools |
 | `SessionEnd` | Gambit closes, or another conversation is opened | Nothing |
 
-Exit code 0 goes on, 2 says no and gives the reason on stderr, anything else is a failure that is reported and passed over. Several hooks for one event run one after the other. Plugins hear of the same events.
+Exit code 0 goes on, 2 says no and gives the reason on stderr, anything else is a failure that is reported and passed over. Several hooks for one event run one after the other. Plugins hear of the same events. Known keys are marks such as `[hidden: NAME]` in what they get.

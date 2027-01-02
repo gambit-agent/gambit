@@ -101,7 +101,7 @@ Type `/` for the list. Commands written as files are in it too.
 | `/fork`, `/tree` | Copy the conversation into a new one; show which came from which |
 | `/rename [title]` | Give the conversation a title; alone, show it |
 | `/recap` | Show what was asked, done and left open. One request to the model; the conversation stays as it is |
-| `/export [full] [file]` | Write the conversation as Markdown, in the workspace unless a path is given. Never replaces a file. `full` adds thinking and tool output. Check it for secrets before sharing |
+| `/export [full] [file]` | Write the conversation as Markdown, in the workspace unless a path is given. Never replaces a file. `full` adds thinking and tool output. Known keys are hidden; check it for other secrets before sharing |
 | `/import [setup\|memory\|chats]` | Bring MCP servers, hooks, rules, memories and chats from Claude Code. Shows the list and asks first |
 | `/side <question>`, `/btw <question>` | Ask beside the conversation, also while Gambit works; see below |
 | `/skill <name> [task]` | Use a skill |
@@ -171,7 +171,7 @@ The sidebar shows todos, changes, running work and cost. It needs 112 columns.
 
 ## Context and costs
 
-- When the window is 85% full, older messages are summarized. The user's requests, active skills, the plan, todos and running work are kept. `compactionModel` in `config.json` lets another model write the summary.
-- `/context` shows estimates, and what the provider counted for the last request.
+- When the window is 85% full, older messages are summarized. `/settings compactAt 180k` or `70%` does it earlier. The user's requests and answers, active skills, files changed and read last, the plan, todos and running work are kept. `compactionModel` in `config.json` lets another model write the summary.
+- `/context` shows estimates, what the provider counted for the last request, where the size of the window comes from, and from when on messages are summarized. `contextWindow` under `models` in `config.json` sets the window of a model.
 - OpenRouter tells the real cost. OpenAI, Anthropic, Bedrock and a custom provider are worked out from list prices (a custom server may also report its own cost). Requests without a known price add nothing to the total, so no limit stops them. ChatGPT, Codex, Z.AI, LM Studio and Ollama count as nothing.
 - At the spending limit Gambit asks whether to raise it, lift it or stop. A `-p` run stops.

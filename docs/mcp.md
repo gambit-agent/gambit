@@ -91,19 +91,22 @@ They ask before they run, except in Auto mode. What a server says about its own 
 The definition of a tool is sent with every request, and a large server can add
 tens of thousands of tokens that way. So the model gets some tools only by name:
 
-- the management tools above, and those for agent teams, always;
-- all `mcp__` tools, when their definitions take more than 2,000 tokens together.
+- most of Gambit's own, such as those for agents, teams, workflows, loops, scripts,
+  memory, Plan mode and managing MCP servers;
+- all `mcp__` tools, when their definitions take more than 1,000 tokens together.
   `GAMBIT_MAX_DIRECT_MCP_TOKENS` changes that limit. With `0` they are always
   loaded on demand, and with a very high number never.
 
 Moving tools out of the request only happens when the on-demand set is worth at
-least 500 tokens, since the two loader tools would otherwise save nothing; the
-management and team tools alone already clear that bar.
+least 500 tokens, since the two loader tools would otherwise save nothing. What
+you ask for by name is there from the start: tools in `--allowed-tools` or in the
+`tools` of an agent. A command such as `/team`, or `@agent`, brings its tools along.
 
-Two tools stand in for them. `findTools` lists the names and returns the
-description and parameters of the ones asked for, or of those that match a
-search. `useTool` calls one. What was loaded stays in the conversation, so the
-list of tools never changes and the prompt cache stays intact.
+Two tools stand in for them. `findTools` says what there is and returns the
+description and parameters of what is asked for, or of what matches a search.
+Gambit's own tools come in groups, such as `teams`, with how to use them. `useTool`
+calls one. What was loaded stays in the conversation, so the list of tools does
+not change and the prompt cache stays intact.
 
 A call made this way is the same as a direct one everywhere else: permission
 prompts, rules such as `mcp__github__create_issue`, `allowed-tools`, hooks and

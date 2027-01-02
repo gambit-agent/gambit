@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **Keys are hidden from the model.** Gambit knows the keys in your environment, in the `.env` files of the project, in its own settings, and in those of `codex` and AWS. Where a command or a file would show one, the model, hooks and saved conversations get a mark such as `[hidden: STRIPE_API_KEY]`, and you are told once. When the model changes such a file, the key stays in it. This prevents accidents, and does not stop a program that wants to give a key away. See [docs/permissions.md](docs/permissions.md#hidden-keys).
+- **You can choose when a long conversation is summarized**: `/settings compactAt 180k`, or a share of the window such as `70%`, for all models or for one. Without it, 85% of the window counts as before. See [docs/configuration.md](docs/configuration.md#settings).
+- **The window of a model can be set by hand**, with `contextWindow` under `models` in `config.json`, for servers that do not say it or say it wrong. `/context` shows which window counts and who says so. Gambit tells you when it has to assume one.
+- `gambit -p` takes a prompt that looks like an option when it is in one word with it: `--prompt=--version`.
+
+### Changed
+- **A conversation starts with much less.** The tools and instructions for agents, teams, workflows, loops, scripts, memory, Plan mode and managing MCP servers are only loaded when they are needed. What the provider has cached stays good when a server, a skill or a memory is added meanwhile.
+- Tools of MCP servers are sent in full up to 1,000 tokens together instead of 2,000. `GAMBIT_MAX_DIRECT_MCP_TOKENS` changes that.
+- The descriptions of all skills together get about 2,000 characters in each request instead of 8,000. With more, each is shortened, and the last skills are only named.
+- A summary of older messages is read from the provider's cache when that is possible, which costs less. It also keeps your answers to questions, and which files were read.
+- The spending limit is typed in the dialog of `/settings`, and no longer in the message field.
+- A model needs a window of at least 12,000 tokens instead of 8,000.
+
+### Fixed
+- **An agent, and a run with `--allowed-tools`, can only call the tools it was given.** Before, other tools were not offered, but a model that called one all the same got it.
+- A `.env` that is a pipe no longer keeps Gambit from starting.
+- Files attached to the first message are no longer part of the title of a conversation.
+
 ## [0.34.2] — 2027-01-01
 
 ### Changed

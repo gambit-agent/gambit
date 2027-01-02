@@ -51,7 +51,7 @@ A change counts from the next call on, also while Gambit works.
 
 - **Allow is strict.** It covers a single simple command. `Bash(git add:*)` does not allow `git add . && rm x`, pipes or redirects.
 - **Deny and ask are not.** They also find the command in chains, in `$(…)`, behind `sudo` and in `bash -c "…"`.
-- **They are guard rails, not a sandbox.** A script can still do what a rule forbids typing, and `Read(.env)` does not stop `cat .env`. The [sandbox](sandbox.md) limits where commands write and whether they use the network, but they can still read everything you can. For code you do not trust, use a container or a separate account.
+- **They are guard rails, not a sandbox.** A script can still do what a rule forbids typing, and `Read(.env)` does not stop `cat .env`. Keys that Gambit knows are [hidden](#hidden-keys) in what the command prints. The [sandbox](sandbox.md) limits where commands write and whether they use the network, but they can still read everything you can. For code you do not trust, use a container or a separate account.
 - **Leaving the sandbox always asks**, also in Auto, unless a rule names that command. See [Running a command outside](sandbox.md#running-a-command-outside).
 - Allow rules do not apply in Plan mode where it forbids something.
 - For an agent in a worktree, deny and ask rules hold for its folder and for the project. Allow rules cover what they cover in the project.
@@ -89,6 +89,31 @@ The reviewing model answers with **allow**, **ask** or **deny** and a reason. Al
 - **What it costs:** one request for each call it looks at. They count toward the conversation and its limit, under Auto-review in `/cost`. A cheaper model can do it, with `"autoReviewModel": "<model-id>"` in `~/.gambit/config.json`.
 
 A model can be wrong. Forbid with a [rule](#rules) what must never happen.
+
+## Hidden keys
+
+Gambit looks for keys on your computer and keeps them from the model. Where a command, a file or a search would show one, the model gets a mark with its name, such as `[hidden: STRIPE_API_KEY]`. This is always on, in every mode, and for agents, `gambit -p` and editors as well.
+
+![Gambit changes the port in a .env file. The key in it is shown as a mark, before and after the change](images/hidden-key.png)
+
+It knows the keys in:
+
+- your environment: variables with names such as `GITHUB_TOKEN` or `DB_PASSWORD`, and passwords in addresses;
+- `.env` files of the project and of the folders in it, such as `.env.local`, and others when a tool or a command names them. Samples such as `.env.example` do not count;
+- the settings of Gambit and its MCP servers, the login of `codex`, `~/.aws`, and what an editor gives to its servers.
+
+What happens then:
+
+- **You are told once** for each key in a conversation. What you type and the files you attach with `@` are looked through, too.
+- **Files keep their keys.** When the model changes a file that has a key, the key is put back in the place of its mark. If that is not clear, nothing is written, and the model is told why.
+- **A mark is never used as a key.** A command, or a call of an MCP server or a plugin, that has one in it does not run. Commands can use the key through its variable or its file, as before.
+- **Hooks and plugins** get marks, too, and so do saved conversations, exports, memories and `stream-json`. Conversations from before are shown without keys, but their files stay as they are.
+
+**It prevents accidents, and is no protection against a program that wants to give a key away.** Gambit only finds keys it knows, as programs usually print them:
+
+- A value with fewer than 12 characters, or one made of plain words, is not hidden. Neither is a key in any other file, such as `secrets.yml`.
+- A key that a command changes, for example with `base64`, is not found.
+- The copies of changed files that [undo](guide.md#undo) needs have their keys. They are in the folder of the conversation in `~/.gambit`.
 
 ## Trusted folders
 

@@ -63,7 +63,7 @@ network.
 | `gambit.script` | Scripts of the model that call tools | `lua` |
 | `gambit.skills` | Installed and built-in skills and their instructions | `html` |
 | `gambit.pack` | Puts the built-in skills and the schemas of the tools into the source. Only for working on Gambit | |
-| `gambit.prompt` | System prompt: built-in text, workspace, project docs, environment. `fit` leaves out what is about tools someone does not have | |
+| `gambit.prompt` | System prompt: built-in text, workspace, project docs, environment. The built-in text is put together from what the run has (`lean.blood`) | |
 | `gambit.mentions` | `@file` in a message: suggesting and attaching | `walk`, `fuzzy` |
 | `gambit.permissions` | Modes, rules, trust, reading shell commands | `walk` globs |
 | `gambit.guardian` | Auto-review: a model that judges a call before the user is asked | |
@@ -128,10 +128,13 @@ conversation, searches in many files, edits, scripts, images, many agents, a pro
    Hooks may hold it back. The model is told the time, the mode, what runs in the background and what
    changed in the repository since its last turn (`blood/launch/begin.blood`). That is saved with the
    message and not put into the system prompt, where it would cost the provider's cache.
+   For the same reason the system prompt and the list of tools are settled with the first request and
+   kept. A new server, skill, memory or goal is told at the end (`blood/agent/start.blood`).
 2. `gambit.agent.run_turn` asks the model, runs the tools it calls, and goes on until it answers
    without calling any, or 200 steps are over. Between two steps it reads new messages of the user and
    reports of agents, checks the spending limit, and summarizes older messages when the window is 85%
-   full (`gambit.compaction`).
+   full, or from `compactAt` on (`gambit.compaction`). While the provider still has the conversation in its
+   cache, the request for the summary begins like the last one, so that most of it is read from there.
    With `--max-minutes` the model is told a few times how much is left. On Linux the environment in the
    system prompt has the processors and the memory it may use, also in a container
    (`blood/prompt/capacity.blood`). That is read once and shared by agents.
@@ -153,8 +156,11 @@ answer first when it is on, and otherwise the user is asked. Then the tool runs,
 - Edits of the same file wait for each other (`Drafts`), so agents that work side by side lose
   nothing. What was just written is remembered instead of read again.
 - What tools change is noted in `gambit.changes`, for the change viewer and for undo.
-- Tools of large MCP servers, and rarely used ones, are only named in a request. `findTools` and
-  `useTool` load and call them.
+- Tools of large MCP servers, and those that most tasks do not need, are only named in a request.
+  `findTools` and `useTool` load and call them. Gambit's own come in groups, each with its instructions
+  (`blood/agent/subsystems.blood`).
+- Keys are replaced by marks in every result before hooks, the model or the disk get it. The file tools put
+  them back, and a command or server never gets a mark (`gambit.secrets`).
 
 ## The board: agents and other work beside a conversation
 

@@ -13,7 +13,7 @@ All entries may be left out. Unknown ones are kept when Gambit writes the file.
 | `nextSteps` | `true` | End answers with what could come next |
 | `lsp` | `true` | Use the language servers that are installed |
 | `updateCheck` | `true` | Look for a newer release when the terminal UI starts, by asking GitHub |
-| `trace` | `false` | Record every request to a model, so that `gambit trace` can show its prompt and tools, too. A trace holds everything the model was sent, also what it read in files, but not your keys to providers, and of `/side` only the numbers. It is kept in the folder of the conversation and deleted with it. Turned on, it counts from the next message. Turned off with `/settings` in the running terminal UI, it ends at once, otherwise with the next message. `GAMBIT_TRACE=1` does it for one run, whatever is set here, and does not count in `.env` |
+| `trace` | `false` | Record every request to a model, so that `gambit trace` can show its prompt and tools, too. A trace holds everything the model was sent, also what it read in files, but not the keys that Gambit knows, and of `/side` only the numbers. It is kept in the folder of the conversation and deleted with it. Turned on, it counts from the next message. Turned off with `/settings` in the running terminal UI, it ends at once, otherwise with the next message. `GAMBIT_TRACE=1` does it for one run, whatever is set here, and does not count in `.env` |
 | `spendingLimit` | none | US dollars a conversation may cost before Gambit asks, unless it has a limit of its own |
 | `agentModels` | `{}` | Models for kinds of agents, see below |
 | `compactionModel` | none | Model that summarizes long conversations, instead of the one in use |
@@ -71,7 +71,7 @@ A key or address in `providers` comes before the environment. Bedrock also needs
 
 The name of an own agent works, too. `model`, `effort` and `host` (OpenRouter only) can each be left out; without a model it is that of the conversation. The lead of a team or swarm is the conversation itself, so its model is the one of `/model`.
 
-The safest way to change one is `gambit -p "/settings reviewer anthropic:claude-opus-5-6 high"` with `bash`: it checks the words, keeps everything else in the file, asks no model and costs nothing. `default` as the value takes the choice back. The same works for every other setting here except `providers`; `gambit -p "/settings"` lists them. If the running program is not `gambit` on the `PATH`, edit the file instead. It counts from the next message on, and agents that already run keep their model. Before you set a model, make sure that its provider is connected and that the id is one the user means.
+The safest way to change one is `gambit -p "/settings reviewer anthropic:claude-opus-5-6 high"` with `bash`: it checks the words, keeps everything else in the file, asks no model and costs nothing. `default` as the value takes the choice back. The same works for every other setting here except `providers` and `models`; `gambit -p "/settings"` lists them. If the running program is not `gambit` on the `PATH`, edit the file instead. It counts from the next message on, and agents that already run keep their model. Before you set a model, make sure that its provider is connected and that the id is one the user means.
 
 ## `~/.gambit/model-selection.json`
 

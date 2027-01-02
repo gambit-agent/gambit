@@ -175,6 +175,10 @@ In an agent there are `agent_id` and
 `agent_type`. File tools have their path as `path` and as `file_path`.
 `GAMBIT_PROJECT_DIR` and `CLAUDE_PROJECT_DIR` are the project folder.
 
+Keys that Gambit knows are [hidden](permissions.md#hidden-keys): a hook gets a mark
+such as `[hidden: STRIPE_API_KEY]`. When it gives a mark back in `updatedInput`, the
+call has the key again. A hook that needs a key itself reads it from its variable or file.
+
 With `UserPromptSubmit`, `hidden_context` is text sent to the model without
 being shown as the user's message: the instruction and mentioned files of
 `/team`, the skill content of `/skill`, or the note about agents a message

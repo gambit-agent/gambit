@@ -44,7 +44,7 @@ The choice is kept for later sessions. `-m <id>` sets the model for one start. A
 Start [LM Studio](https://lmstudio.ai/docs/local-server) or [Ollama](https://ollama.com/download), get a model there, and use `/connect ollama` or `/connect lmstudio`. The address that Gambit offers is right when it runs on the same computer. It costs nothing, and the conversation stays on your computer. Web pages, MCP servers and commands still use the network.
 
 - **The model has to be able to call tools**, and needs a window of at least 12,000 tokens; more is much better. The list of Ollama's models marks those that cannot.
-- **Window of Ollama:** Gambit asks for what the model's Modelfile sets (`num_ctx`), and otherwise for up to 32,768 tokens. A larger one needs more memory: `GAMBIT_OLLAMA_CONTEXT_LENGTH=65536` in your environment asks for that. A model never gets more than it can take.
+- **Window of Ollama:** Gambit asks for what the model's Modelfile sets (`num_ctx`), and otherwise for up to 32,768 tokens. A larger one needs more memory: `GAMBIT_OLLAMA_CONTEXT_LENGTH=65536` in your environment asks for that. `contextWindow` in the [settings](#settings) does it for one model, and comes before the variable. A model never gets more than it can take.
 - **On another computer** in your network, type its address, such as `http://192.168.1.20:11434`. Without `https://`, anybody on the way can read what is sent, a key included.
 - How hard a model of Ollama thinks can be chosen with `/model` in the terminal UI, but not in editors.
 
@@ -97,7 +97,7 @@ This is new, and has only been tried with a server made for the tests, not with 
 
 ![The settings: a model for each kind of agent, and how Gambit works and looks](images/settings.png)
 
-- `Up` and `Down` move, and typing searches. `Enter` changes the chosen setting: it opens the list of models or themes, or takes the next choice. `Left` and `Right` go through the choices, and `Del` takes yours back.
+- `Up` and `Down` move, and typing searches. `Enter` changes the chosen setting: it opens the list of models or themes, takes the next choice, or lets you type a value, for the spending limit and for when to summarize. `Left` and `Right` go through the choices, and `Del` takes yours back.
 - `/settings <name> <value>` does the same without the dialog, also with `gambit -p` and in editors: `/settings reviewer anthropic:claude-sonnet-5-6 medium`. `/settings reviewer default` takes it back. `/settings` alone lists all of them there.
 - Or tell Gambit what you want, such as "use Sonnet for reviews from now on". It knows these settings.
 
@@ -112,7 +112,7 @@ They live in `~/.gambit/config.json` (under `GAMBIT_DATA_HOME` when set), and ev
 | `nextSteps` | `true` | End answers with what could come next |
 | `lsp` | `true` | Use [language servers](lsp.md) |
 | `updateCheck` | `true` | Look for a [newer release](../INSTALL.md#update) when the terminal UI starts, by asking GitHub |
-| `trace` | `false` | Record every request to a model, so that `gambit trace` can show its prompt and tools, too. A trace holds everything the model was sent, also what it read in files, but not your keys to providers, and of `/side` only the numbers. It is kept in the folder of the conversation and deleted with it. Turned on, it counts from the next message. Turned off with `/settings` in the running terminal UI, it ends at once, otherwise with the next message. `GAMBIT_TRACE=1` does it for one run, whatever is set here, and does not count in `.env` |
+| `trace` | `false` | Record every request to a model, so that `gambit trace` can show its prompt and tools, too. A trace holds everything the model was sent, also what it read in files, but not the [keys that Gambit knows](permissions.md#hidden-keys), and of `/side` only the numbers. It is kept in the folder of the conversation and deleted with it. Turned on, it counts from the next message. Turned off with `/settings` in the running terminal UI, it ends at once, otherwise with the next message. `GAMBIT_TRACE=1` does it for one run, whatever is set here, and does not count in `.env` |
 | `imageProtocol` | `"blocks"` | How [images](guide.md#images) are drawn: `blocks`, `auto` (sharp where the terminal can), `kitty` or `sixel` |
 | `sandbox` | `false` | Confine the commands that Gambit runs: `true`, or `{"enabled": true, "network": false, "writable": ["..."]}`; see [Sandbox](sandbox.md) |
 | `spendingLimit` | none | US dollars a conversation may cost before Gambit asks, unless it has a limit of its own |
@@ -183,7 +183,7 @@ They also count in a `.env` file in the folder where Gambit starts, except for t
 | `GAMBIT_DATA_HOME` ¹ | Folder instead of `~/.gambit` |
 | `WORKSPACE_ROOT` ¹ | Workspace instead of the current folder |
 | `GAMBIT_MODEL`, `OPENROUTER_MODEL` | Model when none was chosen |
-| `GAMBIT_MAX_DIRECT_MCP_TOKENS` | How large the tools of MCP servers may be before they are only [listed by name](mcp.md#tools-on-demand) (2,000) |
+| `GAMBIT_MAX_DIRECT_MCP_TOKENS` | How large the tools of MCP servers may be before they are only [listed by name](mcp.md#tools-on-demand) (1,000) |
 | `GAMBIT_IMAGE_PROTOCOL` | The same as `imageProtocol`, and comes before it |
 | `PROJECT_DOC_MAX_BYTES` | Most that `AGENTS.md` files add to the prompt (64,000) |
 | `PROJECT_DOC_FALLBACK_FILENAMES` ¹ | Names to try where there is no `AGENTS.md`, separated by commas |
@@ -212,7 +212,7 @@ They also count in a `.env` file in the folder where Gambit starts, except for t
 Gambit keeps its things in `~/.gambit/` (or `GAMBIT_DATA_HOME`), never in the repository. `config.json` and `mcp-oauth.json` hold keys, so do not share them:
 
 - `config.json` — settings, including provider credentials (see [Settings](#settings)).
-- `conversations/<id>/` — transcript, costs, and the agents and commands of a conversation. `output/` has the [long output](guide.md#long-output-of-commands) of its commands, which can contain secrets.
+- `conversations/<id>/` — transcript, costs, and the agents and commands of a conversation. `output/` has the [long output](guide.md#long-output-of-commands) of its commands, which can contain secrets that are not [hidden](permissions.md#hidden-keys). `changes/` has copies of changed files for undo, with the keys in them.
 - `memory/` — memories as Markdown files; `MEMORY.md` there is a generated list.
 - `plans/` — plans of Plan mode.
 - `commands/`, `skills/`, `prompts/`, `agents/`, `plugins/` — your own additions.

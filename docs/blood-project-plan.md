@@ -50,7 +50,8 @@ Done means it works and is tested. Partly says what is missing. Last checked aga
 - [x] Built-in skills `gambit` and `gambit-config`, in every folder. They describe this version: change them with each feature, then run `blood run gambit.pack.main`
 - [x] Turn context: time, mode, plan file, running work, and what changed in the repository since the last turn
 - [x] Next steps, which Tab takes over into the composer, and goals with `/goal`, in loops and `-p` too
-- [x] Compaction, by itself when the window is 85% full and with `/compact [focus]`; `compactionModel` in `config.json`. The plan, todos and running work are carried over
+- [x] Compaction, by itself when the window is 85% full, or earlier with `compactAt`, and with `/compact [focus]`; `compactionModel` in `config.json`. The plan, todos and running work are carried over
+- [x] Known keys are hidden from the model, hooks and saved conversations, and put back into files (`gambit.secrets`)
 - [x] Undo with `Esc Esc` and `/redo`, files included, also after a restart; `/fork`, `/tree`
 - [x] Usage records shared with the TypeScript version, `/cost`, `/context` with all parts of the original, spending limits per conversation or for all
 - [x] Images: `Ctrl+V`, dropped files, `--image`, kept with the conversation, `Ctrl+Y` to look at them. Drawn with half blocks, or sharply with `imageProtocol`. Partly: no AVIF
@@ -61,7 +62,8 @@ Done means it works and is tested. Partly says what is missing. Last checked aga
 
 - [x] OpenRouter, with the choice of a host for a model
 - [x] OpenAI, Anthropic, ChatGPT sign-in, LM Studio, Z.AI, Ollama, Amazon Bedrock, any OpenAI-compatible server (`custom`), `/connect`; `codex/` models with the login of the `codex` program
-- [ ] For `custom`: a window and prices set by hand, for servers whose list has none, and more than one such server
+- [x] The window of a model set by hand: `models` in `config.json`
+- [ ] For `custom`: prices set by hand, for servers whose list has none, and more than one such server
 - [x] New attempts after network errors and when a provider is busy (`schedule`)
 - [x] What a model thought goes back to it with the next request, also after a restart
 
