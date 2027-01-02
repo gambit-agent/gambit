@@ -1,0 +1,241 @@
+namespace gambit.paths
+
+/// A disk that also knows `a long folder` and `secret-notes.txt` by short names, as Windows does.
+layer std.sys.Fs.WithShortNames: std.sys.Fs needs { std.sys.Fs } {
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } { std.sys.Fs.stat(path.replace("ALONGF~1", "a long folder").replace("SECRET~1.TXT", "secret-notes.txt"))? }
+    ..
+}
+
+/// A disk where following a link ends where `ways` says, as the disk in memory does not know links of Windows.
+layer std.sys.Fs.WithWays(move ways: Vec<(str, str)>): std.sys.Fs needs { std.sys.Fs } {
+    fn stat_follow_os(path: std.path.OsPath) -> std.sys.Stat fails { std.sys.IoError } {
+        let name = path.display_safe()
+        for (link, place) in ways {
+            if name == link || name.starts_with("${link}/") {
+                name = "${place}${name[link.len()..]}"
+            }
+        }
+        std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(name))?
+    }
+    ..
+}
+
+/// Leaves the file `/asked` when somebody looks at a path that holds `never`.
+layer std.sys.Fs.Watched(move never: str): std.sys.Fs needs { std.sys.Fs } {
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } {
+        if to_slash_in(.Windows, path).contains(never) {
+            std.sys.Fs.write("/asked", [])?
+        }
+        std.sys.Fs.stat(path)?
+    }
+    fn list(dir: str) -> Vec<std.sys.DirEntry> fails { std.sys.IoError } {
+        if to_slash_in(.Windows, dir).contains(never) {
+            std.sys.Fs.write("/asked", [])?
+        }
+        std.sys.Fs.list(dir)?
+    }
+    ..
+}
+
+priv fn put(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parts = path.split("/")
+    std.sys.Fs.make_dir_all(std.text.join(parts.slice(0, parts.len() - 1), "/"))?
+    std.sys.write_text(path, "x")?
+}
+
+/// Where a path of Windows is, with `/` between its parts.
+priv fn windows(base: str, path: str, known: Vec<str> = []) -> (str, str, str) needs { std.sys.Fs } {
+    let at = locate_in(.Windows, base, path, known)
+    (to_slash_in(.Windows, at.full), to_slash_in(.Windows, at.real), at.refused)
+}
+
+test "other computers and devices are refused before the disk is asked" {
+    provide { std.sys.MemFs } {
+        put("C:/w/a.md")?
+        std.sys.Fs.symlink("//192.0.2.11/share", "C:/w/away")?
+        std.sys.Fs.symlink("\\\\?\\UNC\\192.0.2.11\\share", "C:/w/device")?
+        std.sys.Fs.symlink("C:/w/away", "C:/w/second")?
+        provide { std.sys.Fs.Watched("") } {
+            for path in [
+                "//192.0.2.11/share/x", "\\\\192.0.2.11\\share\\x", "/\\host/share", " //host/share/x ", "//?/C:/w/a.md", "\\\\?\\UNC\\host\\share\\x", "\\\\.\\pipe\\x", "C:a.md", "C:", "//home/bob/x", "//home/anabel/x",
+            ] {
+                assert !windows("C:/w", path, ["//home/ana"]).2.is_empty()
+            }
+        }
+        assert !std.sys.Fs.exists("/asked")?
+        for (path, link) in [("away/x", "away/"), ("away/SECRET~1.TXT", "away/"), ("device/x", "device/"), ("second/deep/x", "second/"), ("second/deep/x", "away/"), ("C:/w/away/x", "//"), ("src/../away/x", "away/")] {
+            provide { std.sys.Fs.Watched(link.clone()) } { assert windows("C:/w", path).2.starts_with("leads to another computer") }
+        }
+        assert !std.sys.Fs.exists("/asked")?
+        // What only looks like one is a file here, and a folder the user works in is free.
+        assert windows("C:/w", "x//host").2.is_empty() && windows("C:/w", "//home/ana/a.md", ["//home/ana"]) == ("//home/ana/a.md", "//home/ana/a.md", "") && windows("//srv/work/app", "src/a.md").2.is_empty() && !windows("//srv/work/app", "../../other/a.md").2.is_empty()
+        assert locate_in(.Posix, "/w", "//host/share", []).full == "/host/share"
+    }
+}
+
+test "links are followed part by part" {
+    provide { std.sys.MemFs } {
+        put("C:/out/deep/b.md")?
+        put("C:/w/src/a.md")?
+        for (target, link) in [("C:/out", "C:/w/link"), ("\\\\?\\C:\\out", "C:/w/junction"), ("../out/deep", "C:/w/near"), ("/out", "C:/w/rooted"), ("link/deep", "C:/w/twice"), ("C:/w/two", "C:/w/one"), ("C:/w/one", "C:/w/two")] {
+            std.sys.Fs.symlink(target, link)?
+        }
+        provide { std.sys.Fs.WithWays([("C:/w/link", "C:/out"), ("C:/w/junction", "C:/out"), ("C:/w/near", "C:/out/deep"), ("C:/w/rooted", "C:/out"), ("C:/w/twice", "C:/out/deep")]) } {
+            for (path, real) in [
+                ("link/deep/b.md", "C:/out/deep/b.md"), ("junction/deep/b.md", "C:/out/deep/b.md"), ("near/b.md", "C:/out/deep/b.md"), ("rooted/deep/b.md", "C:/out/deep/b.md"), ("twice/b.md", "C:/out/deep/b.md"), ("link/../src/a.md", "C:/w/src/a.md"),
+                ("new/c.md", "C:/w/new/c.md"), ("link/new/c.md", "C:/out/new/c.md"), (".", "C:/w"), ("C:/w/src", "C:/w/src"),
+            ] {
+                assert windows("C:/w", path) == (to_slash_in(.Windows, resolve_in(.Windows, "C:/w", path)), real.clone(), "")
+            }
+        }
+        // Windows has the last word, for a new file about the folder it is going to be in.
+        for path in ["link/deep/b.md", "link/deep/new.md", "link/deep"] {
+            assert provide { std.sys.Fs.WithWays([("C:/w/link/deep", "C:/w/src"), ("C:/w/src/b.md", "C:/w/src/a.md")]) } { windows("C:/w", path) }.2 == "leads to another place than its links say"
+        }
+        assert windows("C:/w", "one/x").2 == "cannot be followed"
+        std.sys.Fs.make_dir_all("/w")?
+        std.sys.Fs.symlink("/w/again", "/w/again")?
+        assert locate_in(.Posix, "/w", "again/x", []).refused == "cannot be followed"
+    }
+}
+
+test "a link of Windows that can be read in two ways is refused" {
+    provide { std.sys.MemFs } {
+        put("C:/out/deep/b.md")?
+        put("C:/w/src/a.md")?
+        std.sys.Fs.symlink("C:/out/deep", "C:/w/link")?
+        let i: u64 = 0
+        for target in ["missing/../away", "missing/a/../../away", "link/../away", "src/../away", "../w/link/../away", "C:/w/link/../away", "C:away", "1:away", "src./a.md", "src /a.md", "src:x/a.md", "a.md::$$DATA"] {
+            i += 1
+            std.sys.Fs.symlink(target, "C:/w/to${i}")?
+            for path in ["to${i}", "to${i}/new.md"] {
+                assert !windows("C:/w", path).2.is_empty()
+            }
+        }
+    }
+}
+
+test "a link to a disk by its number is refused, unless a known folder is behind it" {
+    provide { std.sys.MemFs } {
+        for folder in ["C:/w", "C:/mnt", "C:/disk"] {
+            std.sys.Fs.make_dir_all(folder)?
+        }
+        for (target, link) in [("\\\\?\\Volume{1a-2b}\\", "C:/w/whole"), ("\\\\?\\Volume{1a-2b}\\Users\\me", "C:/w/part"), ("C:/w/part", "C:/w/second"), ("\\\\?\\Volume{1a-2b}\\", "C:/mnt/disk"), ("C:/mnt/disk/app", "C:/app")] {
+            std.sys.Fs.symlink(target, link)?
+        }
+        for path in ["whole", "whole/a.md", "part", "part/a.md", "second/a.md", "C:/mnt/disk/app/a.md", "C:/app/a.md"] {
+            assert windows("C:/w", path).2.starts_with("leads to another computer or a device")
+        }
+        // A project on a disk that is mounted in a folder. What is beside it is not meant.
+        for root in ["C:/mnt/disk/app", "C:/app"] {
+            assert provide { std.sys.Fs.WithWays([("C:/mnt/disk", "C:/disk"), ("C:/app", "C:/disk")]) } { windows(root, "new.md") } == ("${root}/new.md", "C:/mnt/disk/app/new.md", "")
+        }
+        assert !windows("C:/mnt/disk/app", "C:/w/part/a.md").2.is_empty()
+    }
+}
+
+test "names may end in any letter" {
+    provide { std.sys.MemFs } {
+        for name in ["ü", "menü", "é", "日本", "😀"] {
+            put("C:/w/${name}/${name}")?
+            assert windows("C:/w", "${name}/${name}") == ("C:/w/${name}/${name}", "C:/w/${name}/${name}", "") && windows("C:/w", "new/${name}").2.is_empty() && locate_in(.Posix, "/w", name, []).real == "/w/${name}"
+            for flavor in [std.path.PathFlavor.Windows, .Posix] {
+                for path in [name.clone(), "~${name}", "/${name}", "/c${name}"] {
+                    assert plain_in(flavor, "C:/u", path) == path
+                }
+                assert plain_in(flavor, "/u", "~/${name}") == "/u/${name}"
+            }
+            assert split_pattern("a/${name}/*${name}") == ("a/${name}", "*${name}") && !is_short_name(name) && !is_short_name("${name}~1") == (name.len() > 6) && !is_part(name, ".git")
+        }
+    }
+}
+
+test "a part that Windows takes for another one is refused" {
+    provide { std.sys.MemFs } {
+        put("C:/w/.ssh/id")?
+        for path in [".ssh./id", ".ssh /id", ".ssh.. ./id", ".ssh:x/id", ".ssh::$$INDEX_ALLOCATION/id", ".ssh/id.", ".ssh/id::$$DATA", "C:/w/.ssh./id", ".../id", "new./a.md", "new/a.md:x"] {
+            assert windows("C:/w", path).2.starts_with("has a part that ends in a dot")
+        }
+        std.sys.Fs.symlink("C:/w/NUL", "C:/w/quiet")?
+        for path in ["CON", "con", "src/Aux", "C:/w/NUL", "nul/a.md", "COM1", "lpt9", "CONIN$$", "conout$$", "quiet"] {
+            assert windows("C:/w", path).2.contains("is a device")
+        }
+        for path in ["aux.c", "NUL.txt", "COM0", "COM10", "common", "consul", ".ssh/id", "./.ssh/../.ssh/id", ".ssh/", ".", "..", "C:/", ".ssh/a.b c"] {
+            assert windows("C:/w", path).2.is_empty()
+        }
+        assert locate_in(.Posix, "/w", "a./b:c", []).refused.is_empty()
+    }
+}
+
+test "short names of Windows are the long ones, and known folders keep the name they are known by" {
+    provide { std.sys.MemFs } {
+        put("C:/a long folder/w/in/secret-notes.txt")?
+        put("C:/a long folder/w/REALLY~1.TXT")?
+        put("C:/other/secret-notes.txt")?
+        std.sys.Fs.symlink("C:/ALONGF~1/w/in", "C:/other/link")?
+        provide { std.sys.Fs.WithShortNames } {
+            let long = "C:/a long folder/w"
+            for path in ["in/SECRET~1.TXT", "./in/secret-notes.txt", "C:/ALONGF~1/w/in/SECRET~1.TXT"] {
+                assert windows(long, path) == ("${long}/in/secret-notes.txt", "${long}/in/secret-notes.txt", "")
+            }
+            assert provide { std.sys.Fs.WithWays([("C:/other/link", "${long}/in")]) } { windows("C:/other", "link/SECRET~1.TXT") } == ("C:/other/link/secret-notes.txt", "${long}/in/secret-notes.txt", "")
+            // The workspace was opened by its short name: what is in it is still found in it.
+            let root = "C:/ALONGF~1/w"
+            for path in ["in/SECRET~1.TXT", "C:/ALONGF~1/w/in/secret-notes.txt"] {
+                let (full, real, _) = windows(root, path)
+                assert full == "${root}/in/secret-notes.txt" && real == "${long}/in/secret-notes.txt" && contains_in(.Windows, root, full) && contains_in(.Windows, locate_in(.Windows, root, ".", []).real, real)
+            }
+            assert to_slash_in(.Windows, settled_in(.Windows, root)) == long && settled_in(.Windows, long) == long && settled_in(.Posix, root) == root
+            // Files that are really called that, one that is new, and one that cannot be told.
+            assert windows(long, "REALLY~1.TXT").0 == "${long}/REALLY~1.TXT" && windows(long, "NEWONE~1.TXT").0 == "${long}/NEWONE~1.TXT"
+            std.sys.Fs.link_os(std.path.OsPath.from_str("C:/other/secret-notes.txt"), std.path.OsPath.from_str("C:/other/second-notes.txt"))?
+            assert windows("C:/other", "SECRET~1.TXT").2.starts_with("has a short name")
+        }
+    }
+}
+
+test "~ is the folder in the workspace when there is one, and nothing else is looked at" {
+    provide { std.sys.MemFs } {
+        put("/p/~/a.md")?
+        put("/file/~")?
+        std.sys.Fs.make_dir_all("/broken")?
+        std.sys.Fs.symlink("/gone", "/broken/~")?
+        for (root, path, wanted) in [("/p", "~/a.md", "~/a.md"), ("/p", "~/new.md", "~/new.md"), ("/p", "~", "~"), ("/q", "~/a.md", "/home/me/a.md"), ("/file", "~/a.md", "/home/me/a.md"), ("/broken", "~/a.md", "/home/me/a.md"), ("/p", "~you/a.md", "~you/a.md")] {
+            assert meant(root, "/home/me", path) == wanted
+        }
+    }
+}
+
+test "the disks of this computer have the names that Windows gives them" {
+    if !(std.os.target() is .Windows) {
+        return
+    }
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.with_prefix("gambit-names-")?
+        let root = settled(to_slash(folder.path()))
+        defer std.r#test.TempDir.close_quiet(move folder)
+        put("${to_slash(root)}/some folder/a long name.txt")?
+        // The disk may be set to give none.
+        if exists("${root}/SOMEFO~1/ALONGN~1.TXT") {
+            assert to_slash(locate(root, "SOMEFO~1/alongn~1.txt").real) == "${to_slash(root)}/some folder/a long name.txt"
+        }
+        let began = std.perf.now_ns()
+        for path in ["//192.0.2.11/share/x", "\\\\?\\UNC\\192.0.2.11\\share\\x"] {
+            assert !locate(root, path).refused.is_empty()
+        }
+        assert std.perf.now_ns() - began < 1_000_000_000
+    }
+}
+
+test "a decision looks at each folder once, and the next one sees what has changed" {
+    provide { std.sys.MemFs } {
+        put("/w/a.md")?
+        provide { std.sys.Fs.Once } {
+            assert std.sys.Fs.stat("/w/a.md")?.kind is .File && std.sys.Fs.resolve("/w/a.md")? == "/w/a.md" && (try std.sys.Fs.stat("/w/b.md")) is .Err(error) && error.kind is .NotFound
+            std.sys.Fs.remove("/w/a.md")?
+            std.sys.Fs.symlink("/w", "/w/a.md")?
+            assert std.sys.Fs.stat("/w/a.md")?.kind is .File && std.sys.Fs.resolve("/w/a.md")? == "/w/a.md"
+        }
+        provide { std.sys.Fs.Once } { assert std.sys.Fs.stat("/w/a.md")?.kind is .Symlink && std.sys.Fs.resolve("/w/a.md")? == "/w" }
+    }
+}

@@ -77,3 +77,37 @@ test "a folder is known by every name a disk finds it under" {
         assert !is_part(part, ".git")
     }
 }
+
+test "a path as a shell writes it names the same file" {
+    for (written, plain) in [
+        ("/c/Users/me/a.md", "C:/Users/me/a.md"), ("/C/x", "C:/x"), ("/c", "C:/"), ("/c/", "C:/"), (" /d/x ", "D:/x"), ("/c\\x", "C:/x"),
+        ("~", "C:/Users/me"), ("~/", "C:/Users/me"), ("~/a/b.md", "C:/Users/me/a/b.md"), ("~\\a", "C:/Users/me/a"), ("~//a", "C:/Users/me/a"), ("~/../you", "C:/Users/you"),
+        ("//c/share", "//c/share"), ("/tmp/x", "/tmp/x"), ("/cc/x", "/cc/x"), ("/1/x", "/1/x"), ("c/x", "c/x"), ("C:/c/x", "C:/c/x"), ("~me/x", "~me/x"), ("a/~/x", "a/~/x"), ("./~/x", "./~/x"), ("", ""), ("/", "/"),
+    ] {
+        assert plain_in(.Windows, "C:\\Users\\me", written) == plain
+    }
+    for (written, plain) in [("~", "/home/me"), ("~/a", "/home/me/a"), ("~//etc/passwd", "/home/me/etc/passwd"), ("/c/x", "/c/x"), ("~\\a", "~\\a"), ("~me/x", "~me/x")] {
+        assert plain_in(.Posix, "/home/me", written) == plain
+    }
+    assert plain_in(.Posix, "", "~/a") == "~/a"
+}
+
+test "a home folder that Git Bash has written is the same as any other" {
+    for (name, value, home) in [("HOME", "/c/Users/me", "C:/Users/me"), ("USERPROFILE", "/c/Users/me", "C:/Users/me"), ("USERPROFILE", "C:\\Users\\me", "C:\\Users\\me")] {
+        provide { std.sys.Env.Fixed(std.sys.EnvMap.from([(name.clone(), value.clone())])?) } {
+            let found = home_dir_in(.Windows) ?? ""
+            assert found == home && plain_in(.Windows, found, "~/a") == plain_in(.Windows, found, "/c/Users/me/a")
+        }
+    }
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", "/c/me")])?) } { assert home_dir_in(.Posix) == .Some("/c/me") }
+}
+
+test "a folder below C:/c is the only reason not to read /c as a disk" {
+    let cases: Vec<(str, Vec<str>, str, str)> = [
+        ("C:/w", [], "/c/w/a.md", "C:/w/a.md"), ("C:/c/w", [], "/c/w/a.md", "/c/w/a.md"), ("C:/c/w", [], "/c/w", "/c/w"), ("C:/c/w", [], "/c/other/a.md", "C:/other/a.md"), ("C:/c/w", [], "/d/w/a.md", "D:/w/a.md"),
+        ("C:/w", ["C:/c/more"], "/c/more/a.md", "/c/more/a.md"), ("C:/w", ["D:/c/more"], "/c/more/a.md", "C:/more/a.md"), ("C:/", [], "/c/w/a.md", "C:/w/a.md"), ("C:/w", [], "/c//x/../y", "C:/y"),
+    ]
+    for (root, folders, path, plain) in cases {
+        assert plain_in(.Windows, "", path, root, folders) == plain
+    }
+}
