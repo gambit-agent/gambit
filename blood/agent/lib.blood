@@ -201,6 +201,8 @@ pub struct AgentConfig {
     pub agent_models: Vec<gambit.roles.ModelChoice> = [],
     /// Whether the cache of the conversation is kept by asking again.
     pub keep_cache: gambit.providers.Keep = .Not,
+    /// From when on a conversation is summarized. What `config.json` says by now counts more.
+    pub compact: gambit.config.CompactRules = gambit.config.CompactRules {},
     /// What came with the prompt. Nobody that this run starts gets it.
     pub given: Given = Given {},
     /// The conversation all this is about.
@@ -932,6 +934,9 @@ pub fn run_prompt(
         limits.add(active)
     }
     let room = Room { window: cfg.window, overhead: overhead_of(system, tools) }
+    if board is .Some(shared) {
+        room.beginning = shared.beginning(cfg)
+    }
     // Settled once for each model this run really asks.
     let checked_model = ""
     let model_checked = false
@@ -993,7 +998,10 @@ pub fn run_prompt(
         // Not for the question about running commands: a summary could use up the money or the time, and
         // cost the run the answer it has. If the request is too long, that answer stays.
         if is_made && !is_aside {
+            // Lent: a summary may begin like the last request.
+            room.system = std.mem.take(mut system)
             messages = room.fit(cfg, board, plan.model, room.held_window(cfg, plan.model, step_window), std.mem.take(mut messages), estimated, steps, context_tokens, mut usage)
+            system = std.mem.take(mut room.system)
         }
         if Frontend.stopped() {
             break
@@ -1101,7 +1109,7 @@ pub fn run_prompt(
             tools: step_tools,
             effort: plan.effort.clone(),
             host: plan.host.clone(),
-            conversation: if cfg.me.is_empty() || cfg.side { cfg.session.clone() } else { "${cfg.session}-${cfg.me}" },
+            conversation: cfg.conversation_key(),
             crowd: if cfg.batch.is_empty() { "" } else { "${cfg.batch} ${plan.model} ${plan.effort ?? ""}" },
             window: step_window,
             snapshot_source: !cfg.side && cfg.me.is_empty(),
@@ -1187,6 +1195,7 @@ pub fn run_prompt(
         if is_made && stand_in.is_none() && !Frontend.stopped() {
             let sent = if room.last == .Some(steps) { room.overhead + gambit.compaction.count_tokens(messages) } else { estimated }
             room.accepted(cfg, plan.model, turn.usage.prompt_tokens, sent)
+            room.beginning = .Some(Beginning.of(mut request, blind, turn.usage, std.sys.Clock.wall().ns))
         }
         let paid = turn.counted()
         usage = gambit.providers.usage_add(usage, paid)
@@ -1439,6 +1448,10 @@ pub fn run_prompt(
     // The end of a step is a complete point too.
     offer_snapshot(cfg, board, messages)
     let used_up: Option<UsedUp> = if error.is_some() { failure.used_up() } else { .None }
+    // What was there before this turn is kept as it is, with its own system prompt.
+    if board is .Some(shared) && room.beginning is .Some(last) && last.request.system.is_empty() {
+        shared.keep_beginning(cfg, Beginning { request: gambit.providers.ChatRequest { system: std.mem.take(mut system), ..last.request.clone() }, ..last })
+    }
     RunOutcome { text: given ?? changed ?? std.text.join(answers, "\n\n"), usage, context_tokens, steps: asked_steps, error, used_up, hurried, cut_off, interrupted: Frontend.stopped(), messages }
 }
 

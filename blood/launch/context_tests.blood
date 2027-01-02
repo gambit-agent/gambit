@@ -91,6 +91,24 @@ test "images, kept thinking, the provider's count and servers nobody asked are t
     }
 }
 
+test "/context says from when on older messages are summarized, and why" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", "/home/u")])?), std.sys.Process.Test, std.sys.Clock.Fixed } {
+        let ready = ready_in("/w")
+        assert take_apart(ready, [], [], 1_000_000).report().contains("summarized from 850k tokens on: 85% of the window (the usual value)")
+        ready.agent.compact = gambit.config.CompactRules { all: .Some(.Share { percent: 70.0 }), models: [(ready.agent.model.clone(), gambit.config.CompactAt.Tokens { count: 100_000 })] }
+        let own = take_apart(ready, [], [], 1_000_000)
+        assert own.compact_at == 100_000 && own.report().contains("`models.${ready.agent.model}.compactAt` in config.json")
+        // What a server takes counts more than what its list says.
+        ready.agent.keys.narrow_window(ready.agent.model, 60_000, 70_000)
+        ready.agent.compact = gambit.config.CompactRules {}
+        let learned = take_apart(ready, [], [], 128_000)
+        assert learned.window == 60_000 && learned.compact_at == 51_000 && learned.report().contains("of 60.0k tokens") && learned.report().contains("held to be 60k and not 128k")
+        ready.agent.compact = gambit.config.CompactRules { all: .Some(.Share { percent: 70.0 }) }
+        ready.agent.model = "another"
+        assert take_apart(ready, [], [], 1_000_000).compact_at == 700_000
+    }
+}
+
 test "the instructions are as long as what a run with few tools is sent" {
     provide { std.sys.MemFs, std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", "/home/u")])?), std.sys.Process.Test, std.sys.Clock.Fixed } {
         std.sys.Fs.make_dir_all("/w")?
