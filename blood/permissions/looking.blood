@@ -1,0 +1,432 @@
+/// Commands that look at files, such as `grep -rn x src | head`. Models use them as often as the tools for
+/// it. Two questions are asked about them, and in doubt each goes the careful way:
+///
+/// - May it run like `read` and `grep`, without a question? Only when surely nothing happens but looking, at
+///   files of the project.
+/// - Does it read a file that a rule for `Read` protects? Then the rule holds for the command, too.
+///
+/// This is a guard rail, not a sandbox: a program such as `python -c` can read any file.
+namespace gambit.permissions
+
+/// Programs that only show what is in files.
+const LOOKERS: [str; 11] = ["cat", "cmp", "cut", "diff", "grep", "head", "nl", "rg", "sed", "sort", "tail"]
+/// Those that tell of files without what is in them.
+const LISTERS: [str; 7] = ["du", "file", "find", "ls", "stat", "tree", "wc"]
+/// Programs beside them that open nothing.
+const TALKERS: [str; 5] = ["echo", "printf", "pwd", "tr", "true"]
+/// More that show files. They can do other things as well, so they run only as before.
+const READERS: [str; 21] = ["awk", "base64", "bat", "batcat", "column", "comm", "egrep", "fgrep", "fold", "gawk", "hexdump", "join", "jq", "less", "more", "od", "paste", "strings", "tac", "xxd", "yq"]
+/// More than this is not looked through for a file that a rule protects.
+const MAX_ENTRIES: u64 = 50_000
+const MAX_MATCHES: u64 = 2_000
+const MAX_STARTS: u64 = 16
+
+/// What a command looks at.
+struct Looked {
+    /// Files whose text it may show.
+    files: Vec<str> = [],
+    /// Those it only tells of.
+    listed: Vec<str> = [],
+    /// Folders it searches as a whole, and whether also what is hidden or ignored there.
+    folders: Vec<(str, bool)> = [],
+    /// It looks at nothing else.
+    is_sure: bool = true,
+}
+
+fn is_windows() -> bool { std.os.target() is .Windows }
+
+fn is_letter(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') }
+
+/// A path as the shell names it, from the folder `base`. Git Bash writes `C:/a` as `/c/a`.
+fn shell_path(base: str, word: str) -> str {
+    if is_windows() && word.len() > 2 && word.byte(0) == '/' && is_letter(word.byte(1)) && word.byte(2) == '/' {
+        return gambit.paths.resolve(base, "${word[1..2]}:${word[2..]}")
+    }
+    gambit.paths.resolve(base, word)
+}
+
+/// Whether the shell puts something else in the place of a word. The quotes are gone by now, so some quoted
+/// text counts as well.
+fn is_worked_out(word: str) -> bool {
+    if word.starts_with("~") || (word.contains("{") && (word.contains(",") || word.contains(".."))) {
+        return true
+    }
+    for i in 0..word.len() {
+        // At the end of a pattern it stands for the end of a line.
+        if word.byte(i) == '$' && i + 1 < word.len() && !has_byte("|/\\) ", word.byte(i + 1)) {
+            return true
+        }
+    }
+    false
+}
+
+/// Whether the same file could be meant in another way than it is written: `..` behind a link goes up from
+/// where that leads, and Windows has short names, streams and two kinds of slashes.
+fn is_odd(word: str) -> bool {
+    let is_inside = false
+    for part in word.split("/") {
+        if part == ".." && is_inside {
+            return true
+        }
+        is_inside = is_inside || (part != ".." && part != "." && !part.is_empty())
+    }
+    if !is_windows() {
+        return false
+    }
+    let rest = if word.len() > 2 && is_letter(word.byte(0)) && word.byte(1) == ':' && word.byte(2) == '/' { word[2..].clone() } else { word.clone() }
+    rest.contains("\\") || rest.contains(":") || rest.contains("~") || word.starts_with("//")
+}
+
+fn is_pattern(word: str) -> bool { word.contains("*") || word.contains("?") || word.contains("[") }
+
+/// The files a pattern of the shell stands for, or `.None` when there are too many.
+fn expand(base: str, word: str) -> Option<Vec<str>> needs { std.sys.Fs } {
+    let parts = word.split("/")
+    let found: Vec<str> = [if word.starts_with("/") { shell_path(base, "/") } else { base.clone() }]
+    let seen: u64 = 0
+    for at in 0..parts.len() {
+        let part = parts[at]
+        if part.is_empty() {
+            continue
+        }
+        // `ENV~1` is another name for a file here, but not for which.
+        let is_short = is_windows() && !is_pattern(part) && part.contains("~") && !found.any({ dir => gambit.files.exists(gambit.paths.join(dir, part)) && (std.sys.Fs.list(dir) ?? []).any({ entry => entry.name == part }) })
+        if !is_pattern(part) && !is_short {
+            // `/c/` and `C:/` are the start of a disk.
+            let is_disk = is_windows() && ((at == 1 && word.starts_with("/") && part.len() == 1) || (at == 0 && part.ends_with(":")))
+            found = found.map { dir => if is_disk { "${part[0..1]}:/" } else { gambit.paths.resolve(dir, part) } }
+            continue
+        }
+        // Files may be told apart by case where the shell does not, and the other way round.
+        let glob = parse_glob(if is_short { "*" } else { part })
+        let next: Vec<str> = []
+        for dir in found {
+            for entry in std.sys.Fs.list(dir) ?? [] {
+                seen += 1
+                if seen > MAX_MATCHES {
+                    return .None
+                }
+                if (is_short || !entry.name.starts_with(".") || part.starts_with(".") || part.starts_with("[")) && glob.matches(entry.name, .File) {
+                    next.push(gambit.paths.join(dir, entry.name))
+                }
+            }
+        }
+        found = next
+    }
+    .Some(found)
+}
+
+fn is_folder(path: str) -> bool needs { std.sys.Fs } { if (try std.sys.Fs.stat(path)) is .Ok(found) { found.kind is .Dir } else { false } }
+
+/// The words that the shell makes of one with lists in braces.
+fn without_braces(word: str, mut budget: u64) -> Vec<str> {
+    let end = word.find("}") ?? return [word.clone()]
+    let start = word[0..end].rfind("{") ?? return [word.clone()]
+    let list: str = word[start + 1..end].clone()
+    let choices = list.split(",")
+    if choices.len() < 2 || budget == 0 {
+        return [word.clone()]
+    }
+    let out: Vec<str> = []
+    for choice in choices {
+        budget -= std.num.min(budget, 1)
+        out.append_move(without_braces("${word[0..start]}${choice}${word[end + 1..]}", mut budget))
+    }
+    out
+}
+
+/// The files that a word of a command can name. `is_text` is for one that is no file, unless the shell makes
+/// files of it.
+fn Looked.named_by(mut looked: Looked, base: str, word: str, is_text: bool) -> Vec<str> needs { std.sys.Fs } {
+    if is_worked_out(word) || (!is_text && is_odd(word)) {
+        looked.is_sure = false
+    }
+    let budget = MAX_MATCHES
+    let choices = without_braces(word, mut budget)
+    if choices.len() > 1 {
+        let out: Vec<str> = []
+        for choice in choices {
+            out.append_move(looked.named_by(base, choice, false))
+        }
+        return out
+    }
+    let plain: Vec<str> = if is_text { [] } else { [shell_path(base, word)] }
+    if !is_pattern(word) && !(is_windows() && word.contains("~")) {
+        return plain
+    }
+    match expand(base, word) {
+        .Some(found) => if found.is_empty() { plain } else { found.clone() },
+        .None => {
+            looked.is_sure = false
+            looked.folders.push((base.clone(), true))
+            plain
+        }
+    }
+}
+
+/// Whether the first word without a dash is what to look for, or a script, and not a file.
+fn has_text(program: str, args: [str]) -> bool {
+    if !one_of(program, ["grep", "egrep", "fgrep", "rg", "sed", "awk", "gawk", "jq", "yq"]) {
+        return false
+    }
+    for arg in args {
+        let is_short = arg.starts_with("-") && !arg.starts_with("--")
+        if arg.starts_with("--re") || arg.starts_with("--f") || (is_short && (arg.contains("e") || arg.contains("f"))) {
+            return false
+        }
+    }
+    true
+}
+
+/// Options that make a program follow links, which can lead anywhere.
+fn follows_links(program: str, arg: str) -> bool {
+    let is_short = !arg.starts_with("--")
+    match program {
+        "grep" | "egrep" | "fgrep" => if is_short { arg.contains("R") } else { arg.starts_with("--d") },
+        "rg" => if is_short { arg.contains("L") } else { arg.starts_with("--fo") },
+        "diff" => if is_short { arg.contains("r") } else { arg.starts_with("--r") },
+        "tree" => is_short && arg.contains("l"),
+        "du" | "find" | "ls" => if is_short { arg.contains("L") || arg.contains("H") || arg == "-follow" } else { arg.starts_with("--d") },
+        _ => false,
+    }
+}
+
+/// Adds what one command looks at, when it is run in `base`.
+fn Looked.add(mut looked: Looked, base: str, words: [str]) needs { std.sys.Fs } {
+    let program = program_name(words[0])
+    let is_lister = one_of(program, LISTERS)
+    let is_looker = one_of(words[0], LOOKERS) || one_of(words[0], LISTERS)
+    if !is_looker {
+        looked.is_sure = looked.is_sure && one_of(words[0], TALKERS) && !words.to_vec().any({ word => is_worked_out(word) })
+    }
+    if !is_lister && !one_of(program, LOOKERS) && !one_of(program, READERS) {
+        return
+    }
+    let args = words[1..]
+    let is_grep = program == "grep" || program == "egrep" || program == "fgrep"
+    let is_text = has_text(program, args)
+    // `rg` leaves out what is hidden or ignored until it is told otherwise.
+    let (is_recursive, sees_all) = (program == "rg", program != "rg")
+    let only_files = false
+    let found: Vec<str> = []
+    let has_file = false
+    // Behind the first condition of `find` no folder is named any more.
+    let in_conditions = false
+    for arg in args {
+        if only_files || !arg.starts_with("-") || arg == "-" {
+            if arg != "-" {
+                let named = looked.named_by(base, arg, is_text)
+                // `grep -r -A 3 x` names no folder: 3 and x belong to something else.
+                has_file = has_file || (!(is_text || in_conditions) && named.any({ path => gambit.files.exists(path) || is_folder(path) }))
+                found.append_move(named)
+            }
+            is_text = false
+            continue
+        }
+        if arg == "--" {
+            only_files = true
+            continue
+        }
+        in_conditions = in_conditions || (program == "find" && arg != "-L" && arg != "-H" && arg != "-P")
+        let at = arg.find("=") ?? arg.len()
+        let is_short = !arg.starts_with("--")
+        if !is_short && arg.starts_with("--f") && at < arg.len() {
+            found.append_move(looked.named_by(base, arg[at + 1..].clone(), false))
+        }
+        // What to look for comes from a file, or a path is part of the option.
+        if (is_short && arg.contains("f") && (is_grep || program == "rg" || program == "file")) || arg.starts_with("--f") || arg.contains("/") || is_worked_out(arg) || (is_pattern(arg) && at == arg.len()) || follows_links(program, arg) {
+            looked.is_sure = false
+        }
+        if is_short && (is_grep || program == "rg") && (try arg.find("f")) is .Ok(from) && from + 1 < arg.len() {
+            found.append_move(looked.named_by(base, arg[from + 1..].clone(), false))
+        }
+        is_recursive = is_recursive || (program == "diff" && follows_links(program, arg)) || (is_grep && (arg.starts_with("--rec") || arg.starts_with("--d") || (is_short && (arg.contains("r") || arg.contains("R") || arg.contains("d")))))
+        sees_all = sees_all || (is_short && (arg.contains("u") || arg.contains("."))) || arg.starts_with("--hid") || arg.starts_with("--no-i") || arg.starts_with("--unr")
+    }
+    if !has_file && (is_recursive || one_of(program, ["du", "find", "ls", "tree"])) {
+        found.push(base.clone())
+    }
+    if is_lister {
+        // What it finds goes to another program.
+        if program == "find" && args.to_vec().any({ arg => arg.starts_with("-exec") || arg.starts_with("-ok") }) {
+            for path in found {
+                looked.folders.push((path.clone(), true))
+            }
+        }
+        looked.listed.append_move(found)
+        return
+    }
+    if is_recursive {
+        for path in found {
+            if is_folder(path) {
+                looked.folders.push((path.clone(), sees_all))
+            }
+        }
+    }
+    looked.files.append_move(found)
+}
+
+/// Every command that `source` may run, also those that a shell or a program like `sudo` starts, and the files
+/// they get as input.
+fn commands_in(source: str, mut out: Vec<Vec<str>>, mut inputs: Vec<str>, mut budget: u64) {
+    let reading = read_command(source)
+    for i in 1..reading.pieces.len() {
+        if reading.pieces[i - 1] is .Redirect(op) && op.starts_with("<") && reading.pieces[i] is .Word(word) {
+            inputs.push(word.clone())
+        }
+    }
+    for words in simple_commands(reading) {
+        if budget == 0 {
+            return
+        }
+        budget -= 1
+        let at: u64 = 0
+        while at < words.len() && is_assignment(words[at]) {
+            at += 1
+        }
+        if at == words.len() {
+            continue
+        }
+        let rest = words.slice(at, words.len())
+        let program = program_name(rest[0])
+        if one_of(program, SHELLS) {
+            for i in 1..rest.len() {
+                commands_in(rest[i], mut out, mut inputs, mut budget)
+            }
+        } else if one_of(program, WRAPPERS) || program == "find" {
+            for i in 1..rest.len() {
+                let inner = program_name(rest[i])
+                if one_of(inner, LOOKERS) || one_of(inner, READERS) || one_of(inner, SHELLS) {
+                    commands_in(std.text.join(rest.slice(i, rest.len()).map { word => "'${word.replace("'", "'\\''")}'" }, " "), mut out, mut inputs, mut budget)
+                }
+            }
+        }
+        out.push(rest)
+    }
+}
+
+/// What `command` looks at when it is run in `start`.
+fn looks_at(command: str, start: str) -> Looked needs { std.sys.Fs } {
+    let text = command.trim()
+    let looked = Looked { is_sure: is_read_only(text) }
+    let commands: Vec<Vec<str>> = []
+    let budget = SEARCH_BUDGET
+    let inputs: Vec<str> = []
+    commands_in(text, mut commands, mut inputs, mut budget)
+    // The shell is where links lead, and `..` goes up from there.
+    let starts: Vec<str> = [std.sys.Fs.resolve(start) ?? start.clone()]
+    for words in commands {
+        let program = program_name(words[0])
+        if program == "cd" || program == "pushd" {
+            looked.is_sure = false
+            for i in 0..starts.len() {
+                if words.len() > 1 && starts.len() < MAX_STARTS {
+                    let to = shell_path(starts[i], words[words.len() - 1])
+                    starts.push(std.sys.Fs.resolve(to) ?? to)
+                }
+            }
+            continue
+        }
+        for base in starts {
+            looked.add(base, words.view_of())
+        }
+    }
+    for word in inputs {
+        looked.is_sure = false
+        for base in starts {
+            looked.files.append_move(looked.named_by(base, word, false))
+        }
+    }
+    looked
+}
+
+/// The files of the project that a path outside of it could mean: `/tmp/x/.env` in Git Bash, `/proc/self/cwd/.env`.
+fn meant_here(root: str, path: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    if gambit.paths.contains(root, path) {
+        return out
+    }
+    let parts: Vec<str> = gambit.paths.to_slash(path).split("/").map { part => part.clone() }
+    for from in 1..parts.len() {
+        let here = gambit.paths.resolve(root, std.text.join(parts.slice(from, parts.len()), "/"))
+        if here != root && gambit.files.exists(here) {
+            out.push(here)
+        }
+    }
+    out
+}
+
+/// A file in `folder` that a rule keeps from being read, or the folder itself when there is too much in it to
+/// find out.
+fn protected_in(guard: ReadGuard, folder: str, sees_all: bool) -> Option<str> needs { std.sys.Fs } {
+    let files = walk.Walk.new(walk.Options { hidden: sees_all, no_ignore: sees_all, enter_git: sees_all, sorted: false, ..walk.Options.new([std.path.OsPath.from_str(folder)]) })
+    let count: u64 = 0
+    while files.next() is .Some(entry) {
+        count += 1
+        if count > MAX_ENTRIES {
+            return .Some(folder.clone())
+        }
+        let path = entry.path.to_str() ?? continue
+        if !(entry.kind is .Dir) && !guard.allows(path, if entry.kind is .File { path } else { std.sys.Fs.resolve(path) ?? path }) {
+            return .Some(path)
+        }
+    }
+    .None
+}
+
+/// The rule for reading that stops this command or asks about it.
+fn read_ruling(from: Place, about: Vec<Rule>, looked: Looked) -> Option<Ruling> needs { std.sys.Fs } {
+    let files = looked.files.clone()
+    for path in looked.files {
+        files.append_move(meant_here(from.root, path))
+    }
+    // The text of a folder is nothing; searched ones come below.
+    files.retain { path => !is_folder(path) }
+    if files.is_empty() && looked.folders.is_empty() {
+        return .None
+    }
+    if evaluate(from, about, gambit.tools.CallFacts { tool: "read", paths: files }) is .Some(found) {
+        return .Some(found)
+    }
+    // Whether it forbids or asks is known once there is such a file.
+    let guard = ReadGuard.new(from, about.map { rule => Rule { action: .Deny, ..rule.clone() } }, "read")
+    for (folder, sees_all) in looked.folders {
+        if protected_in(guard, folder, sees_all) is .Some(path) {
+            let found = evaluate(from, about, gambit.tools.CallFacts { tool: "read", paths: [path] }) ?? Ruling { action: .Deny, rule: about[0].text.clone() }
+            return .Some(Ruling { is_for_search: true, ..found })
+        }
+    }
+    .None
+}
+
+/// `said`, which is what the rules say about a command, together with what they say about the files it reads.
+/// What only looks at files of the project is allowed, as it is for the tools that do the same.
+fn Judge.heed_files(judge: Judge, rules: Vec<Rule>, call: gambit.tools.CallFacts, said: Option<Ruling>) -> Option<Ruling> needs { std.sys.Fs } {
+    if said is .Some(found) && found.action == Action.Deny {
+        return said.clone()
+    }
+    let from = place(judge)
+    let home = if from.start.is_empty() { from.root.clone() } else { from.start.clone() }
+    let looked = looks_at(call.command, if call.folder.is_empty() { home } else { gambit.paths.resolve(home, call.folder) })
+    let about = rules.filter { rule => rule.action != Action.Allow && names_tool(split_rule(rule.text).0, "read") }
+    if !about.is_empty() {
+        if read_ruling(from, about, looked) is .Some(found) && (found.action == Action.Deny || said.is_none() || (said is .Some(own) && own.action == Action.Allow)) {
+            return .Some(found)
+        }
+        if !looked.listed.is_empty() && evaluate(from, about, gambit.tools.CallFacts { tool: "read", paths: looked.listed.clone() }).is_some() {
+            looked.is_sure = false
+        }
+    }
+    if said.is_some() || !looked.is_sure || call.unsandboxed {
+        return said.clone()
+    }
+    // Only the folder that was opened, or the one an agent works in. The repository around it can be as large as
+    // the home folder.
+    let root = std.sys.Fs.resolve(if judge.folder.is_empty() { judge.root } else { judge.folder }) ?? judge.root.clone()
+    looked.files.append_move(std.mem.take(mut looked.listed))
+    let is_here = looked.files.all { path =>
+        let real = std.sys.Fs.resolve(path) ?? path.clone()
+        gambit.paths.contains(root, real)
+    }
+    if is_here { .Some(Ruling { action: .Allow, rule: "it only looks at files of the folder that was opened" }) } else { .None }
+}

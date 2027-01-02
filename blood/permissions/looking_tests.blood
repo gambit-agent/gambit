@@ -1,0 +1,149 @@
+namespace gambit.permissions
+
+/// A project with secrets, links that lead out, up and to a secret, and what is beside it.
+priv fn furnish(top: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for (path, text) in [
+        ("work/src/a.ts", "a"), ("work/src/b.ts", "b"), ("work/docs/x.md", "x"), ("work/.env", "KEY"), ("work/sub/deep/y", "y"), ("work/secrets/k.txt", "k"), ("work/ab/k.pem", "k"), ("out/private", "p"), ("home/.ssh/id", "k"),
+    ] {
+        let full = "${top}/${path}"
+        std.sys.Fs.make_dir_all(full[0..full.rfind("/") ?? 0].clone())?
+        std.sys.write_text(full, text)?
+    }
+}
+
+priv fn link_up(top: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("${top}/work/links")?
+    std.sys.Fs.symlink("${top}/out/private", "${top}/work/links/out")?
+    std.sys.Fs.symlink("${top}/work", "${top}/work/sub/deep/up")?
+    std.sys.Fs.make_dir_all("${top}/work/hidden")?
+    std.sys.Fs.symlink("${top}/work/.env", "${top}/work/hidden/config")?
+}
+
+priv fn judge_at(top: str) -> Judge { Judge { store: RuleStore { data_dir: "${top}/data", project: if top.is_empty() { "/" } else { top.clone() }, trusted: true }, root: "${top}/work", home: .Some("${top}/home") } }
+
+/// What happens to a command in `mode`, with rules such as `deny Read(.env)`.
+priv fn outcome(mode: Mode, rules: Vec<str>, command: str, folder: str = "", top: str = "") -> Outcome needs { std.sys.Fs } {
+    let judge = judge_at(top)
+    let list: Vec<Rule> = []
+    for line in rules {
+        let action: Action = if line.starts_with("deny ") { .Deny } else if line.starts_with("ask ") { .Ask } else { .Allow }
+        list.push(Rule { action, text: line[(line.find(" ") ?? 0) + 1..].clone(), source: .Here })
+    }
+    let call = gambit.tools.CallFacts { folder: folder.clone(), ..bash(command) }
+    decide(mode, judge.heed_files(list, call, evaluate(place(judge), list, call)), call)
+}
+
+/// Those of `commands` for which `is_right` says no, so that a failure names them.
+priv fn wrong(commands: Vec<str>, is_right: |str| -> bool) -> str { std.text.join(commands.filter { command => !is_right(command) }, "\n") }
+
+test "a command that only looks at files of the project asks nobody, like the tools for it" {
+    provide { std.sys.MemFs } {
+        furnish("")?
+        link_up("")?
+        assert wrong([
+            "ls", "ls -la src", "ls src && echo '---' && cat src/a.ts", "grep -rn 'fn run\\|fn step' src/*.ts | head -20", "sed -n 1,2p src/a.ts", "cat src/a.ts 2>/dev/null", "cat src/a.ts 2>&1 | wc -l", "find . -name '*.ts' | sort | head",
+            "grep -rn --include='*.ts' --exclude-dir=node_modules 'x$$' .", "grep -n -A 3 a src/a.ts", "rg a src", "cat /work/src/a.ts", "grep '/etc/passwd' src/a.ts", "head -n 20 src/a.ts src/b.ts", "cat */a.ts", "ls; cat src/a.ts\ncat src/b.ts", "tail -5 src/a.ts",
+        ], { command => outcome(.Normal, [], command) == .Allow }) == ""
+        assert outcome(.Normal, [], "cat a.ts", "src") == .Allow
+    }
+}
+
+test "what does more than look, leads out or is not understood asks as before" {
+    provide { std.sys.MemFs } {
+        furnish("")?
+        link_up("")?
+        assert wrong([
+            // Substitutions and variables.
+            "cat $$(ls)", "cat `ls`", "cat $$HOME/.ssh/id", "cat \"$${X}\"", "echo $$KEY", "cat <(ls)", "X=1 cat src/a.ts", "cat ~/.ssh/id", "cat {src/a.ts,/out/private}",
+            // Redirections, and pipes into something else.
+            "cat src/a.ts > src/b.ts", "cat src/a.ts >> src/b.ts", "cat < src/a.ts", "cat <<E\nE", "cat src/a.ts | sh", "cat src/a.ts | xargs rm", "cat src/a.ts | python -", "ls; rm src/a.ts", "ls & rm src/a.ts", "ls | tee src/b.ts",
+            // Options that write or run something.
+            "sed -n 'w src/b.ts' src/a.ts", "sed -n 1e src/a.ts", "sed -i s/a/b/ src/a.ts", "sed s/a/b/w src/a.ts", "find . -exec rm {} +", "find . -delete", "find . -fprint src/b.ts", "find . -ok rm {} ';'", "sort -o src/b.ts src/a.ts",
+            "rg --pre ./x a", "rg --pre=./x a", "rg --hostname-bin=./x a", "grep -f src/a.ts x", "grep --file=src/a.ts x", "grep -rf src/a.ts x", "file -f src/a.ts", "less src/a.ts", "git log", "git grep a", "man ls",
+            // Other programs, or some that only have the name.
+            "./cat src/a.ts", "/work/cat src/a.ts", "sudo cat src/a.ts", "env cat src/a.ts", "env", "awk 1 src/a.ts", "python -c 1", "bash -c 'cat src/a.ts'", "if true; then cat src/a.ts; fi",
+            // Out of the project: by name, by a link, by an option.
+            "cat /out/private", "cat ../out/private", "ls ..", "find / -name x", "cat links/out", "cat links/*", "cat */out", "cat sub/deep/up/../out/private", "cat src/../src/a.ts", "grep -Rn p links", "grep --dereference-recursive p links", "rg -L p links",
+            "rg --follow p links", "diff -r links src", "find -L links", "ls -L links", "grep -h /out/* src/a.ts", "grep -e k /out/private", "grep -f/out/private src/a.ts", "grep --exclude-from=/out/private a src/a.ts", "wc --files0-from=/out/private",
+            // Another folder first.
+            "cd src && cat a.ts", "cd /out && cat private", "cd src | cat ../../out/private", "pushd src; ls",
+        ], { command => outcome(.Normal, [], command) is .Ask { .. } }) == ""
+        assert outcome(.Normal, [], "cat ../../out/private", "src") is .Ask { .. } && outcome(.Normal, [], "cat private", "/out") is .Ask { .. }
+        // Outside of the sandbox only a rule that names the command is enough.
+        let call = gambit.tools.CallFacts { unsandboxed: true, sandbox: .Unavailable { reason: "x" }, ..bash("cat src/a.ts") }
+        assert decide(.Normal, judge_at("").heed_files([], call, .None), call) is .Ask { .. }
+        // A rule of the user about the command goes first.
+        assert outcome(.Normal, ["ask Bash(ls:*)"], "ls src") is .Ask { .. } && outcome(.Normal, ["deny Bash(ls:*)"], "ls src") is .Deny { .. }
+    }
+}
+
+test "a rule against reading holds for commands that read, in every mode" {
+    provide { std.sys.MemFs } {
+        furnish("")?
+        link_up("")?
+        let rules: Vec<str> = ["deny Read(.env)", "deny Read(secrets/**)", "deny Read(*.pem)", "allow Bash"]
+        for mode in [Mode.Normal, .AcceptEdits, .Plan, .AutoAccept] {
+            assert wrong([
+                "cat .env", "cat ./.env", "cat /work/.env", "cat src/../.env", "head -5 .env", "sed -n 1p .env", "sed s/a/b/ .env", "grep KEY .env", "grep -e KEY .env", "grep -f .env src/a.ts", "grep --file=.env src/a.ts", "grep -f.env src/a.ts", "cat < .env",
+                // In any part of a command.
+                "echo hi; tail .env", "ls && cat .env | tr a b > src/c", "cat .env | python -", "cat src/a.ts .env", "true\ncat .env", "echo $$(cat .env)", "echo `cat .env`", "cat <(cat .env)", "if true; then cat .env; fi", "for i in 1; do cat .env; done",
+                "X=1 cat .env", "sudo cat .env", "env X=1 cat .env", "bash -c 'cat .env'", "bash -c \"bash -c 'cat .env'\"", "echo a | xargs cat .env", "/bin/cat .env", "cat.exe .env", "(cat .env)", "{ cat .env; }", "cat .env &", "timeout 5 cat .env",
+                // By a pattern of the shell.
+                "cat .e*", "cat .??v", "cat .[e]nv", "cat secrets/*", "cat */k.txt", "cat s*/*", "cat */*.pem", "cat ?b/k.pem", "cat {.env,x}", "cat {src/a.ts,secrets/{k,l}.txt}", "grep -h k secrets/*",
+                // By a link, and from another folder.
+                "cat hidden/config", "cat hidden/*", "cd src && cat ../.env", "cd secrets; cat k.txt", "cd src; cd ..; cat .env", "pushd src && cat ../.env", "cat sub/deep/up/.env",
+                // By searching a whole folder.
+                "grep -rn KEY", "grep -rn KEY .", "grep -rn k secrets", "grep -rn k ab src", "grep -R KEY hidden", "grep -r KEY hidden", "grep --recursive KEY .", "grep -d recurse KEY .", "grep -rn -A 3 KEY", "grep -r -m 1 -e KEY", "grep -R -d recurse KEY", "rg -uu -A 3 KEY", "rg --hidden KEY", "rg -uu KEY", "rg --no-ignore -. KEY", "rg k ab", "diff -r src .",
+                "find . -exec cat {} +", "find -exec cat {} +", "find -L -exec grep KEY {} ';'", "bash -c 'cat < .env'", "find . -name .env -exec cat {} +", "sudo grep -rn KEY .",
+                // With other programs that show files.
+                "less .env", "awk 1 .env", "jq . .env", "base64 .env", "xxd .env", "strings .env", "tac .env",
+            ], { command => outcome(mode, rules, command) is .Deny { .. } }) == ""
+            // A rule for the whole tool.
+            assert outcome(mode, ["deny Read"], "cat src/a.ts") is .Deny { .. }
+        }
+        assert outcome(.Normal, rules, "cat ../.env", "src") is .Deny { .. } && outcome(.AutoAccept, rules, "cat k.txt", "secrets") is .Deny { .. }
+        let .Deny(reason) = outcome(.AutoAccept, rules, "grep -rn KEY .") else { assert false; return }
+        assert reason.contains("searches a folder") && reason.contains("Use the tool `grep`")
+        // One that asks is asked in every mode, also for a folder.
+        for command in ["cat .env", "grep -rn KEY .", "cat .env | sh"] {
+            assert outcome(.AutoAccept, ["ask Read(.env)"], command) is .Ask { .. } && outcome(.Normal, ["ask Read(.env)", "allow Bash"], command) is .Ask { .. }
+        }
+    }
+}
+
+test "a rule against reading leaves other commands alone" {
+    provide { std.sys.MemFs } {
+        furnish("")?
+        let rules: Vec<str> = ["deny Read(.env)", "deny Read(secrets/**)"]
+        let free: Vec<str> = ["grep -rn KEY src", "grep -n .env src/a.ts", "ls | grep .env", "cat src/*", "cat *", "ls", "jq .env src/a.ts", "echo .env", "git add .env", "ls -la .env", "find . -name .env", "echo .env >> .gitignore", "npm test"]
+        assert wrong(free, { command => outcome(.AutoAccept, rules, command) == .Allow }) == ""
+        // By itself, `rg` leaves out hidden files.
+        assert outcome(.AutoAccept, ["deny Read(.env)"], "rg KEY") == .Allow && outcome(.AutoAccept, rules, "rg KEY") is .Deny { .. }
+        // Telling of a protected file is not reading it, but no reason to go without a question either.
+        assert outcome(.Normal, rules, "ls -la .env") is .Ask { .. } && outcome(.Normal, rules, "ls src") == .Allow && outcome(.Normal, rules, "grep -rn KEY src") == .Allow
+    }
+}
+
+test "on a real disk every way to write a path leads to the same rule" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("gambit-looking")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let top = gambit.paths.to_slash(std.sys.Fs.resolve(dir.path())?)
+        furnish(top)?
+        let rules: Vec<str> = ["deny Read(.env)", "deny Read(secrets/**)"]
+        let root = "${top}/work"
+        let ways: Vec<str> = [".env", "${root}/.env", "${root}/secrets/k.txt", "/proc/self/cwd/secrets/k.txt"]
+        let harmless: Vec<str> = ["cat src/a.ts", "cat ${root}/src/a.ts", "ls ${root}"]
+        if std.os.target() is .Windows {
+            let disk = top[0..1].clone()
+            let rest = root[2..].clone()
+            let back = root.replace("/", "\\")
+            ways.append_move([".ENV", "'.\\.env'", "'src\\..\\.env'", "'${back}\\.env'", "'secrets\\k.txt'", "SECRETS/K.TXT", "/${disk}${rest}/.env", "/${std.text.lower(disk)}${rest}/secrets/k.txt", "/proc/cygdrive/${disk}${rest}/secrets/k.txt", "//?/${root}/secrets/k.txt", "//localhost/${disk}$$${rest}/secrets/k.txt", "'\\\\?\\${back}\\secrets\\k.txt'", "/tmp/x/work/secrets/k.txt"])
+            harmless.push("cat /${disk}${rest}/src/a.ts")
+            // Such spellings are not looked into any further.
+            assert wrong(["cat 'src\\a.ts'", "cat //?/${root}/src/a.ts", "cat SRC~1/a.ts", "cat src/a.ts:x"], { command => outcome(.Normal, [], command, "", top) is .Ask { .. } }) == ""
+        }
+        assert wrong(ways, { way => outcome(.AutoAccept, rules, "cat ${way}", "", top) is .Deny { .. } }) == ""
+        assert wrong(harmless, { command => outcome(.Normal, rules, command, "", top) == .Allow }) == ""
+    }
+}
