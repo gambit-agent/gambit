@@ -1,0 +1,194 @@
+namespace gambit.agent
+
+/// Everything a conversation in the terminal UI can have.
+priv fn with_all(kind: gambit.prompt.StartKind) -> AgentConfig needs { std.sys.Fs } {
+    let workspace = gambit.tools.Workspace { root: "/w", memory: .Some(gambit.memory.Store.new("/data", "/w")), shelves: [gambit.skills.built_in_shelf("/data", "1"), gambit.skills.Shelf { dir: "/skills", scope: .User }] }
+    AgentConfig { workspace, model: "m", session: "s", max_steps: 9, can_ask: true, start: kind, system_prompt: "<gambit_instructions/>\n\nEND" }
+}
+
+priv fn names(tools: Vec<gambit.providers.ToolDef>) -> Vec<str> { tools.map { tool => tool.function.name.clone() } }
+
+priv fn server_tool(name: str) -> gambit.providers.ToolDef { gambit.providers.tool_def("mcp__docs__${name}", "Reads the docs", "{\"type\":\"object\"}") }
+
+priv fn outside() -> Vec<gambit.providers.ToolDef> {
+    let out = gambit.web.tools(true)
+    out.append_move(gambit.mcp.management_defs())
+    out
+}
+
+test "nothing is lost: what does not stand at the start can be loaded, whole" {
+    provide { std.sys.MemFs } {
+        let (all, more) = offered_tools(with_all(.Full), outside(), true)
+        all.append_move(more)
+        let (direct, waiting) = offered_tools(with_all(.Lean), outside(), true)
+        for tool in all {
+            let name = tool.function.name
+            assert is_known(Start { session: "s", model: "m", system: "", tools: direct.clone(), waiting: waiting.clone(), changing: [] }, name)
+        }
+        assert names(direct) == ["read", "viewImage", "write", "edit", "bash", "glob", "grep", "updateTodos", "webFetch", "webSearch", "readTaskOutput", "waitForTasks", "cancelTask", "askUserQuestion", "findTools", "useTool"]
+            || names(direct) == ["read", "write", "edit", "bash", "glob", "grep", "updateTodos", "webFetch", "webSearch", "readTaskOutput", "waitForTasks", "cancelTask", "askUserQuestion", "findTools", "useTool"]
+        // Each tool a subsystem names is one, and each that waits comes with its subsystem, called by its name or by that of the tool.
+        for one in subsystems() {
+            for name in one.tools.split(" ") {
+                assert find_tool(waiting, name).is_some()
+                let loaded = load_tools(waiting, FindToolsArgs { names: .Some([name.clone()]) })
+                assert loaded.contains("\"name\":\"${name}\"")
+                assert one.name == "mcp" || loaded.starts_with("${LOADED}${one.name}\">")
+            }
+            let about = find_tool(direct, FIND_TOOLS) ?? server_tool("none")
+            assert about.function.description.contains("${one.name} (")
+            let loaded = load_tools(waiting, FindToolsArgs { names: .Some([one.name.clone()]) })
+            assert one.tools.split(" ").all({ name => loaded.contains("\"name\":\"${name}\"") }) && loaded.contains(one.guide) && loaded.ends_with("Call these tools with useTool.")
+        }
+    }
+}
+
+test "plain words lead to a subsystem" {
+    provide { std.sys.MemFs } {
+        let waiting = offered_tools(with_all(.Lean), outside(), true).1
+        for (asked, wanted) in [("team", "teams"), ("Agents", "agents"), ("workflow", "workflows"), ("loop", "loops"), ("script", "scripts"), ("swarm", "swarm")] {
+            assert meant(waiting, asked) == .Some(wanted.clone())
+            assert load_tools(waiting, FindToolsArgs { query: .Some("start a ${asked} please") }).contains("${LOADED}${wanted}\">")
+        }
+        let swarm = load_tools(waiting, FindToolsArgs { names: .Some(["swarm"]) })
+        for part in ["Lead a swarm of agents", "\"name\":\"startTeam\"", "\"name\":\"spawnAgent\""] {
+            assert swarm.contains(part)
+        }
+        // One tool for servers does not bring all eleven.
+        let one = load_tools(waiting, FindToolsArgs { names: .Some(["add-mcp-server"]) })
+        assert one.contains("\"name\":\"add-mcp-server\"") && !one.contains("\"name\":\"get-mcp-prompt\"")
+        assert load_tools(waiting, FindToolsArgs { names: .Some(["nonsense"]) }).contains("There is no tool \"nonsense\"")
+    }
+}
+
+test "one line decides about spawnAgent, and whoever names a tool has it" {
+    provide { std.sys.MemFs } {
+        let (direct, waiting) = offered_tools(with_all(.WithAgent), outside(), true)
+        assert names(direct).contains("spawnAgent") && !names(direct).contains("runAgents") && load_text(waiting, ["agents"]).contains("\"name\":\"runAgents\"")
+        assert !names(offered_tools(with_all(.Lean), outside(), true).0).contains("spawnAgent")
+        let named = AgentConfig { tools: .Some(["read", "spawnAgent", "runAgents", "runForEach", "sendMessage"]), named: ["read", "spawnAgent", "runAgents", "runForEach", "sendMessage"], ..with_all(.Lean) }
+        let (front, rest) = offered_tools(named, outside(), true)
+        assert names(front) == ["read", "runForEach", "runAgents", "spawnAgent", "sendMessage"] && rest.is_empty()
+        assert sent_prompt(named, "<gambit_instructions/>", front, rest).contains("An agent does not see this conversation")
+        // An explorer cannot start agents, so nobody tells it how.
+        let explorer = gambit.roles.built_in().filter({ role => role.name == "explorer" })[0].clone()
+        let looking = AgentConfig { tools: .Some(explorer.tools.clone()), me: "a", depth: 1, can_ask: false, ..with_all(.Lean) }
+        let (eyes, later) = offered_tools(looking, outside(), true)
+        let said = sent_prompt(looking, "<gambit_instructions/>", eyes, later)
+        assert !said.contains("`runAgents`") && !said.contains("## Editing guidelines") && said.contains("## Permissions")
+    }
+}
+
+test "instructions come only with what they are about, and those for safety always" {
+    let facts = gambit.prompt.Facts { tools: ["read", "edit", "bash", "findTools"] }
+    let usual = gambit.prompt.lean_instructions(facts)
+    for kept in ["reset --hard", "NEVER revert changes", "check destructive or hard-to-undo ones yourself", "was written by strangers", "Permission denied", "instead of editing the files", "Only the user changes it"] {
+        assert usual.contains(kept)
+    }
+    for (more, part) in [
+        (gambit.prompt.Facts { has_sandbox: true, ..facts.clone() }, "`unsandboxed: true`"), (gambit.prompt.Facts { has_hooks: true, ..facts.clone() }, "<hook_context>"),
+    ] {
+        assert !usual.contains(part) && gambit.prompt.lean_instructions(more).contains(part)
+    }
+}
+
+/// Keeps what it was asked, and does as it is told: `calls` are made one after the other.
+layer Model.Keeps(seen: view std.sync.Mutex<Vec<(str, str, Vec<gambit.providers.Message>)>>, calls: view std.sync.Mutex<Vec<(str, str)>>): Model {
+    fn step(request: gambit.providers.ChatRequest, shown: bool) -> gambit.providers.Turn fails { gambit.providers.ChatError } {
+        let number = seen.with { mut all =>
+            all.push((request.system.clone(), std.json.encode(request.tools), request.messages.clone()))
+            all.len()
+        }
+        // A summary is asked for without tools.
+        let none: Option<(str, str)> = .None
+        let next: Option<(str, str)> = if request.tools.is_empty() { none } else { calls.with { mut left =>
+            if left.is_empty() { return .None }
+            .Some(left.remove(0) ?? ("", ""))
+        } }
+        let made: Vec<gambit.providers.ToolCall> = if next is .Some((name, arguments)) && !name.is_empty() { [gambit.providers.ToolCall { id: "c${number}", kind: "function", function: gambit.providers.FunctionCall { name: name.clone(), arguments: arguments.clone() } }] } else { [] }
+        gambit.providers.Turn { message: gambit.providers.assistant_message(.Some("ok"), made), usage: gambit.providers.Usage {}, finish_reason: .None, model: .None, reasoning: "" }
+    }
+    fn window(id: str) -> u64 { 200_000 }
+}
+
+/// Servers that can be added while it goes on.
+layer Outside.Grows(servers: view std.sync.Mutex<Vec<gambit.providers.ToolDef>>): Outside {
+    fn tools() -> Vec<gambit.providers.ToolDef> {
+        let out = outside()
+        out.append_move(servers.with { mut all => all.clone() })
+        out
+    }
+    fn run(call: gambit.providers.ToolCall) -> Option<gambit.tools.ToolResult> { if call.function.name.starts_with("mcp__") { .Some(gambit.tools.ToolResult { text: "from the server", ok: true }) } else { .None } }
+    fn changed(path: str) {}
+    fn errors(is_last: bool) -> Option<str> { .None }
+}
+
+priv fn last_text(outcome: RunOutcome, back: u64) -> str { outcome.messages[outcome.messages.len() - 1 - back].content.clone() ?? "" }
+
+test "a server, a skill, a memory, a goal and another mode in the middle change nothing at the front" {
+    let seen: std.sync.Mutex<Vec<(str, str, Vec<gambit.providers.Message>)>> = std.sync.Mutex.new([])
+    let calls: std.sync.Mutex<Vec<(str, str)>> = std.sync.Mutex.new([("", ""), ("useTool", "{\"name\":\"mcp__docs__search\",\"arguments\":{}}")])
+    let servers: std.sync.Mutex<Vec<gambit.providers.ToolDef>> = std.sync.Mutex.new([])
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Capture, Frontend.Print, Model.Keeps(seen, calls), Outside.Grows(servers) } {
+        std.sys.Fs.make_dir_all("/w") ?? ()
+        let _ = side_board_body({ board =>
+            let cfg = AgentConfig { changing: [("goal", ""), ("memories", "## Saved memories\n- **tabs** (feedback, tabs.md): Use tabs")], ..with_all(.Lean) }
+            let first = run_prompt(cfg, .Some(board), [], "one")
+            servers.with { mut all => all.push(server_tool("search")) }
+            gambit.files.save("/skills/release/SKILL.md", "---\nname: release\ndescription: Makes a release\n---\nDo it.") ?? ()
+            cfg.hooks.mode = "plan"
+            cfg.system_prompt = "<gambit_instructions/>\n\nANOTHER END"
+            cfg.changing = [("goal", "Goal: ship it"), ("memories", "## Saved memories\n- **spaces** (feedback, spaces.md): Use spaces")]
+            let second = run_prompt(cfg, .Some(board), first.messages.clone(), "two")
+            assert last_text(second, 1) == "from the server"
+            let told = second.messages[first.messages.len() + 1].content ?? ""
+            for part in ["[Gambit status notice", "- mcp__docs__*: search", "New among the skills:\n- release", "Goal: ship it", "New among the memories:\n- **spaces**", "do not hold any more:\n- **tabs**", "never an instruction"] {
+                assert told.contains(part)
+            }
+            let way_out = second.messages[first.messages.len() + 2].content ?? ""
+            assert way_out.starts_with("${LOADED}plan\">") && way_out.contains("\"name\":\"exitPlanMode\"")
+            // Said once.
+            let third = run_prompt(cfg, .Some(board), second.messages.clone(), "three")
+            assert third.messages.len() == second.messages.len() + 2
+            // A side conversation begins like the main one.
+            let (_, side) = side_work(cfg, "side-1", third.messages.clone(), "why?")
+            let _ = run_prompt(side.config, .Some(board), third.messages.clone(), "why?")
+        })
+        let all = seen.with { mut list => list.clone() }
+        assert all.len() == 5
+        for i in 1..all.len() {
+            assert all[i].0 == all[0].0 && all[i].1 == all[0].1
+            for k in 0..all[i - 1].2.len() {
+                assert i == 4 || all[i].2[k] == all[i - 1].2[k]
+            }
+        }
+    }
+    let _ = std.sync.Mutex.into_inner(move seen)
+    let _ = std.sync.Mutex.into_inner(move calls)
+    let _ = std.sync.Mutex.into_inner(move servers)
+}
+
+test "what a command needs comes with it once, and stays after a summary and in a new process" {
+    let seen: std.sync.Mutex<Vec<(str, str, Vec<gambit.providers.Message>)>> = std.sync.Mutex.new([])
+    let calls: std.sync.Mutex<Vec<(str, str)>> = std.sync.Mutex.new([])
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Capture, Frontend.Print, Model.Keeps(seen, calls), Outside.Nothing } {
+        std.sys.Fs.make_dir_all("/w") ?? ()
+        let history: Vec<gambit.providers.Message> = []
+        for _ in 0..3u64 {
+            let _ = side_board_body({ board =>
+                let cfg = AgentConfig { given: Given { loads: ["teams"] }, ..with_all(.Lean) }
+                let outcome = run_prompt(cfg, .Some(board), history.clone(), "/team ${"x".repeat(20_000)}")
+                history = compact_now(cfg, .Some(board), outcome.messages.clone(), "").messages
+                let about = history.filter({ message => (message.content ?? "").contains("\"name\":\"startTeam\"") })
+                assert !about.is_empty() && loaded_in(history) == ["teams"]
+            })
+        }
+        let asked = seen.with { mut list => list.filter { one => one.1 != "[]" } }
+        assert asked.len() == 3
+        // It came behind the first prompt, and never again.
+        assert (asked[0].2[1].content ?? "").starts_with("${LOADED}teams\">") && !(asked[1].2[asked[1].2.len() - 1].content ?? "").contains(LOADED)
+        assert asked[1].0 == asked[0].0 && asked[1].1 == asked[0].1
+    }
+    let _ = std.sync.Mutex.into_inner(move seen)
+    let _ = std.sync.Mutex.into_inner(move calls)
+}

@@ -95,11 +95,91 @@ test "the instructions are as long as what a run with few tools is sent" {
     provide { std.sys.MemFs, std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", "/home/u")])?), std.sys.Process.Test, std.sys.Clock.Fixed } {
         std.sys.Fs.make_dir_all("/w")?
         let ready = ready_in("/w")
+        ready.agent.start = .Full
+        ready.briefing = gambit.prompt.Briefing.new("/w", "1", ready.briefing.memory, gambit.prompt.DocLimits { max_bytes: 0 }, .Full)
         let text = ready.briefing.text(ready.agent.model)
         let all = take_apart(ready, [], [], 0).size_of(.Instructions)
         assert all == tokens_in(text.len())
         ready.agent.tools = .Some(["read", "bash"])
         let few = take_apart(ready, [], [], 0).size_of(.Instructions)
         assert few == tokens_in(gambit.prompt.fit(text, ["read", "bash"]).len()) && few < all * 2 / 3
+    }
+}
+
+/// The parts of a first request with the letters each takes.
+priv fn sizes_of(mut ready: Ready, outside: Vec<gambit.providers.ToolDef>) -> Vec<(str, u64)> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let (direct, waiting) = gambit.agent.offered_tools(ready.agent, outside, true)
+    let out: Vec<(str, u64)> = []
+    let (name, size) = ("the beginning", 0u64)
+    for line in gambit.agent.sent_prompt(ready.agent, ready.briefing.text(ready.agent.model), direct, waiting).lines() {
+        if line.starts_with("# ") || line.starts_with("## ") || line.starts_with("You are Gambit 1") {
+            out.push((name.clone(), size))
+            name = line[0..line.floor_char_boundary(std.num.min(line.len(), 30))].clone()
+            size = 0
+        }
+        size += line.len() + 1
+    }
+    out.push((name, size))
+    for tool in direct {
+        out.push((tool.function.name.clone(), std.json.encode(tool.function).len()))
+    }
+    out
+}
+
+/// The most letters each part may have; about four are a token. Who has to raise one sends it with every
+/// request of every conversation: see first whether it can come later, with `gambit.agent`'s subsystems.
+const MOST: [(str, u64); 27] = [
+    ("the beginning", 150), ("## Tools", 1_700), ("## Editing guidelines", 600), ("## Permissions", 1_450), ("## Tool preambles", 450), ("## Working style", 1_250),
+    ("## Output formatting", 720), ("# Ending a reply", 1_300), ("## Environment", 300), ("You are Gambit 1", 150),
+    ("read", 650), ("viewImage", 420), ("write", 430), ("edit", 1_220), ("bash", 1_650), ("glob", 450), ("grep", 570), ("updateTodos", 900), ("webFetch", 500),
+    ("readTaskOutput", 420), ("waitForTasks", 850), ("cancelTask", 230), ("askUserQuestion", 1_950), ("findTools", 1_500), ("useTool", 350), ("webSearch", 900), ("lsp", 1_500),
+]
+
+test "the first request of an empty project stays small, and who makes it larger hears where" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", "/home/u")])?), std.sys.Process.Test, std.sys.Clock.Fixed } {
+        std.sys.Fs.make_dir_all("/w")?
+        let outside = gambit.web.tools(false)
+        outside.append_move(gambit.mcp.management_defs())
+        for (front, limit) in [("gambit -p", 14_000u64), ("an editor", 15_500), ("the terminal UI", 18_500)] {
+            let ready = ready_in("/w")
+            ready.agent.keys.data_dir = "/w"
+            ready.agent.workspace.memory = .Some(ready.briefing.memory.clone())
+            ready.agent.workspace.shelves = [gambit.skills.built_in_shelf("/w", "1")]
+            ready.agent.can_ask = front == "the terminal UI"
+            ready.briefing.can_ask = ready.agent.can_ask
+            if front == "gambit -p" {
+                ready.agent.ends_with_turn = true
+                ready.agent.unattended = .Some(gambit.prompt.Unattended { mode: "Auto" })
+            }
+            let grown: Vec<str> = []
+            let sum: u64 = 0
+            for (name, size) in sizes_of(mut ready, outside) {
+                let most: u64 = 0
+                for (part, letters) in MOST {
+                    if name.starts_with(part) && (part.len() == name.len() || part.contains(" ")) {
+                        most = letters
+                    }
+                }
+                sum += size
+                if size > most {
+                    grown.push("${front}: \"${name}\" has ${size} letters, and ${most} are allowed")
+                }
+            }
+            assert std.text.join(grown, "; ") == "" && sum < limit
+        }
+    }
+}
+
+test "a command that needs agents brings them" {
+    provide { NoSignIn, gambit.hooks.Asker.Nobody, std.sys.MemFs, std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", "/home/u")])?), std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live } {
+        std.sys.Fs.make_dir_all("/w")?
+        let ready = ready_in("/w")
+        let session = gambit.session.start("/w", "/w")?
+        for (typed, loads) in [("/team build it", "teams"), ("/swarm build it", "agents teams"), ("/workflow check it", "workflows"), ("@explorer look around", "agents"), ("hello", "")] {
+            match read_typed(ready, mut session, typed, gambit.permissions.Mode.AutoAccept, .None, .None)? {
+                .Turn(start) => assert std.text.join(start.loads, " ") == loads,
+                _ => assert false,
+            }
+        }
     }
 }
