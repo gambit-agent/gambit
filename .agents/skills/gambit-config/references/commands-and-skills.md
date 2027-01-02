@@ -57,6 +57,6 @@ allowed-tools: Read, Grep, Bash(git log:*)
 | `allowed-tools` | The only tools for the rest of the turn. Leave it out unless a limit is wanted |
 | `compatibility` | Shown when the skill is loaded |
 
-- All names and descriptions together get 8,000 characters in every request, so keep descriptions short.
+- All descriptions together get about 2,000 characters in every request. With more, each is shortened, and the last skills are only named, so say the most important thing first.
 - Keep `SKILL.md` short and put details into other files of the folder. Loading a skill lists up to 100 of them, 4 folders deep; the model reads what it needs.
 - Try it with `/skill <name> [task]`. A new skill is found without a restart.

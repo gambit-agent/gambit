@@ -26,7 +26,7 @@
 | `schedule` | Get a prompt later, or again and again. Only in the terminal UI |
 | `findTools`, `useTool` | Load and call tools that are only listed by name |
 
-Tools change files only inside the workspace, and nothing in `.git`. Started in a folder of a trusted repository, the file tools also reach the rest of it; only Auto-accept changes files there without asking, and with the sandbox or `--allowed-tools` it is only read. A result is cut after 60,000 characters, that of a command as described under "Long output of commands". Team tools, `workflow`, the tools for managing MCP servers and large sets of server tools are only listed by name. A call goes through hooks, `allowed-tools`, rules and the permission mode, in agents as well.
+Tools change files only inside the workspace, and nothing in `.git`. Started in a folder of a trusted repository, the file tools also reach the rest of it; only Auto-accept changes files there without asking, and with the sandbox or `--allowed-tools` it is only read. A result is cut after 60,000 characters, that of a command as described under "Long output of commands". A conversation begins with the tools for files, commands, pages, todos and questions. Those for agents, teams, workflows, loops, scripts, memory, Plan mode and managing MCP servers, and large sets of server tools, are only named: the model loads them with `findTools` when they are needed. A slash command such as `/team`, `@agent` and `--allowed-tools` bring theirs at once. A call goes through hooks, `allowed-tools`, rules and the permission mode, in agents as well.
 
 ## Language servers
 

@@ -23,7 +23,7 @@ test "a prompt is saved with what the model is told beside it" {
         let begun = begin_turn(ready, session, start, Moment { mode: .Plan, running: ["- job"], source: "startup" }, { => false })?
         assert begun.before == [gambit.providers.user_message("SKILL")] && begun.warnings.is_empty()
         assert begun.prompt.starts_with("go on\n\n<turn_context>\nTime: ") && begun.prompt.contains(" (UTC")
-        assert begun.prompt.ends_with("Permission mode: Plan\nPlan file: /plans/x.md\nWorking in the background:\n- job\n</turn_context>")
+        assert begun.prompt.ends_with("Permission mode: Plan (${gambit.agent.mode_meaning(.Plan)})\nPlan file: /plans/x.md\nWorking in the background:\n- job\n</turn_context>")
         // The model gets the same when the conversation is opened again, and the user sees only their words.
         let records = session.records()?
         assert gambit.session.to_messages(records)[1].content == .Some(begun.prompt) && records[1].content == "go on"
@@ -119,5 +119,23 @@ test "files with keys are known by the places that are set, too" {
         for path in ["/home/u/.gambit/config.json", "/home/u/.gambit/mcp-oauth.json", "/data/config.json", "/data/mcp-servers.json", "/data/mcp-oauth.json", "/data/mcp-oauth-pending.json", "/home/u/.codex/auth.json", "/home/u/.aws/credentials", "/home/u/.aws/config", "/etc/aws"] {
             assert files.contains(path)
         }
+    }
+}
+
+test "the mode is explained beside it, and git is told once for each time a conversation is opened" {
+    provide { gambit.hooks.Asker.Nobody, std.sys.MemFs, std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", "/home/u")])?), std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live } {
+        std.sys.Fs.make_dir_all("/w")?
+        let ready = ready_in("/w")
+        let session = gambit.session.start("/w", "/w")?
+        ready.brief(session, .Normal)
+        let system = ready.agent.system_prompt.clone()
+        let first = begin_turn(ready, session, TurnStart { prompt: "a" }, Moment { mode: .Normal, source: "startup" }, { => false })?.prompt
+        assert first.contains("Permission mode: Normal (edits, commands and delegation are shown to the user for approval unless a rule or auto-review decides)\n- Git: ") && !first.contains(gambit.prompt.unreviewed(false))
+        ready.brief(session, .Plan)
+        let second = begin_turn(ready, session, TurnStart { prompt: "b" }, Moment { mode: .Plan }, { => false })?.prompt
+        assert second.contains("Permission mode: Plan (read-only research, plus writing the plan file)\n") && !second.contains("- Git: ")
+        assert begin_turn(ready, session, TurnStart { prompt: "c" }, Moment { mode: .AutoAccept }, { => false })?.prompt.contains("Permission mode: Auto (${gambit.prompt.unreviewed(false)})\n")
+        // Another mode, and the same instructions.
+        assert ready.agent.system_prompt == system && !system.contains("- Git") && !system.contains("Today's date")
     }
 }

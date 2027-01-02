@@ -1,0 +1,409 @@
+/// What Gambit can do besides working on files: agents, teams, loops and more. At the start the model only
+/// knows that they are there. Asked for, each comes as a whole, with its tools and how to use them, in
+/// the answer of `findTools` or with the slash command that needs it. That is a part of the conversation
+/// like any other, so the start of the requests stays as it is, and the provider's cache with it.
+namespace gambit.agent
+
+/// Followed by a name and `">`. What is loaded is found again by it, also in a conversation that is opened
+/// later.
+const LOADED: str = "<loaded_tools name=\""
+const SWARM: str = "swarm"
+
+@derive(std.Eq, std.Show)
+struct Subsystem {
+    name: str,
+    /// For the one line that says what there is.
+    about: str,
+    /// Its tools, with a space between them.
+    tools: str,
+    /// What the descriptions of its tools do not say.
+    guide: str = "",
+    words: str = "",
+}
+
+/// How a swarm is led. Kept in the conversation, so it still holds when the reports of the agents arrive
+/// turns later.
+pub const LEAD_A_SWARM: str = """
+Lead a swarm of agents to do the task below. You plan, coordinate and answer for the result. The agents do the work.
+
+1. Look around until you can split the task well. Use explorers for what is large or unknown.
+2. Plan the workstreams: what each one delivers, which files are its own, and what it has to wait for. Decide the interfaces between them now, before anyone builds: names, types, routes, data formats. Write them down word for word.
+3. Tell the user the plan in a few lines, then start the agents with startTeam. Give each a specialty and a workstream, and put the goal, the plan and the interfaces into the goal, because they do not see this conversation. There is no limit to their number, and the user knows what a swarm costs: use as many as the work can keep busy, not a handful out of habit. For work that comes in many pieces, such as every file, route, claim or finding, define a kind of agent with many: true and list the tasks with items or files. Each task then gets a fresh agent, and thousands are fine. Do not make up parts that nobody needs. For a problem nobody understands yet, have several agents follow different explanations and try to refute each other's.
+4. Agents that share the files must not own the same ones. For large independent parts give each its own worktree.
+   Cut the work so that every task ends with something others can use: a function with its test, a report on one route. Too small, and passing it on costs more than doing it. Too large, and a mistake is noticed late.
+5. While they work, end your turn unless there is something to decide. When one is stuck or an interface has to change, decide it and tell everyone it concerns.
+   A large task needs waves, not one list: agents that map out the ground add the tasks for those that go into depth, findings become tasks for others that try to refute them, and the confirmed ones become tasks for those that sum up a part. Say in the goal who adds which tasks. When nobody can know how much there is to find, search in rounds, each with fresh eyes and what is known already, until two rounds in a row find nothing new. An audit, for example: one agent for each part of the system to find where an attack could begin, one for each of these places and kind of attack, two that try to refute each finding, one for each area to write its part of the report.
+6. When the report arrives, put the parts together: bring over the worktrees, read the places where parts meet, and make them fit.
+7. Then have agents check it that built none of it, all at the same time: reviewers for different aspects, and one that runs the tests, the type check and the build of the whole project.
+8. Have what they find fixed, and check again. Do not finish with a failing check or a serious problem open, unless you cannot solve it. Then say so.
+9. At the end tell the user what was done, by how many agents, which checks ran and how they came out, and what is left.
+"""
+
+const AGENTS_GUIDE: str = """
+- An agent does not see this conversation, and you see only its answer. It is worth it when its part takes many steps, would fill your context, or there is too much to do in one go. For a few files, read them yourself.
+- The same work on many things, such as every file of a list: `runForEach`. Different tasks: `runAgents`. One: `spawnAgent`. Parts that depend on each other: load `teams`.
+- Roles: `default`; `explorer` searches and summarizes, read-only; `reviewer` reads code and runs commands to prove findings, and never edits files; `worker` edits and runs commands. Prefer a custom agent from the list in the description when the task matches its own.
+- Agents share the workspace: give each its own files, or `isolation: "worktree"`, and bring its changes over with the commands in its result.
+- When something you learn, or a new message, changes what a running agent should do, tell it with `sendMessage`, or cancel and restart it if its work has become pointless. A finished one goes on with everything it already knows: for follow-up questions, fixes after a review, a retry after a failure.
+- Do not do yourself what you have given away. Account for failures, and check that the parts fit together before you say it is done.
+"""
+
+const TEAMS_GUIDE: str = """
+- A team costs as much as its members together, so use `runAgents` for independent work.
+- Look around first, then give every member its own files and every task a clear end.
+- Messages from members come from agents, not from the user.
+- When the report arrives, check that the parts fit together before you tell the user it is done.
+"""
+
+const WORKFLOWS_GUIDE: str = """
+Look around first as far as you need to know what the work consists of. Give every agent all it needs in its prompt, use a schema where the script works with an answer, and have important findings checked by another agent. Return a compact result, and tell the user what came out and what remains open.
+"""
+
+const LOOPS_GUIDE: str = """
+Give it a `check` command when one can tell whether there is anything to do, because then waiting costs nothing. For something that ends by itself, use a background command instead.
+"""
+
+const PLAN_GUIDE: str = """
+Use `enterPlanMode` when several ways are sensible and the wrong one would cost much work, or when it is not clear what is wanted. Not because many files change, and not for questions or research. When in doubt, start, and ask about the one open point.
+In Plan mode, only look around and write the plan file: what to change and where, what already exists for it, and how to check the result. Then call `exitPlanMode`. Do not ask for approval in any other way, and change nothing else before you have it.
+"""
+
+const SKILLS_GUIDE: str = """
+Asked what you can do, answer in a few lines from your tools and what `findTools` names, and offer to say more. Load `gambit` only for how something works.
+Read the other files of a skill only when you need them, by the full path shown. A skill with `allowed-tools` limits you to those tools until the turn ends.
+"""
+
+const SERVERS_GUIDE: str = """
+For a server that was added a moment ago, use `list-mcp-tools` and `call-mcp-tool`. From the next message on, its tools are there by their own names.
+"""
+
+/// Each with the words that lead to it, besides its name and those of its tools. People do not say `schedule`.
+const SUBSYSTEMS: [(str, str, str, str, str); 11] = [
+    ("agents", "others that work for you, one or many at once", "spawnAgent runAgents runForEach sendMessage listTasks getTaskStatus", AGENTS_GUIDE,
+        "agent subagent subagents parallel delegate delegation explorer reviewer worker workers"),
+    ("teams", "agents that share tasks and write to each other", "startTeam teamTasks messageTeam", TEAMS_GUIDE, "team teammates"),
+    ("workflows", "a script that has many agents work", "workflow", WORKFLOWS_GUIDE, "workflow pipeline orchestrate"),
+    ("loops", "reminders, and a prompt at a time or every few minutes", "schedule", LOOPS_GUIDE,
+        "loop schedule scheduled remind reminder reminders timer timers alarm cron repeat hour hours hourly daily minutes later"),
+    ("scripts", "many tool calls in one Lua script that returns only what matters", "runScript", "", "script lua"),
+    ("memory", "remember or forget something for later conversations", "writeMemory deleteMemory", gambit.memory.POLICY, "memories remember forget"),
+    ("skills", "how Gambit works, and changes of its setup: hooks for what has to happen every time, permissions, own commands, models", "activateSkill", SKILLS_GUIDE,
+        "skill gambit hook hooks setting settings config configuration setup theme themes permission permissions model models keys help"),
+    ("plan", "have a plan approved before you change anything", "enterPlanMode exitPlanMode", PLAN_GUIDE, "plans planning"),
+    ("mcp", "add, list and manage MCP servers", "list-mcp-servers add-mcp-server remove-mcp-server toggle-mcp-server list-mcp-tools call-mcp-tool list-mcp-resources list-mcp-resource-templates read-mcp-resource list-mcp-prompts get-mcp-prompt", SERVERS_GUIDE, "server servers"),
+    ("terminal", "type into a command that runs in the background", "writeStdin", "", "tty stdin interactive"),
+    ("patches", "apply a diff to files", "patchFile", "", "patch diff"),
+]
+
+fn has_word(words: str, word: str) -> bool { words.split(" ").any { one => one == word } }
+
+fn subsystems() -> Vec<Subsystem> {
+    let out: Vec<Subsystem> = []
+    for (name, about, tools, guide, words) in SUBSYSTEMS {
+        out.push(Subsystem { name: name.clone(), about: about.clone(), tools: tools.clone(), guide: guide.trim().clone(), words: words.clone() })
+    }
+    out
+}
+
+/// Those that `tools` has, in their order. The first tool of each is the one it is there for: someone who can
+/// only list agents cannot have any work.
+fn subsystems_in(tools: Vec<gambit.providers.ToolDef>) -> Vec<Subsystem> { subsystems().filter { one => tools.any { tool => one.tools == tool.function.name || one.tools.starts_with("${tool.function.name} ") } } }
+
+/// The guides of those whose tools are all sent in full.
+fn front_guides(tools: Vec<gambit.providers.ToolDef>, waiting: Vec<gambit.providers.ToolDef>) -> Vec<str> {
+    let out: Vec<str> = []
+    for one in subsystems_in(tools) {
+        if !one.guide.is_empty() && !waiting.any({ tool => has_word(one.tools, tool.function.name) }) {
+            out.push("**${one.name[0..1].upper()}${one.name[1..]}**\n${one.guide}")
+        }
+    }
+    out
+}
+
+fn subsystem_of(tool: str) -> Option<Subsystem> {
+    for one in subsystems() {
+        if has_word(one.tools, tool) {
+            return .Some(one.clone())
+        }
+    }
+    .None
+}
+
+/// Whether the catalog of skills has one that is not built in.
+fn has_own_skills(catalog: str) -> bool { catalog.lines().any { line => line.starts_with("- ") && !line.contains(" (builtin) — ") } }
+
+/// Whether somebody who lists tools asks for this one: by its name, or by the name of its server. Not with all
+/// servers at once.
+fn names_it(named: Vec<str>, name: str) -> bool { gambit.roles.offers(named.filter { entry => entry != gambit.roles.ALL_SERVERS }, name) }
+
+/// Which tools are sent in full at the start, and which are loaded when they are needed.
+fn hold_back(cfg: AgentConfig, tools: Vec<gambit.providers.ToolDef>) -> (Vec<gambit.providers.ToolDef>, Vec<gambit.providers.ToolDef>) {
+    let has_many = weigh(tools.filter { tool => !server_prefix(tool.function.name).is_empty() }) > cfg.direct_tools
+    let there: Vec<str> = subsystems_in(tools).map { one => one.name.clone() }
+    let direct: Vec<gambit.providers.ToolDef> = []
+    let waiting: Vec<gambit.providers.ToolDef> = []
+    for tool in tools {
+        let name = tool.function.name
+        // Somebody who lists the tools of a run or an agent asks for them.
+        let is_usual = names_it(cfg.named, name) || (name == "activateSkill" && has_own_skills(tool.function.description))
+        let can_wait = if subsystem_of(name) is .Some(one) { there.contains(one.name) } else { false }
+        if (can_wait && !is_usual) || (has_many && !is_usual && !server_prefix(name).is_empty()) {
+            waiting.push(said_once(tool))
+        } else {
+            direct.push(said_once(tool))
+        }
+    }
+    if weigh(waiting) < MIN_SAVED { (tools.map { tool => said_once(tool) }, []) } else { (direct, waiting) }
+}
+
+/// Those that wait, with what they belong to.
+fn held_in(waiting: Vec<gambit.providers.ToolDef>) -> Vec<Subsystem> { subsystems().filter { one => waiting.any { tool => has_word(one.tools, tool.function.name) } } }
+
+/// Letters that the list of skills may take, and the least for one description.
+const MAX_CATALOG: u64 = 2_000
+const MIN_DESCRIPTION: u64 = 100
+
+const ASK: str = "Ask the user 1 to 4 questions with choices, when you cannot go on without a decision that is theirs. Not for what you can look up, or where one answer is usual: take that and say so. Each question must make sense alone, because the user may not have read what you wrote before: name what you found and what it is about. Put the choice you recommend first, with \"(Recommended)\" at its end. The user can always write an answer of their own, and add notes to a choice, which you find in annotations. Use `preview` only for something to compare by eye, such as a layout or code, and only without multiSelect."
+
+/// A tool with what the full instructions say about it besides its description.
+fn said_once(tool: gambit.providers.ToolDef) -> gambit.providers.ToolDef {
+    let text = tool.function.description
+    let better = match tool.function.name {
+        "askUserQuestion" => ASK.clone(),
+        "webSearch" => "${text} Put versions and exact error messages in the query, never secrets or private code.",
+        // When to use it stands in the guide.
+        "enterPlanMode" => "Begin Plan mode: research the task, write a plan to the plan file, and have the user approve it with exitPlanMode before you change code.",
+        "updateTodos" => "${text} The user always sees the current list, so do not repeat it in your answers.",
+        _ => return tool.clone(),
+    }
+    gambit.providers.ToolDef { function: gambit.providers.ToolFunction { description: better, ..tool.function.clone() }, ..tool.clone() }
+}
+
+/// The two tools that stand in for all of `waiting`. One line names what there is.
+fn load_defs(waiting: Vec<gambit.providers.ToolDef>) -> Vec<gambit.providers.ToolDef> {
+    let there = held_in(waiting)
+    let names: Vec<str> = there.map { one => "${one.name} (${one.about})" }
+    if can_swarm(waiting) {
+        names.insert(1, "swarm (you lead as many agents as a task needs)") ?? ()
+    }
+    let others = waiting.filter { tool => subsystem_of(tool.function.name).is_none() }
+    let known = if names.is_empty() { "" } else { " There are: ${std.text.join(names, ", ")}." }
+    let listed = if others.is_empty() { "" } else { "\n\nSingle tools, by their names:\n${list_names(others)}" }
+    [
+        def<FindToolsArgs>(FIND_TOOLS, "Load more tools, and how to use them. Look here before you say that something is not possible, and load what you need in one call. Then call the tools with ${USE_TOOL}. What you loaded stays for the conversation.${known}${listed}"),
+        def<UseToolArgs>(USE_TOOL, "Call a tool that is not in your tool list. Load it with ${FIND_TOOLS} first."),
+    ]
+}
+
+fn can_swarm(waiting: Vec<gambit.providers.ToolDef>) -> bool { waiting.any { tool => tool.function.name == "startTeam" } }
+
+/// The subsystem called `name`, also in the singular.
+fn subsystem_called(waiting: Vec<gambit.providers.ToolDef>, name: str) -> Option<str> {
+    let word = std.text.lower(name.trim())
+    if (word == SWARM || word == "swarms") && can_swarm(waiting) {
+        return .Some(SWARM.clone())
+    }
+    for one in held_in(waiting) {
+        if one.name == word || one.name == "${word}s" || one.name == "${word}es" {
+            return .Some(one.name.clone())
+        }
+    }
+    .None
+}
+
+/// The subsystems that the words of a text lead to, each once.
+fn meant_by(waiting: Vec<gambit.providers.ToolDef>, text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for word in words_in(text) {
+        let found = subsystem_called(waiting, word)
+        for one in held_in(waiting) {
+            if found.is_none() && has_word(one.words, word) {
+                found = .Some(one.name.clone())
+            }
+        }
+        if found is .Some(name) && !out.contains(name) {
+            out.push(name.clone())
+        }
+    }
+    out
+}
+
+/// Everything about these subsystems that is not loaded anyway. `names` are those of `meant`.
+pub fn load_text(waiting: Vec<gambit.providers.ToolDef>, names: Vec<str>) -> str {
+    let wanted = names.clone()
+    let parts: Vec<str> = []
+    if wanted.contains(SWARM) {
+        parts.push("${LOADED}${SWARM}\">\n${LEAD_A_SWARM.trim()}${LOADED_END}")
+        for needed in ["agents", "teams"] {
+            if !wanted.contains(needed) {
+                wanted.push(needed.clone())
+            }
+        }
+    }
+    for one in held_in(waiting) {
+        if wanted.contains(one.name) {
+            let defs: Vec<str> = waiting.filter({ tool => has_word(one.tools, tool.function.name) }).map { tool => std.json.encode(tool.function) }
+            parts.push("${LOADED}${one.name}\">\n${if one.guide.is_empty() { "" } else { "${one.guide}\n\n" }}${std.text.join(defs, "\n")}${LOADED_END}")
+        }
+    }
+    std.text.join(parts, "\n")
+}
+
+const LOADED_END: str = "\n</loaded_tools>"
+
+/// A single tool, such as one of a server. It cannot look like something else that was loaded: in JSON the
+/// beginning of a tag can be written another way and says the same. Names stay as they are.
+fn load_single(tool: gambit.providers.ToolDef) -> str {
+    let text = std.json.encode(tool.function).replace("<loaded_tools", "\\u003cloaded_tools").replace("</loaded_tools", "\\u003c/loaded_tools")
+    "${LOADED}${tool.function.name}\">\n${text}${LOADED_END}"
+}
+
+/// What was loaded in this conversation, by name and as it was last read, also before a summary. The text is
+/// empty when a summary had no room for it. Only what
+/// Gambit wrote counts: what comes with a prompt, an answer of `findTools`, and its part of a summary.
+fn loaded_in(messages: Vec<gambit.providers.Message>) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let searches: Vec<str> = []
+    for message in messages {
+        for call in message.tool_calls {
+            if call.function.name == FIND_TOOLS {
+                searches.push(call.id.clone())
+            }
+        }
+        let text = message.content ?? ""
+        let own = if message.role == "tool" {
+            if searches.contains(message.tool_call_id ?? "") { text.clone() } else { "" }
+        } else if message.role != "user" {
+            ""
+        } else if text.starts_with(LOADED) {
+            text.clone()
+        } else {
+            gambit.compaction.still_valid(message)
+        }
+        if message.role == "user" && (try own.find(WERE_LOADED)) is .Ok(at) {
+            let end = own.find_from("\n", at) ?? own.len()
+            let names: str = own[at + WERE_LOADED.len()..end].clone()
+            for name in names.split(", ") {
+                out.retain { one => one.0 != name }
+                out.push((name.clone(), ""))
+            }
+        }
+        let rest = own
+        loop {
+            let at = rest.find(LOADED) ?? break
+            let end = rest.find_from(LOADED_END, at) ?? break
+            let block = rest[at..end + LOADED_END.len()].clone()
+            let name = block[LOADED.len()..block.find("\">") ?? LOADED.len()].clone()
+            // One that was cut beside a summary is of no use. What the summary has of it stays.
+            if !gambit.compaction.is_cut(block) {
+                out.retain { one => one.0 != name }
+                out.push((name, block))
+            }
+            rest = rest[end + LOADED_END.len()..].clone()
+        }
+    }
+    out
+}
+
+/// The tools of the server that `name` stands for: `linear`, `mcp__linear` and `mcp__linear__*` are all the same. A name
+/// can have `__` in it.
+fn of_server(tools: Vec<gambit.providers.ToolDef>, name: str) -> Vec<gambit.providers.ToolDef> {
+    let word = std.text.lower(name.trim())
+    while word.ends_with("*") || word.ends_with("_") {
+        word = word[0..word.len() - 1].clone()
+    }
+    if word.starts_with("mcp__") {
+        word = word[5..].clone()
+    }
+    if word.is_empty() { [] } else { tools.filter { tool => std.text.lower(tool.function.name).starts_with("mcp__${word}__") } }
+}
+
+/// What `findTools` answers: whole subsystems by their names, those of their tools or everyday words, and
+/// single tools of servers. What servers have is always looked through as well, and named when it is not shown.
+fn load_tools(waiting: Vec<gambit.providers.ToolDef>, args: FindToolsArgs) -> str {
+    let of_servers = waiting.filter { tool => subsystem_of(tool.function.name).is_none() }
+    let loads: Vec<str> = []
+    let singles: Vec<gambit.providers.ToolDef> = []
+    let notes: Vec<str> = []
+    for name in args.names ?? [] {
+        let wanted: Vec<str> = if subsystem_called(waiting, name) is .Some(found) { [found] } else if resolve_tool(waiting, name) is .Some(tool) {
+            // Those for servers are many and have little to do with each other.
+            let of = subsystem_of(tool.function.name)
+            if of is .Some(one) && one.name != "mcp" { [one.name.clone()] } else {
+                singles.push(tool)
+                []
+            }
+        } else {
+            let server = of_server(of_servers, name)
+            // A name with this in it is meant for a tool of a server, and its words lead nowhere else.
+            let found: Vec<str> = if !server.is_empty() || name.contains("__") { [] } else { meant_by(waiting, name) }
+            if server.is_empty() && found.is_empty() {
+                let same = of_server(of_servers, name[0..name.rfind("__") ?? 0])
+                let similar = search_tools(if same.is_empty() { of_servers } else { same }, name)
+                similar.truncate(MAX_FOUND)
+                notes.push("There is no tool \"${name}\".${if similar.is_empty() { "" } else { " Similar: ${names_of(similar)}." }}")
+            }
+            singles.append_move(server)
+            found
+        }
+        loads.append_move(wanted)
+    }
+    let query = (args.query ?? "").trim().clone()
+    let matches = if query.is_empty() { [] } else { search_tools(of_servers, query) }
+    if !query.is_empty() {
+        let named = meant_by(waiting, query)
+        // Who names a server means its tools, whatever else the words could say.
+        let words = words_in(query)
+        let is_server = of_servers.any { tool => words_in(server_prefix(tool.function.name)).any { word => word != "mcp" && words.contains(word) } }
+        if !is_server {
+            loads.append_move(named.clone())
+        } else if !named.is_empty() {
+            notes.push("There is also, by these names: ${std.text.join(named, ", ")}.")
+        }
+        if matches.is_empty() && named.is_empty() {
+            notes.push("Nothing matches \"${query}\".")
+        }
+        if is_server || named.is_empty() {
+            for i in 0..std.num.min(matches.len(), MAX_FOUND) {
+                singles.push(matches[i].clone())
+            }
+        }
+    }
+    let unique: Vec<str> = []
+    for name in loads {
+        if !unique.contains(name) {
+            unique.push(name.clone())
+        }
+    }
+    let out: Vec<str> = []
+    if !unique.is_empty() {
+        out.push(load_text(waiting, unique))
+    }
+    let size: u64 = 0
+    let left: Vec<gambit.providers.ToolDef> = []
+    for tool in singles {
+        let text = load_single(tool)
+        size += text.len()
+        if size > MAX_FOUND_CHARS && !out.is_empty() {
+            left.push(tool.clone())
+        } else if !out.contains(text) {
+            out.push(text)
+        }
+    }
+    let loaded = !out.is_empty()
+    for tool in matches {
+        if left.len() < MAX_SUGGESTED && !singles.any({ one => one.function.name == tool.function.name }) {
+            left.push(tool.clone())
+        }
+    }
+    let answer = if loaded { "${std.text.join(out, "\n")}\nCall these tools with ${USE_TOOL}." } else { "" }
+    if !left.is_empty() {
+        notes.push("Also matching, by these names: ${names_of(left)}")
+    }
+    if !loaded {
+        let there: Vec<str> = held_in(waiting).map { one => "${one.name} (${one.about})" }
+        notes.push("There are: ${std.text.join(there, ", ")}.${if of_servers.is_empty() { "" } else { " And single tools:\n${list_names(of_servers)}" }}")
+    }
+    let parts: Vec<str> = [answer, std.text.join(notes, "\n")]
+    std.text.join(parts.filter { part => !part.is_empty() }, "\n\n")
+}

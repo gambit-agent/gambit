@@ -65,6 +65,72 @@ test "a page that would be too large keeps the beginning of long texts, and thei
     assert size <= 30_000 && size > 20_000 && gone > 60_000
 }
 
+test "a part with many texts is cut in each of them, and what only an answer has is counted" {
+    let texts: Vec<str> = []
+    for i in 0..24u64 {
+        texts.push("{\"text\":${std.json.encode("${i} ${"\"a\\".repeat(3_000)}")}}")
+    }
+    let many = Recorded { requests: ["{\"kind\":\"start\"}"], parts: [part_line("a", "{\"content\":[${std.text.join(texts, ",")}]}").trim_end().clone()] }
+    let (small, gone) = many.fitted(100_000)
+    assert small.parts[0].len() <= 100_000 && small.parts[0].len() > 70_000 && small.parts[0].split("cut:").len() == 25 && gone > 150_000
+    // An answer counts once, whether or not it is in a request after it.
+    let answer = "b".repeat(9_000)
+    let end = "{\"kind\":\"end\",\"answer\":{\"text\":\"${answer}\"}}"
+    let (_, once) = Recorded { requests: [end.clone()] }.fitted(5_000)
+    let (_, again) = Recorded { requests: [end.clone()], parts: [part_line("a", "{\"content\":\"${answer}\"}").trim_end().clone()] }.fitted(5_000)
+    assert once > 4_000 && once < 9_000 && again > 4_000 && again < 9_000
+}
+
+test "a page that is hardly too large is not cut again and again" {
+    let parts: Vec<str> = []
+    for i in 0..40u64 {
+        parts.push(part_line("${i}", "{\"content\":\"${i} ${"w".repeat(3_000)}\"}").trim_end().clone())
+    }
+    let recorded = Recorded { parts }
+    let (most_tries, has_retried): (u64, bool) = (0, false)
+    // Somewhere on the way the first try is too long by a single byte.
+    for more in 0..120u64 {
+        let limit = 60_000 + more * 7
+        let (small, _, tries) = recorded.fit(limit)
+        assert total_of(small.parts) <= limit && total_of(small.parts) > limit * 8 / 10
+        most_tries = std.num.max(most_tries, tries)
+        has_retried = has_retried || tries > 1
+    }
+    assert has_retried && most_tries <= 3
+}
+
+test "the last try cuts to the least, and what never fits comes back all the same" {
+    // What has to be escaped stands at both ends, so that it is misjudged each time.
+    let text = "${"\u{1}".repeat(200)}${"a".repeat(4_000)}${"\u{1}".repeat(1_100)}"
+    let uneven = Recorded { requests: ["{\"kind\":\"end\",\"answer\":{\"text\":${std.json.encode(text)}}}"] }
+    let most_tries: u64 = 0
+    for limit in 1_350..1_700u64 {
+        let (small, gone, tries) = uneven.fit(limit)
+        most_tries = std.num.max(most_tries, tries)
+        assert gone > 0 && (small.size() <= limit || gone == text.len() - LEAST_TEXT)
+    }
+    assert most_tries > 3 && most_tries < 12
+    // A hundredth of a conversation that was just over what a page holds, full of quotes.
+    let quotes: Vec<str> = []
+    for i in 0..97u64 {
+        quotes.push(part_line("${i}", "{\"role\":\"user\",\"content\":${std.json.encode("${"\"".repeat(500)}${"w".repeat(300)}")}}").trim_end().clone())
+    }
+    let quoted = Recorded { parts: quotes }
+    for more in 0..40u64 {
+        let limit = 195_000 + more * 250
+        let (small, _, tries) = quoted.fit(limit)
+        assert small.size() <= limit && tries < 12
+    }
+    // Many short requests have nothing to cut.
+    let lines: Vec<str> = []
+    for i in 0..100u64 {
+        lines.push("{\"kind\":\"start\",\"span_id\":\"${i}\"}")
+    }
+    lines.push("{\"kind\":\"end\",\"answer\":{\"text\":\"${"b".repeat(5_000)}\"}}")
+    let (small, gone, tries) = Recorded { requests: lines }.fit(1_000)
+    assert small.size() > 1_000 && small.requests.len() == 101 && gone == 5_000 - LEAST_TEXT && tries < 12
+}
+
 test "keys stay out of a page, also those that Gambit has no more" {
     let hidden = Hidden { secrets: ["mine-made-up"] }
     let old = "ghp_Made0Up0Key0For0A0Test0Only"
@@ -103,4 +169,17 @@ test "a price that nobody knows is not nothing" {
 test "the page over all conversations says each name once and no more than titles" {
     let text = overview_page(About { conversation: "", source: "overview" }, [one_overview("</script><b>"), one_overview("ghp_Made0Up0Key0For0A0Test0Only")], Hidden {})
     assert times(text, "</script") == 2 && !text.contains("ghp_Made") && text.contains("\"names\":[\"conversation\",\"m\",\"agent\"]") && text.contains("[5,0,1,9,1,2,0.5],[6,2,1,9,1,2,0.5]")
+}
+
+test "a page of HTML is as large as it gets in the page" {
+    let text = "<p>".repeat(20_000)
+    let recorded = Recorded { requests: ["{\"kind\":\"end\",\"answer\":{\"text\":\"${text}\"}}"], parts: [part_line("a", "{\"content\":\"${text}\"}").trim_end().clone()] }
+    let in_it: u64 = 0
+    for line in [recorded.requests[0].clone(), recorded.parts[0].clone()] {
+        in_it += in_page(line).len()
+    }
+    assert recorded.size() == in_it && in_it > 2 * 20_000 * 8
+    // As many letters as would have fit without the signs.
+    let (small, gone, tries) = recorded.fit(130_000)
+    assert gone > 0 && small.size() <= 130_000 && small.size() > 90_000 && tries <= 3
 }
