@@ -188,7 +188,7 @@ struct TopProvider {
 
 /// The window as servers at home say it, or 0. llama.cpp also has `n_ctx_train`, which is what the model
 /// could take and not what the server was started with.
-fn served_window(entry: ModelEntry) -> u64 {
+fn stated_window(entry: ModelEntry) -> u64 {
     if entry.max_model_len is .Some(most) && most.as_u64() is .Some(size) {
         return size
     }
@@ -310,7 +310,7 @@ pub fn parse_models(provider: Provider, text: str) -> Vec<ModelInfo> {
         found.push((entry.priority ?? 0, ModelInfo {
             id: model.id(),
             name: (entry.display_name ?? entry.name ?? name).clone(),
-            context_length: entry.context_length ?? entry.context_window ?? entry.max_input_tokens ?? top.context_length ?? served_window(entry),
+            context_length: entry.context_length ?? entry.context_window ?? entry.max_input_tokens ?? top.context_length ?? stated_window(entry),
             prices: prices_from(entry.pricing),
             efforts: efforts.known.clone(),
             usual_effort: efforts.usual.clone(),
@@ -362,8 +362,8 @@ pub fn usual_window(model: ModelName) -> u64 {
     0
 }
 
-/// Gets a small document from a provider.
-fn fetch(url: str, provider: Provider, access: Access) -> str needs {
+/// Gets a small document from a provider, or gives up after `most_ms`.
+fn fetch(url: str, provider: Provider, access: Access, most_ms: u64 = 30_000) -> str needs {
     http.Tls,
     std.sys.Net,
     std.sys.Poll,
@@ -371,7 +371,7 @@ fn fetch(url: str, provider: Provider, access: Access) -> str needs {
     http.HostLookup,
 } fails { ChatError } {
     let request = with_access(http.ClientRequest.get(url), provider, access)?
-    request.timeout = http.ClientTimeout { connect_ms: 8_000, headers_ms: 10_000, idle_ms: 10_000, total_ms: 30_000 }
+    request.timeout = http.ClientTimeout { connect_ms: std.num.min(8_000, most_ms), headers_ms: std.num.min(10_000, most_ms), idle_ms: std.num.min(10_000, most_ms), total_ms: most_ms }
     let stream = http.HttpStream.open(request, transport(provider, access)) catch { error => fail ChatError.Http { detail: error.describe() } }
     let status = stream.status()
     let body = try stream.read_all_text()
@@ -460,9 +460,10 @@ fn with_windows(models: Vec<ModelInfo>, access: Access) -> Vec<ModelInfo> needs 
     std.sys.Clock,
     http.HostLookup,
 } {
-    let root = if access.base_url.ends_with("/v1") { access.base_url[0..access.base_url.len() - 3].clone() } else { "${access.base_url}/" }
-    with_local(models, fetch("${root}api/v0/models", .LMStudio, access) ?? return models.clone())
+    with_local(models, fetch("${studio_root(access)}api/v0/models", .LMStudio, access) ?? return models.clone())
 }
+
+fn studio_root(access: Access) -> str { "${access.base_url.strip_suffix("/v1") ?? access.base_url}/" }
 
 fn with_local(models: Vec<ModelInfo>, text: str) -> Vec<ModelInfo> {
     let known = std.json.decode<LocalModels>(text) ?? LocalModels {}
@@ -481,6 +482,41 @@ fn with_local(models: Vec<ModelInfo>, text: str) -> Vec<ModelInfo> {
         }
         ModelInfo { context_length: size, images, ..model.clone() }
     }
+}
+
+/// How long a server of the user's own has to say with what window it runs when something else is known. One that is
+/// loading its model can take longer.
+pub const NEAR_MS: u64 = 1_000
+/// Less than this is nobody's window, but a mistake of the server.
+pub const LEAST_WINDOW: u64 = 1_000
+
+/// The window a server of the user's own gives a model now. 0 when it does not say, and `.None` when it does not
+/// answer within `most_ms`. `wished` is what the user wants for all models of Ollama, or 0.
+pub fn served_window(model: ModelName, access: Access, wished: u64, most_ms: u64) -> Option<u64> needs {
+    http.Tls,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    http.HostLookup,
+} {
+    if model.provider == Provider.Ollama {
+        let size = ollama_window(access, model.name, wished, most_ms)
+        return if size > 0 { .Some(size) } else { .None }
+    }
+    let size: u64 = 0
+    // LM Studio says it in the first place, and others that are set up as LM Studio in the second.
+    let places: Vec<str> = if model.provider == Provider.LMStudio { ["${studio_root(access)}api/v0/models", "${access.base_url}/models"] } else { ["${access.base_url}/models"] }
+    for i in 0..places.len() {
+        let text = fetch(places[i], model.provider, access, most_ms) catch {
+            ChatError.Status { .. } => continue,
+            ChatError.Http { .. } | ChatError.BadStream { .. } | ChatError.InvalidHeader { .. } | ChatError.Refused { .. } | ChatError.Billed { .. } => return .None,
+        }
+        size = if i + 1 < places.len() { with_local([ModelInfo { id: model.id(), name: model.name.clone() }], text)[0].context_length } else if find_listed(parse_models(model.provider, text), model.id()) is .Some(found) { found.context_length } else { 0 }
+        if size >= LEAST_WINDOW {
+            return .Some(size)
+        }
+    }
+    .Some(0)
 }
 
 @derive(std.Json)
@@ -531,7 +567,7 @@ pub fn list_hosts(name: str, access: Access) -> Vec<Host> needs {
 }
 
 /// Sends JSON to a provider and answers with the status and the body, for what is not a turn.
-pub fn post_json(provider: Provider, access: Access, path: str, move body: str) -> (u16, str) needs {
+pub fn post_json(provider: Provider, access: Access, path: str, move body: str, most_ms: u64 = 45_000) -> (u16, str) needs {
     http.Tls,
     std.sys.Net,
     std.sys.Poll,
@@ -539,7 +575,7 @@ pub fn post_json(provider: Provider, access: Access, path: str, move body: str) 
     http.HostLookup,
 } fails { ChatError } {
     let request = with_access(http.ClientRequest.post("${access.base_url}/${path}"), provider, access)?
-    request.timeout = http.ClientTimeout { connect_ms: 10_000, headers_ms: 45_000, idle_ms: 45_000, total_ms: 45_000 }
+    request.timeout = http.ClientTimeout { connect_ms: std.num.min(10_000, most_ms), headers_ms: most_ms, idle_ms: most_ms, total_ms: most_ms }
     request.body = .Json { data: body }
     let stream = http.HttpStream.open(request, transport(provider, access)) catch { error => fail ChatError.Http { detail: error.describe() } }
     let status = stream.status()
