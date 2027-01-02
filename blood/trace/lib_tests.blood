@@ -126,3 +126,32 @@ test "a full disk is told once, and then the folder is left alone" {
         let _ = std.sync.Mutex.into_inner(move ledger)
     }
 }
+
+test "many agents can write at the same time" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("trace")?
+        let folder = folder_of(dir.path(), "s")
+        let ledger = std.sync.Mutex.new(Ledger.new())
+        let numbers: Vec<u64> = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+        let problems = std.tasks.par_map(numbers, { number =>
+            let problems: u64 = 0
+            for step in 0..8u64 {
+                let span = "${number}-${step}"
+                // The first message is the same for all of them.
+                let request = Request { agent: "a${number}", ..asked(span, body_of(["all", span.clone()])) }
+                problems += (if write_start(folder, request, ledger).is_some() { 1 } else { 0 }) + (if write_end(folder, End { span, ended: 1 }, ledger).is_some() { 1 } else { 0 })
+            }
+            problems
+        })
+        let _ = std.sync.Mutex.into_inner(move ledger)
+        let found = read(folder) ?? Recorded {}
+        let back = read_back(folder)
+        std.r#test.TempDir.close(move dir)?
+        assert problems.all({ one => one == 0 }) && found.damaged == 0
+        // A start and an end each, one message for all, and one for each request.
+        assert found.requests.len() == 256 && found.parts.len() == 129 && back.len() == 128
+        for (span, body) in back {
+            assert body == body_of(["all", span.clone()])
+        }
+    }
+}

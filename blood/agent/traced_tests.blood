@@ -1,0 +1,40 @@
+namespace gambit.agent
+
+test "requests are recorded only when the user wants it, and with whose they are" {
+    let cfg = AgentConfig { workspace: gambit.tools.Workspace { root: "/w" }, model: "m", session: "s", data_dir: "/d", me: "t1", role: "explorer" }
+    assert cfg.trace_for(.Agent, 2).is_none()
+    cfg.traces = true
+    let .Some(found) = cfg.trace_for(.Agent, 2) else { assert false; return }
+    assert found == gambit.providers.Trace { folder: gambit.trace.folder_of("/d", "s"), conversation: "s", purpose: "agent", agent: "t1", role: "explorer", step: 2 }
+    cfg.session = ""
+    assert cfg.trace_for(.Agent, 2).is_none()
+}
+
+test "no key gets into the files, whoever says it" {
+    provide { crypto.Unaudited, std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.TlsNone } {
+        let dir = std.r#test.TempDir.with_prefix("trace")?
+        let data = dir.path().clone()
+        let folder = gambit.trace.folder_of(data, "s")
+        let traces = std.sync.Mutex.new(gambit.trace.Ledger.new())
+        let _ = with_live_board({ board =>
+            assert board.trace_review(data, Origin { root: "/w", session: "s", agent: "a" }).is_none()
+            board.note_traces(true)
+            assert board.trace_review(data, Origin { root: "/w", session: "s", agent: "a" }) is .Some(about) && about.purpose == "review" && about.agent == "a"
+            let access = gambit.providers.Access { base_url: "http://x", key: "sk-made-up-key", secret_key: "made/up+secret" }
+            let request = gambit.providers.ChatRequest { model: "ollama:m", messages: [], trace: .Some(gambit.providers.Trace { folder: folder.clone(), conversation: "s", purpose: "agent", agent: "a" }) }
+            let span = ""
+            board.write_trace(traces, access, request, 1, false, mut span, .Sent { url: "http://x/api/chat", body: "{\"messages\":[{\"role\":\"user\",\"content\":\"the file says sk-made-up-key and made/up+secret, and nothing else\"}]}", wire: "ollama", resends: 0 })
+            let call = gambit.providers.ToolCall { id: "1", kind: "function", function: gambit.providers.FunctionCall { name: "bash", arguments: "{\"command\":\"echo sk-made-up-key\"}" } }
+            let turn = gambit.providers.Turn { message: gambit.providers.assistant_message(.Some("I saw sk-made-up-key"), [call]), usage: gambit.providers.Usage { prompt_tokens: 5 }, finish_reason: .Some("stop"), model: .None, reasoning: "" }
+            board.write_trace(traces, access, request, 1, false, mut span, .Over { turn, error: .Some(.Http { detail: "bad key sk-made-up-key" }), status: 401, first_byte: 1, first_word: 1, is_stopped: false })
+            assert span.len() == 16
+        })
+        let _ = std.sync.Mutex.into_inner(move traces)
+        let recorded = gambit.trace.read(folder) ?? gambit.trace.Recorded {}
+        std.r#test.TempDir.close(move dir)?
+        assert recorded.requests.len() == 2 && recorded.parts.len() == 1 && recorded.requests[1].contains("\"error.type\":\"connection\"") && recorded.requests[1].contains("\"gen_ai.usage.input_tokens\":5")
+        for line in [recorded.requests[0].clone(), recorded.requests[1].clone(), recorded.parts[0].clone()] {
+            assert !line.contains("made-up") && !line.contains("made/up")
+        }
+    }
+}
