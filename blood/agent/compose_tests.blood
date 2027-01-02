@@ -257,6 +257,23 @@ test "a search says how many hits there are and how many are shown, and a script
     }
 }
 
+test "what a search left out is still said when its hits are cut for a small window" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live } {
+        gambit.files.save("/far/a.txt", "${"hit ${"x".repeat(20)}"}\n".repeat(1_000))?
+        gambit.files.save("/far/big.txt", "hit\n".repeat(12_500_001))?
+        for i in 0..5_100 {
+            gambit.files.save("/far/many/file-with-a-long-name-${i}.md", "")?
+        }
+        let steps: Vec<Vec<(str, str)>> = [[("grep", "{\"pattern\":\"hit\",\"path\":\"/far\"}")], [("glob", "{\"pattern\":\"many/*.md\",\"path\":\"/far\"}")]]
+        for window in [8_000u64, 16_000, 128_000] {
+            let found = results_of(AgentConfig { window, data_dir: "/data", ..rich(0) }, steps.clone())
+            assert found[0].ends_with("\n(1 file over 50 MB left out.)") && found[0].contains("/far/a.txt:1:hit") && found[0].contains(" of 1000. ") == (window < 128_000)
+            assert found[1].contains("\n(Stopped after ") && found[1].ends_with("Use a narrower pattern or path.)") && found[1].contains(" of more than 1") == (window < 128_000)
+            assert window == 128_000 || found.all({ text => text.len() <= window * 4 / 10 })
+        }
+    }
+}
+
 test "a whole task runs in 4,000 tokens" {
     let seen: std.sync.Mutex<Vec<(str, str, Vec<gambit.providers.Message>)>> = std.sync.Mutex.new([])
     let calls: std.sync.Mutex<Vec<(str, str)>> = std.sync.Mutex.new([("read", "{\"path\":\"a.txt\"}"), ("grep", "{\"pattern\":\"x\"}"), ("read", "{\"path\":\"a.txt\",\"offset\":100}"), ("edit", "{\"path\":\"b.txt\",\"oldString\":\"old\",\"newString\":\"new\"}")])

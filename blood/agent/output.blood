@@ -210,21 +210,25 @@ fn fit_result(cfg: AgentConfig, move text: str, budget: u64) -> str needs { std.
     "${excerpt(text, limit - note.len() - 1)}\n${note}"
 }
 
-/// The first hits of a search that fit into `most` letters, how many there are, and where all of them stand.
-fn fit_hits(cfg: AgentConfig, text: str, most: u64) -> str needs { std.sys.Fs, std.sys.Random } {
-    let lines: Vec<str> = text.lines().map { line => line.clone() }
+/// The first hits of a search that fit into `most` letters, how many there are, and where all of them stand. `said`
+/// are the lines at its end about what the search has left out. They stay.
+fn fit_hits(cfg: AgentConfig, text: str, most: u64, said: str = "") -> str needs { std.sys.Fs, std.sys.Random } {
+    // A hook can have put something else in the place of the result.
+    let ending = if !said.is_empty() && text.ends_with("\n${said}") { "\n${said}" } else { "" }
+    let lines: Vec<str> = text[0..text.len() - ending.len()].lines().map { line => line.clone() }
     // The search itself stops at some point, and says so at the end.
-    let is_all = !lines[lines.len() - 1].starts_with("[truncated") && !lines[lines.len() - 1].starts_with("(Stopped after ")
-    let total = lines.filter({ line => !line.is_empty() && line != "..." }).len() - (if is_all { 0 } else { 1 })
+    let is_cut = lines[lines.len() - 1].starts_with("[truncated")
+    let is_all = !is_cut && !ending.contains("(Stopped after ")
+    let total = lines.filter({ line => !line.is_empty() && line != "..." }).len() - (if is_cut { 1 } else { 0 })
     let note = save_result(cfg, text)
-    let room = most - std.num.min(note.len() + 100, most / 2)
+    let room = most - std.num.min(note.len() + ending.len() + 100, most / 2)
     let size: u64 = 0
     let shown = lines.find_index({ line =>
         size += line.len() + 1
         size > room
     }) ?? lines.len()
     let first = if shown == 0 { excerpt(lines[0], room) } else { std.text.join(lines.slice(0, shown), "\n") }
-    "${first}\n\n[Shown: ${std.num.max(shown, 1)} of ${if is_all { "" } else { "more than " }}${total}. Search more narrowly to see others.]\n${note}"
+    "${first}\n\n[Shown: ${std.num.max(shown, 1)} of ${if is_all { "" } else { "more than " }}${total}. Search more narrowly to see others.]\n${note}${ending}"
 }
 
 /// Where the saved output really is that a call of `read` names, or `.None`. Only a file of this
@@ -246,6 +250,11 @@ fn saved_file(cfg: AgentConfig, args: gambit.tools.ReadArgs) -> Option<str> need
     let actual = std.sys.Fs.resolve(args.path) ?? return .None
     let expected = gambit.paths.join(output_folder(std.sys.Fs.resolve(cfg.data_dir) ?? return .None, cfg.session), name)
     if gambit.paths.same(actual, expected) { .Some(actual) } else { .None }
+}
+
+/// Whether a call reads output that was kept for this conversation, which is free wherever it lies.
+fn is_saved_output(cfg: AgentConfig, call: gambit.providers.ToolCall) -> bool needs { std.sys.Fs } {
+    gambit.tools.canonical_id(call.function.name) == "read" && (try gambit.tools.parse_args<gambit.tools.ReadArgs>(call.function.arguments)) is .Ok(args) && saved_file(cfg, args).is_some()
 }
 
 /// A page of saved output, when that is what the call reads.

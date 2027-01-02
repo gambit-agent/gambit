@@ -79,7 +79,8 @@ pub fn decide(mode: Mode, ruling: Option<Ruling>, call: gambit.tools.CallFacts) 
         }
     }
     match ruling {
-        .Some(said) => if said.action == Action.Allow || (said.is_for_leaving && mode is .AutoAccept) { .Allow } else { .Ask { always: .None, because: .Some(said.rule.clone()) } },
+        // Plan runs commands that only read anywhere, so the tools that only read may, too.
+        .Some(said) => if said.action == Action.Allow || (said.is_for_leaving && (mode is .AutoAccept || (mode is .Plan && call.tool != "viewImage"))) { .Allow } else { .Ask { always: .None, because: .Some(said.rule.clone()) } },
         .None => if by_mode == Decision.Allow { .Allow } else { .Ask { always: suggest(call), because: .None } },
     }
 }
@@ -91,7 +92,7 @@ pub struct Advice {
     pub asks: bool = false,
     pub allows: bool = false,
     pub reason: str = "",
-    /// Why the call leaves the folder the user opened: `LEAVING`, `looking_at`, or nothing when it stays.
+    /// Why the call leaves the folder the user opened: `LEAVING`, `looking_at`, `reading_at`, or nothing when it stays.
     pub leaves: str = "",
 }
 
@@ -102,20 +103,39 @@ pub const LEAVING: str = "it changes a file outside of the folder Gambit was sta
 /// The same for looking at a picture there; see `looking_at`.
 const LOOKING: str = "it opens an image outside of the folder Gambit was started in"
 
-/// Why the user is asked about the picture at `real`, which `gambit.tools.picture_beyond` has found.
+/// The same for reading and searching there; see `reading_at`.
+const READING: str = "it reads outside of the folder Gambit was started in"
+
+/// Why the user is asked about the file or folder at `real`, which `gambit.tools.read_beyond` has found.
+pub fn reading_at(real: str) -> str { "${READING}: ${gambit.paths.to_slash(real)}" }
+
+/// What would help when nobody can answer such a question, or nothing: a rule of the user asks in every mode.
+pub fn help_for(because: str) -> str { if because.starts_with(READING) { " Auto-accept with commands allowed reads there, or a start in that folder." } else { "" } }
+
+/// Whether `leaves` names the place it is about.
+fn names_place(leaves: str) -> bool { leaves.starts_with(LOOKING) || leaves.starts_with(READING) }
+
+/// Why the user is asked about the picture at `real`, which `gambit.tools.read_beyond` has found.
 /// The call may name a link, and what counts is where that leads.
 pub fn looking_at(real: str) -> str { "${LOOKING}: ${gambit.paths.to_slash(real)}" }
 
 /// Why a call would have to ask, for the model instead of the user: where a link leads is not its
 /// business as long as nobody has allowed it.
-pub fn told_to_model(because: str) -> str { because[0..std.num.min((because.find(LOOKING) ?? because.len()) + LOOKING.len(), because.len())].clone() }
+pub fn told_to_model(because: str) -> str {
+    // The first one: the name of a file can have the words of the other.
+    let end = because.len()
+    for what in [LOOKING, READING] {
+        end = std.num.min(end, (because.find(what) ?? end) + what.len())
+    }
+    because[0..end].clone()
+}
 
 /// A ruling with the advice of hooks. The user's own rules come before a hook's yes, and nothing
 /// overrides a rule that denies.
 pub fn heed(ruling: Option<Ruling>, advice: Advice) -> Option<Ruling> {
     let name = if advice.reason.is_empty() { "a hook" } else { advice.reason.clone() }
-    // Whoever asks, the user has to know which picture it is about.
-    let beside = if advice.leaves.starts_with(LOOKING) && advice.leaves != name { "; ${advice.leaves}" } else { "" }
+    // Whoever asks, the user has to know which file it is about.
+    let beside = if names_place(advice.leaves) && advice.leaves != name { "; ${advice.leaves}" } else { "" }
     if ruling is .Some(said) && said.action == Action.Deny {
         return ruling.clone()
     }

@@ -529,26 +529,32 @@ fn batch_answer(board: Board, ids: Vec<str>) -> str {
     "Ran ${ids.len()} delegated ${if ids.len() == 1 { "agent" } else { "agents" }} concurrently${trouble}.\n\n${std.text.join(sections, if ids.len() > MAX_BATCH { "\n\n" } else { "\n\n---\n\n" })}"
 }
 
-/// The items of a call, given one by one or by a pattern.
-fn items_for(cfg: AgentConfig, args: RunForEachArgs) -> Vec<str> needs { Frontend, std.sys.Fs } fails { gambit.tools.ToolError } {
+/// The files that fit a pattern and may be shown, and a note about those that a rule asks about.
+fn files_for(cfg: AgentConfig, pattern: str) -> (Vec<str>, str) needs { Frontend, std.sys.Fs } fails { gambit.tools.ToolError } {
+    let guard = Frontend.read_guard("glob")
+    let asking: u64 = 0
+    let files = gambit.tools.matching_files(cfg.workspace, pattern, { name, real =>
+        asking += if guard.asks(name, real) { 1 } else { 0 }
+        guard.allows(name, real)
+    })?
+    if files.is_empty() {
+        fail gambit.tools.ToolError { message: joined("No files match ${pattern}.", [left_out_note(asking)]) }
+    }
+    (files, left_out_note(asking))
+}
+
+/// The items of a call, given one by one or by a pattern, and a note about those that are left out.
+fn items_for(cfg: AgentConfig, args: RunForEachArgs) -> (Vec<str>, str) needs { Frontend, std.sys.Fs } fails { gambit.tools.ToolError } {
     let given = args.items ?? []
     let pattern = (args.files ?? "").trim().clone()
     if given.is_empty() == pattern.is_empty() {
         fail gambit.tools.ToolError { message: "Give either items or files." }
     }
-    let items = if pattern.is_empty() {
-        given.clone()
-    } else {
-        let guard = Frontend.read_guard("glob")
-        gambit.tools.matching_files(cfg.workspace, pattern, { name, real => guard.allows(name, real) })?
-    }
-    if items.is_empty() {
-        fail gambit.tools.ToolError { message: "No files match ${pattern}." }
-    }
+    let (items, note) = if pattern.is_empty() { (given.clone(), "") } else { files_for(cfg, pattern)? }
     if items.len() > MAX_ITEMS {
         fail gambit.tools.ToolError { message: "That would be ${items.len()} agents, and ${MAX_ITEMS} is the most. Use a narrower pattern or several calls." }
     }
-    items
+    (items, note)
 }
 
 /// The name of the field that something in braces stands for. Models also write what belongs into it,
@@ -768,7 +774,7 @@ fn run_for_each(cfg: AgentConfig, board: Board, limits: Vec<gambit.tools.Active>
     if prompt.is_empty() {
         fail gambit.tools.ToolError { message: "The agents need a prompt." }
     }
-    let items = items_for(cfg, args)?
+    let (items, left_out) = items_for(cfg, args)?
     let template = with_item(args.answer.trim(), items)?
     let form = form_for(template)?
     let agents = items.map { item =>
@@ -781,12 +787,12 @@ fn run_for_each(cfg: AgentConfig, board: Board, limits: Vec<gambit.tools.Active>
     }
     let ids = start_batch(cfg, board, limits, agents, false, args.concurrency, .Some(form))?
     if wait_for_batch(cfg, board, ids)? is .Some(text) {
-        return plain_result(text, true)
+        return plain_result(joined(text, [left_out]), true)
     }
     if joint_answer(board, ids, items, template) is .Some((list, note)) {
-        return gambit.tools.ToolResult { text: note, ok: true, answer: .Some(list) }
+        return gambit.tools.ToolResult { text: joined(note, [left_out]), ok: true, answer: .Some(list) }
     }
-    plain_result(batch_answer(board, ids), true)
+    plain_result(joined(batch_answer(board, ids), [left_out]), true)
 }
 
 /// A task of this conversation.
