@@ -22,6 +22,10 @@ const SCROLLBACK_ROWS: u64 = 5_000
 /// Told before the screen when lines the model knows already were changed or cleared.
 const REDRAWN: str = "[screen redrawn; it now shows:]"
 
+/// The end of an unfinished line is kept back when so many bytes of it are those a key begins with. Fewer
+/// say nothing about a key, and can be all of a question: `Delete it? y`.
+const LEAST_KEPT_BACK: u64 = 4
+
 /// Told before the screen of a program such as an editor or a pager.
 const FULL_SCREEN: str = "[full-screen program; the screen now shows:]"
 
@@ -320,21 +324,24 @@ fn Plain.lines_from(p: Plain, screen: Vec<str>, from: u64) -> Vec<str> {
 
 fn left_out_note(count: u64) -> str { if count == 0 { "" } else { "[${count} earlier ${if count == 1 { "line" } else { "lines" }} left out]\n" } }
 
-/// All plain text that is kept, for the board and the result.
-fn Plain.full(p: Plain) -> str {
+/// All plain text that is kept, for the board and the result, without keys.
+fn Plain.full(p: Plain, vault: gambit.secrets.Vault) -> str {
     let (screen, _) = p.screen()
     if p.term.is_alt_screen() {
-        return std.text.join(screen, "\n")
+        return hidden_rows(vault, screen)
     }
-    "${left_out_note(p.left_out)}${std.text.join(p.lines_from(screen, 0), "\n")}"
+    "${left_out_note(p.left_out)}${hidden_rows(vault, p.lines_from(screen, 0))}"
 }
 
 /// What came since the last call, as plain text. Lines that were told and are as they were are not
 /// told again. When several changed, the screen is told as it stands, once for each call.
-fn Plain.take_new(mut p: Plain) -> str {
+///
+/// Keys are hidden. What may be the beginning of one at the end of a line that is still being written is
+/// kept back for the next call, unless `is_over` says that there is none.
+fn Plain.take_new(mut p: Plain, vault: gambit.secrets.Vault, is_over: bool = false) -> str {
     let (screen, is_partial) = p.screen()
     if p.term.is_alt_screen() {
-        let text = std.text.join(screen, "\n")
+        let text = hidden_rows(vault, screen)
         if text == p.told_full {
             return ""
         }
@@ -342,6 +349,13 @@ fn Plain.take_new(mut p: Plain) -> str {
         return "${FULL_SCREEN}\n${text}"
     }
     p.told_full = ""
+    if is_partial && !is_over {
+        let at = screen.len() - 1
+        let open = vault.open_end(screen[at])
+        if open >= LEAST_KEPT_BACK {
+            screen[at] = screen[at][0..screen[at].len() - open].clone()
+        }
+    }
     let screen_from = p.screen_from()
     let told_to = p.told_from + p.told.len()
     // The first line that is not as it was told. One that left the screen and was dropped is no
@@ -374,7 +388,9 @@ fn Plain.take_new(mut p: Plain) -> str {
             let line = now[told_to - 1 - now_from].clone()
             let old = p.told[p.told.len() - 1]
             if line != old {
-                if lines.is_empty() {
+                // A key that began in what was told would lose its beginning, and nobody would know the rest.
+                let is_torn = vault.hide_latest(line.clone()) != "${vault.hide_latest(old.clone())}${vault.hide_latest(line[old.len()..].clone())}"
+                if lines.is_empty() && !is_torn {
                     lines.push(line[old.len()..].clone())
                 } else {
                     lines = p.lines_from(screen, told_to - 1)
@@ -389,7 +405,7 @@ fn Plain.take_new(mut p: Plain) -> str {
     if p.is_open && !screen.is_empty() {
         p.told[0] = p.lines_from(screen, screen_from)[0].clone()
     }
-    out
+    hidden_rows(vault, out.split("\n"))
 }
 
 /// Text as a terminal takes it: a line feed is Enter, as the key sends it, so `\n` works on
@@ -477,14 +493,32 @@ fn kill_group(pgid: u32) needs { std.sys.ProcSys } {
     }
 }
 
+/// Lines without keys. A key that goes on in the next row is found in both together: a full-screen program
+/// breaks its lines itself, and the terminal does not say where. Whoever calls this has looked for new keys.
+fn hidden_rows(vault: gambit.secrets.Vault, lines: Vec<str>) -> str {
+    let text = std.text.join(lines, "\n")
+    let joined = ""
+    for i in 0..lines.len() {
+        joined.push(lines[i])
+        if i + 1 < lines.len() && std.text.char_count(lines[i]) < TTY_COLS.to_u64() {
+            joined.push("\n")
+        }
+    }
+    let apart = vault.hide_latest(text)
+    let together = vault.hide_latest(joined.clone())
+    // Marks are only counted: most screens have none, and then the rows stay as they are.
+    if together != joined && together.split("[hidden: ").len() > apart.split("[hidden: ").len() { together } else { apart }
+}
+
 /// Shows the board the output at most every [[SHOW_NS]], and always when `force` is true.
-priv fn maybe_show(plain: Plain, show: |str| -> (), mut last_show: u64, mut dirty: bool, force: bool) {
+priv fn maybe_show(plain: Plain, show: |str| -> (), vault: gambit.secrets.Vault, mut last_show: u64, mut dirty: bool, force: bool) needs { std.sys.Fs } {
     if !dirty {
         return
     }
     let now = std.perf.now_ns()
     if force || last_show == 0 || now - last_show >= SHOW_NS {
-        show(plain.full())
+        vault.look()
+        show(plain.full(vault))
         last_show = now
         dirty = false
     }
@@ -527,7 +561,8 @@ priv fn handle_request(
     mut exit: Option<pty.ExitStatus>,
     mut last_show: u64,
     mut dirty: bool,
-) -> StdinReply needs { pty.PtySys, std.os.Libc, std.sys.Clock } {
+    vault: gambit.secrets.Vault,
+) -> StdinReply needs { pty.PtySys, std.os.Libc, std.sys.Clock, std.sys.Fs } {
     let error = ""
     let text = for_terminal(req.text)
     let sent: u64 = 0
@@ -605,11 +640,12 @@ priv fn handle_request(
         if exit.is_some() && !got {
             break
         }
-        maybe_show(plain, show, mut last_show, mut dirty, false)
+        maybe_show(plain, show, vault, mut last_show, mut dirty, false)
     }
-    maybe_show(plain, show, mut last_show, mut dirty, true)
-    let output = plain.take_new()
+    maybe_show(plain, show, vault, mut last_show, mut dirty, true)
     let ended_now = eof || exit.is_some()
+    vault.look()
+    let output = plain.take_new(vault, ended_now)
     let code: Option<i64> = if ended_now {
         match exit {
             .Some(status) => .Some(pty_code(status)),
@@ -644,6 +680,7 @@ pub fn run_tty_command(
     let pgid = pty.Pty.process_id(p).raw()
     never_block(p)
     let plain = Plain.new()
+    let vault = ws.vault
     let eof = false
     let exit: Option<pty.ExitStatus> = .None
     let stopped_by_user = false
@@ -663,7 +700,7 @@ pub fn run_tty_command(
             break
         }
         if exit.is_none() && take_request() is .Some(req) {
-            let reply = handle_request(mut p, mut plain, req, stopped, if limit_ns is .Some(limit) { .Some(started + limit) } else { .None }, show, mut eof, mut exit, mut last_show, mut dirty)
+            let reply = handle_request(mut p, mut plain, req, stopped, if limit_ns is .Some(limit) { .Some(started + limit) } else { .None }, show, mut eof, mut exit, mut last_show, mut dirty, vault)
             answer(req.id, reply)
             if eof || exit.is_some() {
                 break
@@ -685,12 +722,12 @@ pub fn run_tty_command(
         if exit.is_none() {
             exit = pty.Pty.try_wait(mut p)
         }
-        maybe_show(plain, show, mut last_show, mut dirty, false)
+        maybe_show(plain, show, vault, mut last_show, mut dirty, false)
         if exit.is_some() && quiet >= QUIET_POLLS {
             break
         }
     }
-    maybe_show(plain, show, mut last_show, mut dirty, true)
+    maybe_show(plain, show, vault, mut last_show, mut dirty, true)
     kill_group(pgid)
     let status = pty.Pty.kill_and_close(move p)
     let left = leave_sandbox(prepared, move held)
@@ -705,7 +742,8 @@ pub fn run_tty_command(
             .None => pty_code(status),
         }
     }
-    let text = plain.full()
+    vault.look()
+    let text = plain.full(vault)
     if timed_out {
         text = "${text}\n\n(command timed out after ${command.timeout_ms ?? 0} ms. Pass timeoutMs for longer commands, or use background: true.)"
     }

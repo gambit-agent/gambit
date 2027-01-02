@@ -92,12 +92,14 @@ fn PageReader.feed(mut reader: PageReader, chunk: [u8]) {
     }
 }
 
-/// The page of the file at `path`. Fails like `Fs.read_text`.
-fn read_page(path: str, from: u64, until: u64, size: u64 = CHUNK, wrap: bool = false) -> FilePage needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+/// The page of the file at `path`, without the keys in it. They are hidden before a long line is cut, or
+/// half of one would stay. Fails like `Fs.read_text`.
+fn read_page(path: str, from: u64, until: u64, vault: gambit.secrets.Vault, size: u64 = CHUNK, wrap: bool = false) -> FilePage needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
     let fd = std.sys.Fs.open(path, .Read)?
     defer std.sys.Fs.close_quiet(move fd)
     let reader = PageReader.new(from, until)
     let chunk = std.bytes.Bytes.with_capacity(size + 8)
+    let flow = gambit.secrets.Flow { by_line: true }
     let at: u64 = 0
     loop {
         // What is there already is the beginning of a character.
@@ -106,16 +108,19 @@ fn read_page(path: str, from: u64, until: u64, size: u64 = CHUNK, wrap: bool = f
         let whole = if got == 0 { chunk.len() } else { std.bytes.utf8_rewind_incomplete(chunk.view_of(), chunk.len()) }
         if wrap {
             // A command prints what it likes, and half a letter of one stream can stand in the other.
-            reader.feed_log(std.bytes.of_str(std.text.from_utf8_lossy(chunk.view_of()[..whole])))
+            let text = std.text.from_utf8_lossy(chunk.view_of()[..whole])
+            reader.feed_log(flow.pass(vault, text).view_of())
         } else {
             std.bytes.validate_utf8(chunk.view_of()[..whole])?
-            reader.feed(chunk.view_of()[..whole])
+            reader.feed(flow.pass(vault, chunk.view_of()[..whole]).view_of())
         }
         if got == 0 {
             break
         }
         chunk.consume(whole)
     }
+    let rest = flow.finish(vault)
+    if wrap { reader.feed_log(rest.view_of()) } else { reader.feed(rest.view_of()) }
     if reader.is_open {
         reader.end_line()
     }
@@ -159,12 +164,12 @@ fn PageReader.feed_log(mut reader: PageReader, chunk: [u8]) {
 const LOG_PAGE: u64 = 30_000
 
 /// Reads a log already checked by the caller. Bound the page even if the requested limit is huge.
-pub fn read_log(path: str, args: ReadArgs) -> str needs { std.sys.Fs } fails { ToolError } {
+pub fn read_log(vault: gambit.secrets.Vault, path: str, args: ReadArgs) -> str needs { std.sys.Fs } fails { ToolError } {
     let first = std.num.max(args.offset ?? 1, 1) - 1
     // No more fit into a page, however short they are.
     let count = std.num.clamp(args.limit ?? DEFAULT_READ_LIMIT, 1, LOG_PAGE / 4)
     let until = first + std.num.min(count, std.u64.MAX - first)
-    let found = read_page(path, first, until, CHUNK, true) catch {
+    let found = read_page(path, first, until, vault, CHUNK, true) catch {
         std.sys.IoError { .. } => fail ToolError { message: "Cannot read the saved output." },
         std.Malformed { .. } => fail ToolError { message: "The saved output is not UTF-8 text." },
     }

@@ -45,8 +45,24 @@ fn exit_code(status: std.sys.Exit) -> i64 {
 /// One pipe of a running command.
 struct Stream {
     kept: std.bytes.Bytes,
+    /// Hides keys before anything else gets to see what was printed.
+    flow: gambit.secrets.Flow = gambit.secrets.Flow {},
     open: bool = true,
     keep_end: bool = false,
+}
+
+/// Takes in what was read, without keys. What may be the start of one waits for the next read.
+fn Stream.take(mut stream: Stream, vault: gambit.secrets.Vault, piece: [u8], heard: |[u8]| -> ()) needs { std.sys.Fs } {
+    let clean = stream.flow.pass(vault, piece)
+    heard(clean.view_of())
+    stream.kept.push_bytes(clean.view_of())
+}
+
+/// Takes in what still waits. Nothing more may come after that.
+fn Stream.finish(mut stream: Stream, vault: gambit.secrets.Vault, heard: |[u8]| -> ()) {
+    let rest = stream.flow.finish(vault)
+    heard(rest.view_of())
+    stream.kept.push_bytes(rest.view_of())
 }
 
 /// Notes how a read went. Answers whether anything came.
@@ -79,8 +95,9 @@ fn after_read(mut stream: Stream, read: Result<u64, std.sys.IoError>) -> bool {
 }
 
 /// Runs a command to its end, its time limit, or until `stopped` says so. Stopping it stops what
-/// it started, too.
-fn run_watched(cmd: std.sys.Command, input: str, limit_ns: Option<u64>, stopped: || -> bool, heard: |[u8]| -> (), keep_end: bool = false) -> ShellOutput needs {
+/// it started, too. Keys that `vault` knows are hidden in what it prints, for `heard` as well.
+fn run_watched(cmd: std.sys.Command, input: str, limit_ns: Option<u64>, stopped: || -> bool, heard: |[u8]| -> (), vault: gambit.secrets.Vault, keep_end: bool = false) -> ShellOutput needs {
+    std.sys.Fs,
     std.sys.Process,
 } fails { std.sys.IoError, ToolError } {
     let options = std.sys.SpawnOptions { stdin: if input.is_empty() { .Null } else { .Pipe }, stdout: .Capture, stderr: .Capture, own_group: true, ..std.sys.SpawnOptions.piped() }
@@ -95,27 +112,32 @@ fn run_watched(cmd: std.sys.Command, input: str, limit_ns: Option<u64>, stopped:
     let started = std.perf.now_ns()
     let exit: Option<std.sys.Exit> = .None
     let quiet: u64 = 0
+    let piece = std.bytes.Bytes.new()
     loop {
         if stopped() {
             std.sys.IoChild.abort(move child)
+            stdout.finish(vault, heard)
+            stderr.finish(vault, heard)
             fail ToolError { message: "[command stopped by the user]" }
         }
         if limit_ns is .Some(limit) && std.perf.now_ns() - started >= limit {
             std.sys.IoChild.abort(move child)
+            stdout.finish(vault, heard)
+            stderr.finish(vault, heard)
             return ShellOutput { code: TIMEOUT_CODE, stdout: stdout.kept, stderr: stderr.kept, timed_out: true }
         }
         let has_news = false
         if stdout.open {
-            let before = stdout.kept.len()
-            let read = try child.read_stdout_within(mut stdout.kept, POLL_NS)
-            heard(stdout.kept.view_of()[before..])
+            piece.clear()
+            let read = try child.read_stdout_within(mut piece, POLL_NS)
+            stdout.take(vault, piece.view_of(), heard)
             has_news = after_read(mut stdout, read)
         }
         // Wait on this one only when the other is done, so that neither holds up the other.
         if stderr.open {
-            let before = stderr.kept.len()
-            let read = try child.read_stderr_within(mut stderr.kept, if stdout.open { 1_000_000 } else { POLL_NS })
-            heard(stderr.kept.view_of()[before..])
+            piece.clear()
+            let read = try child.read_stderr_within(mut piece, if stdout.open { 1_000_000 } else { POLL_NS })
+            stderr.take(vault, piece.view_of(), heard)
             has_news = after_read(mut stderr, read) || has_news
         }
         // Silence only counts once the command has ended: its last words may come just before that.
@@ -136,6 +158,8 @@ fn run_watched(cmd: std.sys.Command, input: str, limit_ns: Option<u64>, stopped:
         if exit is .Some(status) && (is_closed || quiet >= QUIET_POLLS) {
             // Also ends what the command has left running.
             std.sys.IoChild.abort(move child)
+            stdout.finish(vault, heard)
+            stderr.finish(vault, heard)
             return ShellOutput { code: exit_code(status), stdout: stdout.kept, stderr: stderr.kept }
         }
     }
@@ -235,8 +259,33 @@ fn plain_command(ws: Workspace, command: Command) -> std.sys.Command {
     cmd
 }
 
+/// Has the vault look after the `.env` files that a command names. Nobody else knows of those in folders
+/// below: `cat api/.env` and `cd api && . .env` would show keys that are in no other place.
+fn learn_from(ws: Workspace, command: Command) needs { std.sys.Fs } {
+    let folders: Vec<str> = [command.folder.clone()]
+    let before = ""
+    let text = command.text.clone()
+    for mark in ["\"", "'", ";", "|", "&", "<", ">", "(", ")", "=", "`", ":", ","] {
+        text = text.replace(mark, " ")
+    }
+    for word in text.split_whitespace() {
+        if before == "cd" {
+            folders.push(gambit.paths.resolve(folders[folders.len() - 1], word))
+        } else if gambit.secrets.is_env_file(std.path.file_name(word) ?? "") {
+            for folder in folders {
+                let path = gambit.paths.resolve(folder, word)
+                if gambit.files.exists(path) {
+                    ws.vault.learn(path)
+                }
+            }
+        }
+        before = word.clone()
+    }
+}
+
 /// With what holds the sandbox until `gambit.sandbox.finish`.
 fn prepared_command(ws: Workspace, command: Command) -> (Prepared, Option<std.sys.Fs.Lock>) needs { std.sys.Fs } fails { ToolError } {
+    learn_from(ws, command)
     let .Some(gate) = ws.sandbox else {
         return (Prepared { cmd: plain_command(ws, command), program: ws.bash.clone(), sandboxed: false }, .None)
     }
@@ -301,7 +350,7 @@ pub fn run_command(ws: Workspace, command: Command, stopped: || -> bool, heard: 
     let timeout_ms = command.timeout_ms
     let limit: Option<u64> = if timeout_ms is .Some(ms) { .Some(nanos(ms)) } else { .None }
     let (prepared, held) = prepared_command(ws, command)?
-    let out = run_watched(prepared.cmd, "", limit, stopped, heard, keep_end) catch {
+    let out = run_watched(prepared.cmd, "", limit, stopped, heard, ws.vault, keep_end) catch {
         std.sys.IoError { kind, .. } => {
             let _ = leave_sandbox(prepared, move held)
             fail ToolError { message: "Cannot start ${prepared.program}: ${std.text.show(kind)}" }
@@ -332,9 +381,10 @@ pub struct Printed {
     pub timed_out: bool,
 }
 
-/// Runs a program with `input` on its standard input.
-pub fn run_with_input(cmd: std.sys.Command, input: str, limit_ns: u64, stopped: || -> bool) -> Printed needs { std.sys.Process } fails { ToolError } {
-    let out = run_watched(cmd, input, .Some(limit_ns), stopped, { _ => () }) catch {
+/// Runs a program with `input` on its standard input. Without a `vault` the keys it prints stay: a hook may
+/// put one into a call.
+pub fn run_with_input(cmd: std.sys.Command, input: str, limit_ns: u64, stopped: || -> bool, vault: gambit.secrets.Vault = gambit.secrets.Vault {}) -> Printed needs { std.sys.Fs, std.sys.Process } fails { ToolError } {
+    let out = run_watched(cmd, input, .Some(limit_ns), stopped, { _ => () }, vault) catch {
         std.sys.IoError { kind, .. } => fail ToolError { message: "${cmd.program}: ${std.text.show(kind)}" },
         _ => ?
     }
@@ -344,7 +394,7 @@ pub fn run_with_input(cmd: std.sys.Command, input: str, limit_ns: u64, stopped: 
 /// Runs a command in the workspace and keeps apart what it printed where.
 pub fn run_quietly(ws: Workspace, command: str, limit_ns: u64, stopped: || -> bool) -> Printed needs { std.sys.Process, std.sys.Fs } fails { ToolError } {
     let (prepared, held) = prepared_command(ws, Command { text: command.clone(), folder: ws.root.clone(), timeout_ms: .None })?
-    let printed = run_with_input(prepared.cmd, "", limit_ns, stopped) catch {
+    let printed = run_with_input(prepared.cmd, "", limit_ns, stopped, ws.vault) catch {
         gambit.tools.ToolError { message } => {
             let left = leave_sandbox(prepared, move held)
             fail ToolError { message: "${message}${left}" }
