@@ -126,7 +126,7 @@ has sent the model back 8 times for one message, Gambit finishes anyway.
 | `command` | Runs with `bash`, in the project folder. On Windows this is Git Bash. |
 | `shell` | `powershell` runs it there instead. |
 | `args` | A list. Starts `command` directly with these arguments, without a shell. |
-| `if` | Only for the three tool events: a [permission rule](permissions.md#rules) the call has to fit. `Bash(git commit:*)` also finds the command inside a chain. |
+| `if` | Only for the three tool events: a [permission rule](permissions.md#rules) the call has to fit. `Bash(git commit:*)` also finds the command inside a chain. `Read(.env)` fits only tools for files here, not commands that name the file. |
 | `timeout` | Seconds. 600 by default, 30 for `SessionStart`, `UserPromptSubmit`, `PreModel`, `PreConnect`, `PostConnect` and `Notification`, and 10 for `PostModel`, `StopFailure`, `SubagentStopFailure` and `SessionEnd`. |
 | `async` | `true` does not wait for it. It cannot change anything then. |
 | `onFailure` | `block` counts a crash or timeout as a no, on events that can refuse the request. By default, and on events that cannot block, Gambit warns you and goes on. |

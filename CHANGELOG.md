@@ -29,6 +29,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The spending limit is typed in the dialog of `/settings`, and no longer in the message field.
 - A model needs a window of at least 4,000 tokens instead of 8,000.
 - **Deny and ask rules hold for a file under each of its names**: also through a link, and in other capitals on Linux. One that begins with `**/` also holds outside of the project. See [docs/permissions.md](docs/permissions.md#rules).
+- **Deny and ask rules for `Read` also stop commands that name the file**: with `deny Read(.env)`, `cat .env` no longer runs, and neither does `git add .env`. Commands that go through a folder, such as `grep -r`, are not stopped. See [docs/permissions.md](docs/permissions.md#files-in-commands).
 - Searches leave out files that an `ask` rule is about, as they do with `deny`. The model is told how many, and can name one to have you asked.
 - On Windows, file tools refuse paths on another computer, unless the project or your home folder is there, devices such as `CON`, and names that end in a dot or a space or have a `:`, such as `.env.`, which is `.env` to Windows. See [docs/permissions.md](docs/permissions.md#paths-on-windows).
 

@@ -50,7 +50,7 @@ A change counts from the next call on, also while Gambit works.
 | `Bash(git push:*)` | The command with any arguments. `Bash(npm test)` allows exactly that. |
 | `WriteStdin(rm:*)` | [Text typed into a program](#text-typed-into-a-program). `Bash(...)` rules cover it, too |
 | `Edit(src/**)` | Every way to change files there, also `write` and `patchFile` |
-| `Read(.env)` | Reading, `viewImage`, and results of `grep`, `glob` and `lsp`. Searches leave such a file out, also with an ask rule. The model is told how many an ask rule kept back, and can name one to have you asked. Without a slash, the name counts in any folder; with one, the path starts at the workspace root, `~/` or the root of the disk. |
+| `Read(.env)` | Reading, `viewImage`, and results of `grep`, `glob` and `lsp`. Deny and ask rules also cover [commands that name the file](#files-in-commands). Searches leave such a file out, also with an ask rule. The model is told how many an ask rule kept back, and can name one to have you asked. Without a slash, the name counts in any folder; with one, the path starts at the workspace root, `~/` or the root of the disk. |
 | `mcp__github`, `mcp__github__create_issue` | A server, or one of its tools |
 | `plugin__jira`, `plugin__jira__find` | A plugin, or one of its tools |
 | `Agent`, `Agent(reviewer)` | Starting agents, or that one |
@@ -59,11 +59,21 @@ A change counts from the next call on, also while Gambit works.
 
 - **Allow is strict.** It covers a single simple command. `Bash(git add:*)` does not allow `git add . && rm x`, pipes, redirects, or what the shell first has to work out, such as `$(…)` and `${NAME:-x}`. A plain `$NAME` is fine.
 - **Deny and ask are not.** They also find the command in chains, in `$(…)`, behind `sudo` and in `bash -c "…"`.
-- **They are guard rails, not a sandbox.** A script can still do what a rule forbids typing, and `Read(.env)` does not stop `cat .env`. Keys that Gambit knows are [hidden](#hidden-keys) in what the command prints. The [sandbox](sandbox.md) limits where commands write and whether they use the network, but they can still read everything you can. For code you do not trust, use a container or a separate account.
+- **They are guard rails, not a sandbox.** A script can still do what a rule forbids typing, and `Read(.env)` stops `cat .env`, but not `grep -r KEY .`. Keys that Gambit knows are [hidden](#hidden-keys) in what the command prints. The [sandbox](sandbox.md) limits where commands write and whether they use the network, but they can still read everything you can. For code you do not trust, use a container or a separate account.
 - **Leaving the sandbox always asks**, also in Auto, unless a rule names that command. See [Running a command outside](sandbox.md#running-a-command-outside).
 - **No file tool gets past a deny or ask rule by another name of the file.** These rules also hold when a call names the file through a link, as `~/x`, or in other capitals, on Linux, too. One that begins with `**/`, such as `Read(**/private.md)`, also holds outside of the project. An allow rule covers no more than it says.
 - Allow rules do not apply in Plan mode where it forbids something.
 - For an agent in a worktree, deny and ask rules hold for its folder and for the project. Allow rules cover what they cover in the project.
+
+### Files in commands
+
+A deny or ask rule for `Read` with a file or folder in parentheses also holds for commands, in every mode. With `/permissions deny Read(.env)`, Gambit cannot run `cat .env`.
+
+- **It counts that the file is named**, not what the command does with it. `git add .env`, `cp .env.example .env` and `git commit -m "ignore .env"` are stopped, too. To decide each time, use `ask` instead of `deny`.
+- **Other ways to write the name count as well**: a link to the file, `~/x`, `$HOME/x`, other capitals, and `cd secrets && cat k.txt` with a rule for `secrets/**`.
+- **A file that does not exist** only counts when the rule ends in a full name with a dot, such as `.env` or `id.pem`.
+- **A command that goes through a folder is not stopped**, such as `grep -r`, `rg` or `tar c .`. Neither is one that does not write out the name, such as `cat .e*`.
+- In a command longer than 10,000 bytes, only rules that end in a full name with a dot count.
 
 ### Paths on Windows
 
@@ -87,6 +97,7 @@ Gambit can start [a program in a terminal](guide.md#programs-that-ask-for-someth
 
 - `Bash(...)` rules see the whole line, also when it is typed in pieces. So `deny Bash(rm:*)` also stops `rm` in an open shell.
 - Once there is a deny or ask rule about commands, only plain text, Enter, Ctrl+C and Ctrl+D pass without a question. Other keys, such as Tab or the arrows, and letters such as `é` ask, because each program makes something else of them.
+- Deny and ask rules for `Read` stop typed text that [names the file](#files-in-commands). Gambit does not know which folder an earlier `cd` in that shell led to.
 - **Rules see only what is typed.** In an open shell, `!!` runs the last command again, and an alias or a variable can stand for anything. The same goes for what Python does with its input. For a guarantee, use a container or a separate account.
 
 ### Where rules are

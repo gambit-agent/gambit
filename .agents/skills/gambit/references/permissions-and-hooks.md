@@ -32,7 +32,7 @@ Rules come before the mode: `deny`, then `ask`, then `allow`.
 |---|---|
 | `Bash(git push:*)` | `git push` with anything after it |
 | `Edit(docs/**)` | Changes of files in `docs`, whichever tool makes them |
-| `Read(.env)` | Reading that file. Searches leave it out, with `ask` as well as `deny`, and say how many an `ask` rule kept back |
+| `Read(.env)` | Reading that file, and with `deny` and `ask` also commands that name it. Searches leave it out, with `ask` as well as `deny`, and say how many an `ask` rule kept back |
 | `Agent(worker)` | Starting that kind of agent |
 | `WebFetch(*.python.org)`, `WebFetch(localhost:3000)` | Pages of those sites |
 | `mcp__github`, `mcp__github__create_issue` | A server, or one of its tools |
@@ -41,6 +41,8 @@ Rules come before the mode: `deny`, then `ask`, then `allow`.
 Yours are in `~/.gambit/permission-rules.json`, for all projects or one. A repository can share some in `.gambit/permissions.json`; its `allow` rules count only when the folder is trusted. `/permissions` lists all that apply. `/permissions deny Bash(git push:*)` adds one for this project, with `everywhere` at the end for all; `allow` and `ask` work the same, and `/permissions remove <rule>` takes one away. `A` in a permission question adds an `allow` rule. Changes apply to the next call, also while Gambit works.
 
 `deny` and `ask` rules for files also hold when a call names the file through a link, as `~/x` or in other capitals, and with `**/` at the start also outside of the project. `allow` covers no more than it says.
+
+A `deny` or `ask` rule such as `Read(.env)` stops every command that names the file, whatever it does with it: `cat .env`, but also `git add .env` or a commit message with `.env` in it. Not stopped are commands that go through a folder (`grep -r`, `rg`, `tar c .`) or do not write out the name (`cat .e*`).
 
 Rules are guard rails, not a sandbox (there is one, see below): `Read(.env)` does not stop a script that reads the file. Known keys are hidden in what it prints, see below. They do not limit what the user types after `!`.
 

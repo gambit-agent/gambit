@@ -49,7 +49,7 @@ A rule that is there with another action is replaced. `A` in a permission questi
 | `Bash(git push:*)`, `Bash(git push *)` | It with anything after it |
 | `WriteStdin(rm:*)` | Text typed into a running command. `Bash(...)` rules cover it, too |
 | `Edit`, `Write`, `PatchFile` | All three tools that change files, whichever is named |
-| `Read(...)` | `read`, `viewImage`, `grep`, `glob` and `lsp`; searches leave out files that a `deny` or `ask` rule is about, and say how many a rule asks about |
+| `Read(...)` | `read`, `viewImage`, `grep`, `glob` and `lsp`; searches leave out files that a `deny` or `ask` rule is about, and say how many a rule asks about. With a limit, `deny` and `ask` also stop commands that name such a file, whatever they do with it. A command that goes through a folder, such as `grep -r` or `rg`, is not stopped. Keys that Gambit knows from `.env` files are hidden in its output; for other files add `deny Bash(...)` for such commands. The sandbox does not help: commands in it can read every file |
 | `Agent`, `Agent(worker)` | `spawnAgent`, `runAgents` and `startTeam`; or only for that kind of agent |
 | `WebFetch(docs.python.org)`, `WebFetch(*.python.org)`, `WebFetch(localhost:3000)`, `WebFetch([::1]:3000)` | Pages of a site |
 | `WebSearch`, `writeMemory`, `mcp__github`, `mcp__github__create_issue` | That tool, or a whole server |

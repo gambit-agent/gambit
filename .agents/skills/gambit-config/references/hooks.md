@@ -24,7 +24,7 @@
 | `command` | Needed. Runs in `bash`, on Windows the one of Git |
 | `args` | A list: the command is then started directly, without a shell |
 | `shell` | `bash` or `powershell` |
-| `if` | Only for tool events: a permission rule the call has to fit |
+| `if` | Only for tool events: a permission rule the call has to fit. `Read(...)` fits only file tools here, not commands |
 | `timeout` | Seconds. Otherwise 600, 30 for `SessionStart`, `UserPromptSubmit`, `PreModel`, `PreConnect`, `PostConnect` and `Notification`, and 10 for `PostModel`, `StopFailure`, `SubagentStopFailure` and `SessionEnd` |
 | `async` | `true`: nobody waits for it, so it can change nothing |
 | `onFailure` | `"block"`: a failure counts as a no |
