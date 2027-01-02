@@ -221,7 +221,7 @@ function sectionsOf(text) {
     const out = []
     let group = "prompt", part = "Instructions", now = null, fence = ""
     const open = (title, level, at) => { now = { title, level, group, part, from: at, text: "", tokens: 0 }; out.push(now) }
-    open("Introduction", 1, 0)
+    open("Introduction", 9, 0)
     for (let at = 0; at < text.length;) {
       const next = text.indexOf("\n", at), end = next < 0 ? text.length : next + 1
       const line = text.slice(at, end).trimEnd()
@@ -230,7 +230,7 @@ function sectionsOf(text) {
         fence = ""
         const isSame = group === start[1] && part === start[2];
         [, group, part] = start
-        if (at > 0 || group !== "prompt") open(line.startsWith("#") || line.startsWith("**") ? heading(line)[0] : isSame ? line.slice(0, 60) : part, 1, at)
+        if (at > 0 || group !== "prompt") open(line.startsWith("#") || line.startsWith("**") ? heading(line)[0] : isSame ? line.slice(0, 60) : part, heading(line)?.[1] ?? 1, at)
       } else {
         const mark = line.match(/^\s*(```+|~~~+)/)
         if (mark) fence = !fence ? mark[1] : mark[1].startsWith(fence) ? "" : fence
@@ -326,7 +326,7 @@ function h(tag, given, ...children) {
 const number = new Intl.NumberFormat("en-US")
 const count = value => number.format(Math.round(value))
 const guess = value => `~${count(value)}`
-const short = value => value >= 1e6 ? `${(value / 1e6).toFixed(1)}M` : value >= 9995 ? `${(value / 1e3).toFixed(1)}k` : count(value)
+const short = value => value >= 1e6 ? `${+(value / 1e6).toFixed(1)}M` : value >= 9995 ? `${+(value / 1e3).toFixed(1)}k` : count(value)
 const percent = share => share > 0 && share < .001 ? "<0.1%" : `${(share * 100).toFixed(share < .1 && share > 0 ? 1 : 0)}%`
 const money = value => !value ? "$0" : value < .01 ? `$${value.toFixed(4)}` : value < 1 ? `$${value.toFixed(3)}` : `$${value.toFixed(2)}`
 const took = ms => ms < 1000 ? `${Math.round(ms)} ms` : ms < 60000 ? `${(ms / 1000).toFixed(1)} s` : `${Math.floor(ms / 60000)} min ${Math.round(ms % 60000 / 1000)} s`
@@ -412,7 +412,7 @@ async function copy(text, button) {
 
 const requests = readRequests()
 const bySpan = new Map(requests.map(one => [one.span, one]))
-const state = { search: "", purpose: "", errors: false, chosen: null, tab: "prompt", against: null, visible: requests }
+const state = { search: "", purpose: "", errors: false, chosen: null, tab: "prompt", against: null, visible: requests, view: "tree", rows: "time", closed: new Set(), zoom: null, thread: "", from: 0, to: 0 }
 const TABS = [["prompt", "Prompt"], ["tools", "Tools"], ["messages", "Messages"], ["changes", "Changes"], ["answer", "Answer"], ["raw", "Raw"]]
 
 {
@@ -447,7 +447,95 @@ function purposeText(one) {
   return `${word}${one.step && /step$/i.test(word) ? ` ${one.step}` : ""}`
 }
 const extraText = one => [one.resends ? `try ${one.resends + 1}` : "", one.isCopy ? "second copy" : ""].filter(Boolean).join(", ")
+const nodeName = agent => nodes.find(one => one.id === `agent-${agent}`)?.name || agent.slice(0, 8)
 const groupName = one => one.agent ? `${one.purpose === "side" ? "Side conversation" : one.role ? one.role[0].toUpperCase() + one.role.slice(1) : "Agent"} ${one.agent.slice(0, 8)}` : "Conversation"
+
+// ---- The tree: conversation, turns, steps, and what each of them started ------------------------
+
+const STEPS = /^(conversation|agent|side)$/
+const byTime = (a, b) => a.start - b.start
+let nodes = []
+const node = (kind, id, name, more = {}) => { const made = { kind, id, name, children: [], parent: null, start: Infinity, end: -Infinity, ...more }; nodes.push(made); return made }
+const put = (parent, child) => { child.parent = parent; parent.children.push(child); return child }
+const endOf = one => one.end ? one.end.at : one.at
+
+/** What the answer of a request calls, in a few words. */
+function callsText(one) {
+  const calls = one.end?.answer.tool_calls || []
+  return calls.map(call => { const about = callText({ text: call.arguments || "" }); return `${call.name}${about ? ` ${about}` : ""}` }).join(", ")
+}
+
+function buildTree() {
+  nodes = []
+  const root = node("root", "root", ""), threads = new Map(), homes = new Map()
+  for (const one of requests) {
+    if (!threads.has(one.agent)) threads.set(one.agent, [])
+    threads.get(one.agent).push(one)
+  }
+  // The conversation has turns. What is asked between two of them stands on its own.
+  const requestNode = one => node("request", one.span, "", { one, start: one.at, end: endOf(one) })
+  const grow = (home, list, hasTurns) => {
+    let turn = null, step = null
+    list.forEach((one, at) => {
+      const made = requestNode(one), next = list.slice(at + 1).find(other => STEPS.test(other.purpose))
+      if (STEPS.test(one.purpose)) {
+        if (hasTurns && (!turn || (one.step === 1 && !one.resends && !one.isCopy))) turn = put(home, node("turn", `turn-${one.span}`, askedIn(one) || "Turn"))
+        put(hasTurns ? turn : home, made)
+        // Until the next request of the same turn its tools are at work.
+        if (next && next.step > one.step && one.end?.answer.tool_calls?.length) made.toolsEnd = next.at
+        step = made
+      } else if (one.purpose === "review" && step) put(step, made)
+      else if (one.purpose === "summary" && turn && next && next.step > 1) put(turn, made)
+      else if (one.purpose === "cache" && turn) put(turn, made)
+      else put(home, made)
+    })
+  }
+  grow(root, threads.get("") || [], true)
+  const rest = [...threads].filter(([agent]) => agent)
+  for (const [agent, list] of rest) {
+    const first = list[0], title = list.find(one => one.attributes["gen_ai.agent.description"])?.attributes["gen_ai.agent.description"] || ""
+    const home = node("agent", `agent-${agent}`, title || groupName(first), { agent, note: title ? groupName(first) : "", starter: first.attributes["gambit.parent_agent_id"] || "", first: first.at })
+    homes.set(agent, home)
+    grow(home, list, false)
+  }
+  for (const home of homes.values()) {
+    // Under the step whose calls started it: the last one of its starter before it began.
+    const isBeside = threads.get(home.agent)[0].purpose === "side"
+    const before = isBeside ? null : (threads.get(home.starter) || []).findLast(one => STEPS.test(one.purpose) && endOf(one) <= home.first && one.end?.answer.tool_calls?.length)
+    const own = before && nodes.find(one => one.id === before.span)
+    put(own || (home.starter !== home.agent && homes.get(home.starter)) || root, home)
+  }
+  const settle = (one, depth) => {
+    one.depth = depth
+    one.requests = one.one ? [one.one] : []
+    for (const child of one.children) {
+      settle(child, depth + 1)
+      one.start = Math.min(one.start, child.start)
+      if (one.kind !== "request") one.end = Math.max(one.end, child.end)
+      one.requests.push(...child.requests)
+    }
+    one.children.sort(byTime)
+  }
+  settle(root, -1)
+  return root
+}
+
+// ---- Time --------------------------------------------------------------------------------------
+
+/** Places moments between 0 and 1. Every turn begins at 0, and all have one measure: that of the longest, or of what is zoomed. */
+function timeScale(zoomed) {
+  const length = zoomed ? zoomed.end - zoomed.start : Math.max(...root.children.map(one => one.end - one.start))
+  const long = Math.max(1, length), topOf = one => { while (one.parent !== root) one = one.parent; return one }
+  return { long, of: one => { const start = (zoomed || topOf(one)).start; return time => Math.min(1, Math.max(0, (time - start) / long)) } }
+}
+const niceStep = rough => { const power = 10 ** Math.floor(Math.log10(Math.max(rough, 1e-9))), by = rough / power; return (by <= 1 ? 1 : by <= 2 ? 2 : by <= 5 ? 5 : 10) * power }
+const sinceText = ms => ms === 0 ? "0" : ms < 1000 ? `${Math.round(ms)} ms` : ms < 60000 ? `${+(ms / 1000).toFixed(1)} s` : `${+(ms / 60000).toFixed(1)} min`
+
+function ticksOf({ long }, width) {
+  const step = niceStep(long / Math.max(1, Math.floor(width / 76))), out = []
+  for (let t = 0; t <= long; t += step) out.push([t / long, sinceText(t)])
+  return out.filter(([at], i) => i === 0 || at * width < width - 24)
+}
 
 // ---- The list ----------------------------------------------------------------------------------
 
@@ -455,59 +543,129 @@ function bar(one, most, isLarge) {
   const { sizes, total } = read(one), width = total ? inputOf(one) / most * 100 : 0
   const said = KINDS.filter(([kind]) => sizes[kind] > 0).map(([kind, name]) => `${name} ${percent(sizes[kind] / total)}`).join(", ")
   const same = sameAsBefore(one)
-  return h("span", { class: `bar${isLarge ? " large" : ""}`, title: isLarge ? undefined : said, role: "img", "aria-label": `Made up of: ${said}${same ? `. The first ${percent(same.share)} is the same as in the request before` : ""}` },
+  return h("span", { class: `bar${isLarge ? " large" : ""}`, role: "img", "aria-label": `Made up of: ${said}${same ? `. The first ${percent(same.share)} is the same as in the request before` : ""}` },
     h("span", { class: "parts", width: `${width}%` }, KINDS.filter(([kind]) => sizes[kind] > 0).map(([kind]) => h("span", { class: `seg k-${kind}`, width: `${sizes[kind] / total * 100}%` }))),
     h("span", { class: "kept", width: `${width}%` }, h("span", { class: "same", width: `${(same ? same.share : 0) * 100}%` }), h("span", { class: "fresh", width: `${(same ? 1 - same.share : 1) * 100}%` })))
 }
 
-function row(one, most, model) {
-  const fresh = one.input === null ? null : one.input - one.cached
-  const cell = (name, text, title) => h("span", { class: `c ${name}`, title }, text)
-  return h("a", { class: `row${one.failed ? " failed" : ""}`, id: `r-${one.span}`, href: `#${one.span}/${state.tab}`, tabindex: "-1", "data-span": one.span },
-    cell("time", clock(one.at)),
-    h("span", { class: "c for" }, purposeText(one), extraText(one) && h("span", { class: "extra" }, extraText(one))),
-    cell("in", one.input === null ? guess(read(one).total) : count(one.input)),
-    cell(`cached${isBroken(one) ? " broke" : ""}`, one.input ? percent(one.cached / one.input) : "", one.input === null ? undefined : `${count(one.cached)} tokens came from the provider's cache${isBroken(one) ? ". It could not use all that was sent before: see Changes" : ""}`),
-    cell("new", fresh === null ? "" : count(fresh)),
-    cell("out", one.output === null ? "" : count(one.output)),
-    cell("cost", one.cost === null ? "" : money(one.cost)),
-    cell("took", one.end ? took(one.end.at - one.at) : "no end"),
-    bar(one, most),
-    model !== one.model && h("span", { class: "line" }, `Model: ${one.model}`),
-    one.failed && h("span", { class: "line bad" }, one.end.status.message || one.end["error.type"]),
-    one.end?.["gambit.is_stopped"] && h("span", { class: "line" }, "Stopped by the user"),
-    !one.end && h("span", { class: "line" }, "It was still running, or Gambit was closed."))
+const tree = h("div", { class: "rows", role: "tree", "aria-label": "Requests" })
+const counted = h("span", { class: "counted", role: "status" })
+const VIEWS_OF_ROWS = [["time", "Time"], ["input", "Input"], ["numbers", "Numbers"]]
+let root = null
+
+const isOpen = one => !state.closed.has(one.id)
+const wordsOf = one => one.end?.["gen_ai.response.time_to_first_chunk"] ? one.end["gen_ai.response.time_to_first_chunk"] * 1000 : null
+
+/** When it was sent, waited, wrote and had its tools at work. */
+function timeBar(one, scale) {
+  const box = h("span", { class: "track" }), place = scale.of(one), put = (name, start, end, more) => {
+    const a = place(start), b = place(end), made = h("span", { class: name, width: `${Math.max(0, b - a) * 100}%` }, more)
+    made.style.left = `${a * 100}%`
+    box.append(made)
+    return b
+  }
+  if (state.zoom && (one.end < state.from || one.start > state.to)) return box
+  let last
+  if (one.one) {
+    const request = one.one, words = wordsOf(request), ended = endOf(request)
+    if (one.toolsEnd) last = put("run", ended, one.toolsEnd)
+    const shown = put(`wait${request.failed ? " bad" : ""}${words === null ? " alone" : ""}`, request.at, words === null ? ended : request.at + words)
+    last = Math.max(last || 0, shown, words === null ? 0 : put("write", request.at + words, ended))
+  } else last = put("span", one.start, one.end)
+  const text = h("span", { class: "length" }, took((one.toolsEnd && !one.children.length ? endOf(one.one) : one.end) - one.start))
+  if (last > .78 && place(one.start) < .2) { text.style.right = `${(1 - last) * 100}%`; text.classList.add("inside") }
+  else if (last > .78) { text.style.right = `${(1 - place(one.start)) * 100}%`; text.classList.add("left") } else text.style.left = `${last * 100}%`
+  box.append(text)
+  return box
 }
 
-const list = h("div", { class: "rows", role: "group", "aria-label": "Requests" })
-const counted = h("span", { class: "counted", role: "status" })
+function gutter(one, hasKids) {
+  const out = []
+  for (let up = one.parent, child = one, at = one.depth; at > 0; at--, child = up, up = up.parent) out.unshift(h("span", { class: `line-of${child === one ? " own" : ""}${up.shown.at(-1) === child ? " last" : ""}` }))
+  const mark = hasKids ? h("button", { class: "count", tabindex: "-1", "aria-hidden": "true", onclick: event => { event.stopPropagation(); event.preventDefault(); toggle(one) } }, isOpen(one) ? String(one.shown.length) : `+${one.shown.length}`) : h("span", { class: "leaf" })
+  return h("span", { class: `gutter${hasKids && isOpen(one) ? " open" : ""}` }, out, mark)
+}
+
+function rowOf(one, scale, most) {
+  const request = one.one, hasKids = one.shown.length > 0, whole = total => one.requests.reduce((sum, each) => sum + (each[total] || 0), 0)
+  const input = request ? request.input : whole("input"), cached = request ? request.cached : whole("cached"), calls = request ? callsText(request) : ""
+  const name = [one.kind === "turn" && h("span", { class: "asks", "aria-hidden": "true" }, "\u203a "), h("span", { class: "title" }, request ? purposeText(request) : pieces(one.name)), request && extraText(request) && h("span", { class: "note" }, extraText(request)),
+    request?.failed ? h("span", { class: "bad why" }, request.end.status.message || request.end["error.type"]) : calls ? h("span", { class: "note" }, calls) : request && !STEPS.test(request.purpose) ? null : !request ? h("span", { class: "note" }, one.note || plural(one.requests.length, "request")) : h("span", { class: "note" }, firstLine(request.end?.answer.text) || (request.end ? request.end["gambit.is_stopped"] ? "stopped by the user" : "" : "no end was recorded"))]
+  const broke = request && isBroken(request), cells = [
+    h("span", { class: "c in" }, input === null ? guess(read(request).total) : request ? count(input) : short(input)),
+    h("span", { class: `c cached${broke ? " broke" : ""}` }, input ? percent(cached / input) : "")]
+  if (state.rows === "time") cells.push(timeBar(one, scale))
+  else if (state.rows === "input") cells.push(request ? bar(request, most) : h("span"))
+  else {
+    const fresh = input === null ? null : input - cached, output = request ? request.output : whole("output"), cost = request ? request.cost : whole("cost")
+    cells.push(h("span", { class: "c" }, fresh === null ? "" : request ? count(fresh) : short(fresh)), h("span", { class: "c" }, output === null ? "" : count(output)), h("span", { class: "c" }, cost === null ? "" : money(cost)), h("span", { class: "c" }, request && !request.end ? "no end" : took(one.end - one.start)))
+  }
+  const zoom = !request && state.rows === "time" && h("button", { class: "zoom", tabindex: "-1", title: "Show only its time (z)", onclick: event => { event.stopPropagation(); zoomTo(one) } }, state.zoom === one.id ? "All" : "Zoom")
+  const made = h("div", { class: `row is-${one.kind}${request?.failed ? " failed" : ""}`, role: "treeitem", id: `r-${one.id}`, "data-id": one.id, "aria-level": String(one.depth + 1), "aria-expanded": hasKids ? String(isOpen(one)) : undefined, tabindex: "-1",
+    onclick: () => { if (request) show(request.span); else toggle(one); document.getElementById(`r-${one.id}`)?.focus({ preventScroll: true }) }, onpointermove: event => hint(event, tipOf(one)), onpointerleave: () => hint() },
+    gutter(one, hasKids), h("span", { class: "name" }, name, zoom), cells)
+  made.style.setProperty("--depth", String(one.depth))
+  return made
+}
+
+/** Everything about a row that there is no room for. */
+function tipOf(one) {
+  const request = one.one, calls = request ? callsText(request) : ""
+  if (!request) return [[one.name], ["Requests", count(one.requests.length)], ["From start to end", took(one.end - one.start)], ["Cost", money(one.requests.reduce((sum, each) => sum + (each.cost || 0), 0))]]
+  const words = wordsOf(request), out = [[`${purposeText(request)}, ${clock(request.at)}`]]
+  if (request.input !== null) out.push(["Input", count(request.input)], ["From the cache", `${count(request.cached)} (${percent(request.cached / Math.max(1, request.input))})`], ["New", count(request.input - request.cached)], ["Output", count(request.output)], ["Cost", money(request.cost)])
+  if (words !== null) out.push(["Until the first word", took(words), "wait"], ["Writing", took(endOf(request) - request.at - words), "write"])
+  else if (request.end) out.push(["Until the answer", took(endOf(request) - request.at), "wait"])
+  if (one.toolsEnd) out.push(["Tools at work", took(one.toolsEnd - endOf(request)), "run"])
+  if (calls) out.push([`Calls ${calls}`])
+  if (isBroken(request)) out.push(["It could not use all that was sent before: see Changes"])
+  return out
+}
+
+const tip = h("div", { class: "tip", hidden: true })
+function hint(event, lines) {
+  tip.hidden = !lines
+  if (!lines) return
+  tip.replaceChildren(...lines.map(([name, value, kind]) => h("div", { class: value === undefined ? "head" : "" }, value === undefined ? pieces(name.length > 160 ? `${name.slice(0, 160)}...` : name) : [h("b", null, value), h("span", { class: "note" }, kind && h("span", { class: `key ${kind}` }), name)])))
+  const box = tip.getBoundingClientRect(), x = event.clientX + 16, y = event.clientY + 18
+  tip.style.left = `${Math.max(4, x + box.width > innerWidth - 8 ? event.clientX - box.width - 12 : x)}px`
+  tip.style.top = `${Math.max(4, y + box.height > innerHeight - 8 ? event.clientY - box.height - 12 : y)}px`
+}
+
+function fits(one) { return (!state.purpose || one.purpose === state.purpose) && (!state.errors || one.failed) && (!state.search || finds(one, state.search)) }
 
 function drawList() {
-  const wanted = state.search
-  state.visible = requests.filter(one => (!state.purpose || one.purpose === state.purpose) && (!state.errors || one.failed) && (!wanted || finds(one, wanted)))
-  const most = Math.max(1, ...requests.map(inputOf)), groups = new Map()
-  for (const one of state.visible) {
-    const name = groupName(one)
-    if (!groups.has(name)) groups.set(name, [])
-    groups.get(name).push(one)
-  }
-  const out = []
-  for (const [name, members] of groups) {
-    const model = members[0].model, cost = members.reduce((total, one) => total + (one.cost || 0), 0)
-    out.push(h("h2", { class: "group" }, h("span", null, name), h("span", { class: "note" }, `${model}, ${plural(members.length, "request")}, ${money(cost)}`)))
-    members.forEach((one, at) => {
-      if (one.step === 1 && !one.resends && !one.isCopy) {
-        const asked = askedIn(one)
-        if (asked) out.push(h("p", { class: `asked${at ? "" : " first"}`, title: asked }, h("span", { class: "prompt", "aria-hidden": "true" }, "\u203a "), pieces(asked)))
-      }
-      out.push(row(one, most, model))
-    })
-  }
+  root ||= buildTree()
+  state.visible = requests.filter(fits)
+  const kept = new Set(state.visible.map(one => one.span)), most = Math.max(1, ...requests.map(inputOf))
+  const pick = one => { one.shown = one.children.filter(pick); return one.shown.length > 0 || (!!one.one && kept.has(one.id)) }
+  pick(root)
+  const zoomed = state.zoom && nodes.find(one => one.id === state.zoom)
+  if (zoomed) Object.assign(state, { from: zoomed.start, to: zoomed.end })
+  const scale = timeScale(zoomed), out = []
+  const walk = one => { for (const child of one.shown) { out.push(rowOf(child, scale, most)); if (isOpen(child)) walk(child) } }
+  walk(root)
   if (!out.length) out.push(h("p", { class: "empty" }, "No request fits. Clear the search or the filter to see all of them."))
-  list.replaceChildren(...out)
+  tree.replaceChildren(...out)
+  tree.className = `rows by-${state.rows}`
+  columns.className = `columns by-${state.rows}`
+  const track = h("span", { class: "axis" }), width = Math.max(120, (columns.clientWidth || 660) * .4)
+  if (state.rows === "time") for (const [at, text] of ticksOf(scale, width)) { const tick = h("span", { class: "tick" }, text); tick.style.left = `${at * 100}%`; track.append(tick) }
+  columns.replaceChildren(h("span", { class: "c for" }, "What for", zoomed && h("button", { class: "all", onclick: () => zoomTo(zoomed) }, "Show all the time")), h("span", { class: "c" }, "Input"), h("span", { class: "c" }, "Cached"),
+    ...(state.rows === "time" ? [track] : state.rows === "input" ? [h("span", { class: "c for" }, "What it is made of")] : ["New", "Output", "Cost", "Took"].map(name => h("span", { class: "c" }, name))))
+  const lines = h("div", { class: "grid", "aria-hidden": "true" }, h("span", { class: "axis" }))
+  if (state.rows === "time") { for (const tick of track.children) { const line = h("span", { class: "gridline" }); line.style.left = tick.style.left; lines.firstChild.append(line) } tree.prepend(lines) }
+  key.replaceChildren(...(state.rows === "time" ? [["wait", "Waiting for the model"], ["write", "Model writes"], ["run", "Tools at work"]].map(([name, text]) => h("li", null, h("span", { class: `dot ${name}` }), text)) : state.rows === "input" ? [...KINDS.map(([kind, name]) => h("li", null, h("span", { class: `dot k-${kind}` }), name)), h("li", null, h("span", { class: "dash same" }), "sent before"), h("li", null, h("span", { class: "dash fresh" }), "new, or behind a change")] : []))
   counted.textContent = state.visible.length === requests.length ? "" : `${count(state.visible.length)} of ${count(requests.length)}`
   mark(false)
 }
+
+function toggle(one) {
+  if (!one.shown.length) return
+  if (!state.closed.delete(one.id)) state.closed.add(one.id)
+  drawList()
+}
+function zoomTo(one) { state.zoom = state.zoom === one.id ? null : one.id; hint(); drawList(); document.getElementById(`r-${one.id}`)?.focus({ preventScroll: true }) }
 
 function finds(one, wanted) {
   const { order } = read(one)
@@ -520,13 +678,102 @@ function finds(one, wanted) {
 }
 
 function mark(isMoved) {
-  for (const old of list.querySelectorAll('.row[aria-current], .row[tabindex="0"]')) { old.removeAttribute("aria-current"); old.tabIndex = -1 }
+  for (const old of tree.querySelectorAll('.row[aria-selected], .row[tabindex="0"]')) { old.removeAttribute("aria-selected"); old.tabIndex = -1 }
   const own = state.chosen && document.getElementById(`r-${state.chosen.span}`)
-  const first = own || list.querySelector(".row")
+  const first = own || tree.querySelector(".row")
   if (first) first.tabIndex = 0
   if (!own) return
-  own.setAttribute("aria-current", "true")
+  own.setAttribute("aria-selected", "true")
   if (isMoved) own.scrollIntoView({ block: "nearest" })
+}
+
+// ---- Charts ------------------------------------------------------------------------------------
+
+const SVG = "http://www.w3.org/2000/svg"
+function s(tag, given, ...children) {
+  const made = document.createElementNS(SVG, tag)
+  for (const [name, value] of Object.entries(given || {})) if (value !== undefined && value !== null) made.setAttribute(name, String(value))
+  made.append(...children.flat(9).filter(child => child !== null && child !== undefined && child !== false))
+  return made
+}
+const EDGE = { left: 52, right: 14, top: 12, bottom: 6 }
+const charts = h("div", { class: "charts", tabindex: "0", role: "group", "aria-label": "Charts over time. Left and right choose a request." })
+const inThread = one => STEPS.test(one.purpose) && one.agent === state.thread
+
+/** One chart. They stand below each other and share the requests, so that one line goes through all of them. */
+function chart(title, about, list, series, { height = 110, top, format = short, kind = "stack", legend = true, hasTimes = false } = {}) {
+  const width = Math.max(260, (charts.clientWidth || 640) - 40), inner = width - EDGE.left - EDGE.right, band = inner / Math.max(1, list.length), low = height + EDGE.top
+  const highest = top ?? Math.max(1e-9, ...list.map((one, at) => kind === "line" ? Math.max(...series.map(each => each.values[at] ?? 0)) : series.reduce((sum, each) => sum + (each.values[at] || 0), 0)))
+  const step = niceStep(highest / 3), ceiling = top ?? Math.ceil(highest / step - 1e-9) * step, y = value => low - value / ceiling * height, x = at => EDGE.left + band * at
+  const svg = s("svg", { width, height: low + EDGE.bottom + (hasTimes ? 18 : 0), role: "img", "aria-label": `${title}. ${about}` })
+  for (let value = 0; value <= ceiling + 1e-9; value += top ? top / 2 : step) svg.append(s("line", { class: value ? "gridline" : "baseline", x1: EDGE.left, x2: width - EDGE.right, y1: y(value), y2: y(value) }), s("text", { class: "axis-text", x: EDGE.left - 8, y: y(value) + 4, "text-anchor": "end" }, format(value)))
+  const picked = list.indexOf(state.chosen)
+  if (picked >= 0) svg.append(s("rect", { class: "picked", x: x(picked) - 1, y: EDGE.top, width: Math.max(band, 3) + 2, height }))
+  let labelled = -Infinity
+  list.forEach((one, at) => {
+    if (one.step !== 1 || one.resends || one.isCopy) return
+    if (at) svg.append(s("line", { class: "turn-line", x1: x(at), x2: x(at), y1: EDGE.top, y2: low }))
+    if (hasTimes && x(at) - labelled > 72 && x(at) < width - 60) { svg.append(s("text", { class: "axis-text", x: x(at), y: low + 18 }, clock(one.at))); labelled = x(at) }
+  })
+  if (kind === "line") {
+    for (const each of series) {
+      let path = "", isOn = false
+      each.values.forEach((value, at) => { if (value === null || value === undefined) { isOn = false; return } path += `${isOn ? "L" : "M"}${(x(at) + band / 2).toFixed(1)} ${y(value).toFixed(1)}`; isOn = true })
+      svg.append(s("path", { class: `stroke ${each.kind}`, d: path }))
+      if (list.length < 60) each.values.forEach((value, at) => { if (value !== null && value !== undefined && (at === list.length - 1 || list.length < 30)) svg.append(s("circle", { class: `point ${each.kind}`, cx: x(at) + band / 2, cy: y(value), r: 4 })) })
+    }
+  } else {
+    const base = new Float64Array(list.length)
+    for (const each of series) {
+      let path = ""
+      if (band >= 5) {
+        const wide = Math.min(24, band - Math.min(2, band * .2)), pad = (band - wide) / 2
+        each.values.forEach((value, at) => { if (!value) return; const from = y(base[at]), to = y(base[at] + value); base[at] += value; const gap = from - to > 3 && from < low - .5 ? 1 : 0; path += `M${(x(at) + pad).toFixed(1)} ${(from - gap).toFixed(1)}h${wide.toFixed(1)}V${to.toFixed(1)}h${(-wide).toFixed(1)}Z` })
+      } else {
+        // Too narrow for columns: the same as one surface with steps.
+        const upper = [], lower = []
+        each.values.forEach((value, at) => { lower.push(`${x(at).toFixed(1)} ${y(base[at]).toFixed(1)} ${x(at + 1).toFixed(1)} ${y(base[at]).toFixed(1)}`); base[at] += value || 0; upper.push(`${x(at).toFixed(1)} ${y(base[at]).toFixed(1)} ${x(at + 1).toFixed(1)} ${y(base[at]).toFixed(1)}`) })
+        path = `M${upper.join(" ")}L${lower.map(one => one.split(" ")).reverse().map(([a, b, c, d]) => `${c} ${d} ${a} ${b}`).join(" ")}Z`
+      }
+      svg.append(s("path", { class: `area ${each.kind}`, d: path }))
+    }
+  }
+  list.forEach((one, at) => { if (one.failed) svg.append(s("circle", { class: "fault", cx: x(at) + band / 2, cy: EDGE.top + 4, r: 4 })) })
+  const cross = s("line", { class: "cross", y1: EDGE.top, y2: low, x1: -9, x2: -9 }), hit = s("rect", { class: "hit", x: EDGE.left, y: 0, width: inner, height: low })
+  svg.append(cross, hit)
+  const placeOf = event => Math.max(0, Math.min(list.length - 1, Math.floor((event.clientX - svg.getBoundingClientRect().left - EDGE.left) / band)))
+  hit.addEventListener("pointermove", event => {
+    const at = placeOf(event), one = list[at], middle = x(at) + band / 2
+    for (const line of charts.querySelectorAll(".cross")) { line.setAttribute("x1", middle); line.setAttribute("x2", middle) }
+    hint(event, [[`${purposeText(one)}, ${clock(one.at)}`], ...(one.failed ? [[one.end.status.message || one.end["error.type"]]] : []), ...series.toReversed().map(each => [each.name, each.values[at] === null || each.values[at] === undefined ? "not known" : (each.format || format)(each.values[at]), each.kind]), ...(kind === "stack" && series.length > 1 ? [["Together", format(series.reduce((sum, each) => sum + (each.values[at] || 0), 0))]] : [])])
+  })
+  hit.addEventListener("pointerleave", () => { hint(); for (const line of charts.querySelectorAll(".cross")) { line.setAttribute("x1", -9); line.setAttribute("x2", -9) } })
+  hit.addEventListener("click", event => show(list[placeOf(event)].span))
+  return h("section", { class: "chart" }, h("h3", null, title, h("span", { class: "note" }, about)), legend && series.length > 1 && h("ul", { class: "legend" }, series.map(each => h("li", null, h("span", { class: kind === "line" ? `dash ${each.kind}` : `dot ${each.kind}` }), each.name))), svg)
+}
+
+function inputSeries(list) {
+  // The provider's count, in the shares of the estimate.
+  return KINDS.map(([kind, name]) => ({ name, kind: `k-${kind}`, values: list.map(one => { const { sizes, total } = read(one); return total ? sizes[kind] / total * inputOf(one) : 0 }) })).filter(each => each.values.some(value => value > 0))
+}
+
+function drawCharts() {
+  const list = requests.filter(inThread)
+  charts.replaceChildren()
+  if (!list.length) { charts.append(h("p", { class: "empty" }, "There are no steps to draw.")); return }
+  if (state.view !== "charts") {
+    charts.append(chart("Input", "tokens of each request", list, inputSeries(list), { height: 64, legend: false, hasTimes: true }))
+    return
+  }
+  let spent = 0
+  const costs = list.map(one => spent += one.cost || 0), last = list.at(-1)
+  const fromCache = list.map(one => one.input ? one.cached / one.input : null), possible = list.map(one => { const same = sameAsBefore(one); return same ? same.share : null })
+  charts.append(
+    chart("Input", "tokens of each request, by what they are", list, inputSeries(list), { height: 150 }),
+    chart("Cache", "share of the input. Where the two part, something was lost", list, [{ name: "Same as the request before", kind: "line-possible", values: possible }, { name: "Read from the cache", kind: "line-cached", values: fromCache }], { kind: "line", top: 1, format: percent }),
+    chart("Time", "seconds for each request", list, [{ name: "Waiting for the model", kind: "wait", values: list.map(one => (wordsOf(one) ?? endOf(one) - one.at) / 1000) }, { name: "Model writes", kind: "write", values: list.map(one => wordsOf(one) === null ? 0 : (endOf(one) - one.at - wordsOf(one)) / 1000) }], { format: value => `${+value.toFixed(value < 10 ? 2 : 0)} s` }),
+    chart("Output", "tokens of each answer", list, [{ name: "Output", kind: "write", values: list.map(one => one.output || 0) }], { height: 70 }),
+    chart("Cost", `${money(costs.at(-1))} by the end, added up`, list, [{ name: "Spent so far", kind: "line-cost", values: costs }], { kind: "line", height: 70, format: money, hasTimes: true }))
 }
 
 // ---- One request -------------------------------------------------------------------------------
@@ -562,7 +809,7 @@ function drawDetail() {
   detail.replaceChildren(
     h("header", { class: "about" },
       h("button", { class: "back", onclick: () => { location.hash = "" } }, "Back to the list"),
-      h("h2", null, `${groupName(one)}, ${purposeText(one).toLowerCase()}`, extraText(one) && `, ${extraText(one)}`),
+      h("h2", null, `${one.agent ? nodeName(one.agent) : "Conversation"}, ${purposeText(one).toLowerCase()}`, extraText(one) && `, ${extraText(one)}`),
       h("p", { class: "note" }, `${day(one.at)}, ${clock(one.at)}. ${one.model}, ${one.provider}.`),
       one.failed && h("p", { class: "problem" }, one.end.status.message || one.end["error.type"]),
       broken && h("p", { class: "problem" }, "A part of this request is missing from the files, so it cannot be shown whole."),
@@ -573,26 +820,40 @@ function drawDetail() {
     tabs, panel)
 }
 
+/** The sections as the headings nest them. Each counts what is below it, too. */
+function sectionTree(sections) {
+  const tops = []
+  for (const section of sections) {
+    let top = tops.at(-1)
+    if (!top || top.part !== section.part) tops.push(top = { title: section.part, part: section.part, level: 0, tokens: 0, text: "", children: [], group: section.group })
+    const made = { ...section, own: section.tokens, children: [] }, path = [top]
+    // A bold line belongs to the heading before it, whatever that is.
+    for (let last = top.children.at(-1); last && last.level < section.level; last = last.children.at(-1)) path.push(last)
+    path.at(-1).children.push(made)
+    for (const one of path) one.tokens += section.tokens
+  }
+  // A part of one section is that section.
+  return tops.map(top => top.children.length === 1 ? { ...top.children[0], title: top.title, note: top.children[0].title === top.title ? "" : top.children[0].title } : top)
+}
+
 function promptView(one) {
   const { system, total } = read(one)
   if (!system.length) return h("p", { class: "empty" }, "This request has no system prompt.")
   const old = one.before ? new Set(read(one.before).system.flatMap(part => sectionsOf(part.text)).map(part => part.text.trim())) : null
   const sections = system.flatMap(part => sectionsOf(part.text)), whole = sections.reduce((sum, part) => sum + part.tokens, 0)
-  const parts = []
-  for (const section of sections) {
-    if (!parts.length || parts.at(-1).name !== section.part) parts.push({ name: section.part, group: section.group, sections: [] })
-    parts.at(-1).sections.push(section)
+  const isNew = section => !!old && !!section.text && !old.has(section.text.trim()), anyNew = section => isNew(section) || section.children.some(anyNew), anyHit = section => hits(section.text) || section.children.some(anyHit)
+  const tops = sectionTree(sections)
+  largest = Math.max(1, ...tops.flatMap(top => top.children.length ? top.children : [top]).map(section => section.tokens))
+  const draw = (section, depth) => {
+    const kind = section.group === "prompt" ? "prompt" : "docs", flag = anyNew(section) ? "changed" : ""
+    const own = () => textBox(section.text.replace(/\n+$/, ""))
+    if (!section.children.length) return fold(sizedHead(section.title, section.tokens, whole, kind, section.note || "", flag), own, hits(section.text), "leaf-fold")
+    return fold(sizedHead(section.title, section.tokens, whole, depth ? kind : undefined, plural(section.children.length, "section"), flag), () => [
+      section.text.trim() && section.text.trim().split("\n").length > 1 && fold(sizedHead("Right below the heading", section.own, whole, kind, firstLine(section.text.replace(/^.*\n/, "")), isNew(section) ? "changed" : ""), own, hits(section.text), "leaf-fold"),
+      section.children.map(child => draw(child, depth + 1))].flat().filter(Boolean), true, `branch depth-${depth}`)
   }
-  const kindOf = part => part.group === "prompt" ? "prompt" : "docs"
-  largest = Math.max(1, ...sections.map(section => section.tokens))
-  const box = h("div", { class: "folds" }, parts.map(part => {
-    const tokens = part.sections.reduce((sum, section) => sum + section.tokens, 0), only = part.sections.length === 1
-    return h("section", null, !only && h("h3", { class: "part" }, sizedHead(part.name, tokens, whole)),
-      part.sections.map(section => fold(sizedHead(only ? part.name : section.title, section.tokens, whole, kindOf(part), only && section.title !== part.name ? section.title : "", old && !old.has(section.text.trim()) ? "changed" : ""),
-        () => textBox(section.text.replace(/\n+$/, "")), hits(section.text), `level-${only ? 1 : Math.min(section.level, 4)}`)))
-  }))
-  const text = system.map(part => part.text).join("\n\n")
-  return [tools(`${plural(sections.length, "section")}, ${guess(whole)} tokens, ${percent(whole / total)} of the input. Shares are of the prompt.`, openAll(box), copyButton("Copy the prompt", () => text), wholeButton(box, text)), box]
+  const box = h("div", { class: "folds nested" }, tops.map(top => draw(top, 0))), text = system.map(part => part.text).join("\n\n")
+  return [tools(`${plural(sections.length, "section")}, ${guess(whole)} tokens, ${percent(whole / total)} of the input. Shares are of the prompt.`, openAll(box, "details.leaf-fold"), copyButton("Copy the prompt", () => text), wholeButton(box, text)), box]
 }
 /** In how many places of a tab the search is found. */
 function hitsIn(one, tab) {
@@ -604,10 +865,10 @@ function hitsIn(one, tab) {
 const hits = text => !!state.search && text.toLowerCase().includes(state.search)
 const tools = (said, ...buttons) => h("div", { class: "tools" }, h("p", { class: "note" }, said), h("div", { class: "buttons" }, buttons))
 const copyButton = (name, make) => h("button", { onclick: event => copy(make(), event.currentTarget) }, name)
-function openAll(box) {
+function openAll(box, which = "details") {
   const button = h("button", { onclick: () => {
     const isOpen = button.textContent === "Open all"
-    for (const one of box.querySelectorAll("details")) one.open = isOpen
+    for (const one of box.querySelectorAll(which)) one.open = isOpen
     button.textContent = isOpen ? "Close all" : "Open all"
   } }, "Open all")
   return button
@@ -627,11 +888,16 @@ function toolsView(one) {
   if (!all.length) return h("p", { class: "empty" }, "This request offers no tools.")
   largest = Math.max(1, ...all.map(tool => tool.tokens))
   const whole = sum(all), old = one.before ? new Set(read(one.before).tools) : null
-  const box = h("div", { class: "folds" })
-  const draw = bySize => box.replaceChildren(...(bySize ? [...all].sort((a, b) => b.tokens - a.tokens) : all).map(tool => fold(sizedHead(tool.name, tool.tokens, whole, "tools", firstLine(tool.about), old && !old.has(tool) ? "changed" : ""), () => textBox(tool.text), hits(tool.text) || hits(tool.name))))
+  const box = h("div", { class: "folds nested" })
+  const row = (tool, server) => fold(sizedHead(server ? tool.name.slice(server.length + 7) : tool.name, tool.tokens, whole, "tools", firstLine(tool.about), old && !old.has(tool) ? "changed" : ""), () => textBox(tool.text), hits(tool.text) || hits(tool.name), "leaf-fold")
+  // Those of MCP servers stand together: a server is turned on or off as a whole.
+  const servers = new Map()
+  for (const tool of all) { const server = tool.name.match(/^mcp__(.+?)__/)?.[1] || ""; if (!servers.has(server)) servers.set(server, []); servers.get(server).push(tool) }
+  const draw = bySize => box.replaceChildren(...(bySize || servers.size === 1 ? (bySize ? [...all].sort((a, b) => b.tokens - a.tokens) : all).map(tool => row(tool, "")) :
+    [...servers].map(([server, own]) => fold(sizedHead(server ? `MCP server ${server}` : "Gambit", sum(own), whole, undefined, plural(own.length, "tool")), () => own.map(tool => row(tool, server)), true, "branch depth-0"))))
   draw(false)
   const sort = h("button", { "aria-pressed": "false", onclick: () => { const is = sort.getAttribute("aria-pressed") !== "true"; sort.setAttribute("aria-pressed", String(is)); draw(is) } }, "Largest first")
-  return [tools(`${plural(all.length, "tool")}, ${guess(whole)} tokens, ${percent(whole / total)} of the input. Shares are of the tools.`, openAll(box), sort), box]
+  return [tools(`${plural(all.length, "tool")}, ${guess(whole)} tokens, ${percent(whole / total)} of the input. Shares are of the tools.`, openAll(box, "details.leaf-fold"), sort), box]
 }
 const firstLine = text => { const line = (text || "").trimStart().split("\n", 1)[0]; return line.length > 200 ? `${line.slice(0, 200)}...` : line }
 
@@ -647,27 +913,49 @@ function nameOf(part, calls) {
 function callText(call) {
   try {
     const given = JSON.parse(call.text)
+    if (Array.isArray(given.agents)) return `${plural(given.agents.length, "agent")}: ${given.agents.map(one => firstLine(one.description || one.prompt)).join(", ")}`
     for (const key of ["path", "command", "pattern", "url", "query", "description", "name", "prompt"]) if (typeof given[key] === "string") return firstLine(given[key])
   } catch { /* It is shown as it is. */ }
   return firstLine(call.text.replace(/\s+/g, " "))
 }
 const callsIn = blocks => new Map(blocks.filter(part => part.kind === "call" && part.id).map(part => [part.id, part]))
 const isResult = part => part.kind === "result" || (part.kind === "image" && part.role === "tool")
-function blockFold(part, calls, whole, flag, isOpen) {
+function blockFold(part, calls, whole, flag, isOpen, name = "") {
   const [title, note] = nameOf(part, calls)
-  return fold(sizedHead(title, part.tokens, whole, isResult(part) ? "results" : "messages", note, flag), () => textBox(part.text || (part.kind === "thinking" ? "The text of this is encrypted." : "Empty.")), isOpen, `who-${part.kind === "text" ? part.role : part.kind}`)
+  return fold(sizedHead(title, part.tokens, whole, isResult(part) ? "results" : "messages", note, flag), () => textBox(part.text || (part.kind === "thinking" ? "The text of this is encrypted." : "Empty.")), isOpen, `${name} who-${part.kind === "text" ? part.role : part.kind}`)
 }
 
 function messagesView(one) {
   const { blocks, total } = read(one)
   if (!blocks.length) return h("p", { class: "empty" }, "This request has no messages.")
   largest = Math.max(1, ...blocks.map(part => part.tokens))
-  const whole = sum(blocks), calls = callsIn(blocks), old = one.before ? new Set(read(one.before).blocks) : null
-  const box = h("div", { class: "folds" })
-  const draw = onlyNew => box.replaceChildren(...blocks.filter(part => !onlyNew || !old.has(part)).map(part => blockFold(part, calls, whole, old && !old.has(part) ? "new" : "", hits(part.text) || hits(part.name))))
+  const whole = sum(blocks), calls = callsIn(blocks), old = one.before ? new Set(read(one.before).blocks) : null, isNew = part => !!old && !old.has(part)
+  // What the user says begins a turn. A result stands below its call.
+  const turns = []
+  for (const part of blocks) {
+    const begins = part.kind === "text" && part.role === "user" && !/^\[Gambit/.test(part.text)
+    if (begins || !turns.length) turns.push({ parts: [] })
+    turns.at(-1).parts.push(part)
+  }
+  const results = new Map()
+  for (const part of blocks) if (part.kind === "result" && calls.has(part.id)) results.set(part.id, part)
+  const leaf = part => blockFold(part, calls, whole, isNew(part) ? "new" : "", hits(part.text) || hits(part.name), "leaf-fold")
+  const box = h("div", { class: "folds nested" })
+  const draw = onlyNew => {
+    const rows = parts => parts.filter(part => !onlyNew || isNew(part)).flatMap(part => {
+      if (part.kind === "result" && calls.has(part.id)) return onlyNew && !isNew(calls.get(part.id)) ? [leaf(part)] : []
+      const result = part.kind === "call" && results.get(part.id)
+      return result ? [h("div", { class: "pair" }, leaf(part), h("div", { class: "under" }, leaf(result)))] : [leaf(part)]
+    })
+    if (turns.length < 2) return box.replaceChildren(...rows(blocks))
+    box.replaceChildren(...turns.filter(turn => !onlyNew || turn.parts.some(isNew)).map((turn, at, shown) => {
+      const size = sum(turn.parts), first = turn.parts[0]
+      return fold(sizedHead(`\u203a ${firstLine(first.text.replace(/<turn_context>[\s\S]*$/, "")) || "Before the first message"}`, size, whole, undefined, plural(turn.parts.length, "part"), turn.parts.some(isNew) ? "new" : ""), () => rows(turn.parts), onlyNew || blocks.length <= 60 || at === shown.length - 1 || (!!state.search && turn.parts.some(part => hits(part.text))), "branch depth-0 turn-fold")
+    }))
+  }
   draw(false)
   const fresh = h("button", { "aria-pressed": "false", onclick: () => { const is = fresh.getAttribute("aria-pressed") !== "true"; fresh.setAttribute("aria-pressed", String(is)); draw(is) } }, "Only new ones")
-  return [tools(`${plural(blocks.length, "part")} in order, ${guess(whole)} tokens, ${percent(whole / total)} of the input. Shares are of the messages.`, openAll(box), old && fresh), box]
+  return [tools(`${plural(blocks.length, "part")} in order, ${guess(whole)} tokens, ${percent(whole / total)} of the input. Shares are of the messages.`, openAll(box, "details.leaf-fold"), old && fresh), box]
 }
 
 function diffBox(before, now, titles) {
@@ -772,10 +1060,11 @@ const VIEWS = { prompt: promptView, tools: toolsView, messages: messagesView, ch
 function openTab(name, isFocused) {
   state.tab = name
   history.replaceState(null, "", `#${state.chosen.span}/${name}`)
-  for (const one of list.querySelectorAll(".row")) one.href = `#${one.dataset.span}/${name}`
   drawDetail()
   if (isFocused) document.getElementById(`t-${name}`).focus()
 }
+
+function show(span) { location.hash = `${span}/${state.tab}` }
 
 function follow() {
   const [span, tab] = location.hash.slice(1).split("/")
@@ -783,23 +1072,65 @@ function follow() {
   if (VIEWS[tab]) state.tab = tab
   if (one !== state.chosen) state.against = null
   state.chosen = one
+  if (one) {
+    // Nobody can see it while what it is part of is closed.
+    const own = nodes.find(other => other.id === span)
+    let isHidden = false
+    for (let up = own?.parent; up; up = up.parent) isHidden = state.closed.delete(up.id) || isHidden
+    if (isHidden) drawList()
+    if (STEPS.test(one.purpose) && state.thread !== one.agent) { state.thread = one.agent; if (state.whose) state.whose.value = one.agent }
+  }
   document.body.classList.toggle("has-detail", !!one)
   drawDetail()
+  drawCharts()
   mark(true)
   detail.scrollTop = 0
 }
 
 // ---- The whole page ----------------------------------------------------------------------------
 
-function choose(step) {
-  const all = [...list.querySelectorAll(".row")]
+/** Goes to the next or the one before. `onlyRequests` leaves out turns and agents, which have nothing to show. */
+function choose(step, onlyRequests) {
+  if (state.view === "charts") {
+    const all = requests.filter(inThread), at = all.indexOf(state.chosen), next = all[Math.max(0, Math.min(all.length - 1, at + step))]
+    if (next) { history.replaceState(null, "", `#${next.span}/${state.tab}`); follow() }
+    return
+  }
+  const all = [...tree.querySelectorAll(onlyRequests ? ".is-request" : ".row")]
   if (!all.length) return
-  const at = all.findIndex(one => one.dataset.span === state.chosen?.span)
-  const next = all[at < 0 ? (step > 0 ? 0 : all.length - 1) : Math.max(0, Math.min(all.length - 1, at + step))]
-  history.replaceState(null, "", next.getAttribute("href"))
-  follow()
-  next.focus({ preventScroll: true })
+  const now = document.activeElement?.closest?.(".row") || document.getElementById(`r-${state.chosen?.span}`), every = [...tree.querySelectorAll(".row")], from = every.indexOf(now)
+  const next = from < 0 ? all[0] : step > 0 ? all.find(one => every.indexOf(one) > from) : all.findLast(one => every.indexOf(one) < from)
+  if (next) goTo(next)
 }
+function goTo(row) {
+  const { id } = row.dataset
+  if (bySpan.has(id)) { history.replaceState(null, "", `#${id}/${state.tab}`); follow() }
+  const now = document.getElementById(`r-${id}`)
+  for (const old of tree.querySelectorAll('.row[tabindex="0"]')) old.tabIndex = -1
+  now.tabIndex = 0
+  now.focus({ preventScroll: true })
+  now.scrollIntoView({ block: "nearest" })
+}
+/** Left and right close and open what belongs to a row, as in every tree. */
+function openOrClose(key) {
+  const row = document.activeElement?.closest?.(".row"), one = row && nodes.find(other => other.id === row.dataset.id)
+  if (!one) return false
+  const isShut = state.closed.has(one.id)
+  if (key === "ArrowRight" && one.shown.length) { if (isShut) toggle(one); else return goTo(row.nextElementSibling), true }
+  else if (key === "ArrowLeft" && one.shown.length && !isShut) toggle(one)
+  else if (key === "ArrowLeft" && one.parent?.depth >= 0) return goTo(document.getElementById(`r-${one.parent.id}`)), true
+  else return true
+  goTo(document.getElementById(`r-${one.id}`))
+  return true
+}
+
+/** Buttons of which one is pressed. */
+function oneOf(label, choices, now, take) {
+  const box = h("div", { class: "one-of", role: "group", "aria-label": label }, choices.map(([name, title]) => h("button", { "aria-pressed": String(name === now), "data-name": name, onclick: () => { for (const each of box.children) each.setAttribute("aria-pressed", String(each.dataset.name === name)); take(name) } }, title)))
+  return box
+}
+
+const columns = h("div", { class: "columns", "aria-hidden": "true" }), key = h("ul", { class: "legend key" })
 
 function start() {
   const about = recorded.about, total = name => requests.reduce((sum, one) => sum + (one[name] || 0), 0)
@@ -820,17 +1151,44 @@ function start() {
   const input = total("input"), cached = total("cached")
   const help = h("details", { class: "help" }, h("summary", null, "About the numbers, and keys"), h("div", null,
     h("p", null, "Input, cache and output are the provider's own counts. A ~ marks an estimate: a token for every four bytes of text, as in /context, and 1,500 for an image. Where the provider counted the whole request, a place in it is worked out as a share of that count."),
-    h("p", null, "Each bar is one request, as long as its input. The line below it is grey for what the request before had sent already, and red for what comes after the first change. A provider reads tools first, then the prompt, then the messages, and its cache is good up to the first letter that differs. Other providers than Anthropic do not say in which order they read, so there it is a good guess."),
+    h("p", null, "Under Time, a bar shows when a request was sent, how long the model took to begin, and how long it wrote. What follows is its tools at work, up to the next request. Every turn begins at 0, and all are drawn to the same scale. Under Input, a bar is as long as the input. The line below it is grey for what the request before had sent already, and red for what comes after the first change. A provider reads tools first, then the prompt, then the messages, and its cache is good up to the first letter that differs. Other providers than Anthropic do not say in which order they read, so there it is a good guess."),
     h("p", null, "Costs are the provider's, or worked out from list prices."),
-    h("p", null, h("kbd", null, "j"), " ", h("kbd", null, "k"), " or arrows: next and previous request. ", h("kbd", null, "1"), " to ", h("kbd", null, "6"), ": the tabs. ", h("kbd", null, "/"), ": search. ", h("kbd", null, "o"), ": open or close all. ", h("kbd", null, "Esc"), ": back to the list.")))
+    h("p", null, h("kbd", null, "j"), " ", h("kbd", null, "k"), ": next and previous request. Arrows: through the tree, and open or close. ", h("kbd", null, "z"), ": only the time of this turn or agent. ", h("kbd", null, "t"), " ", h("kbd", null, "c"), ": timeline and charts. ", h("kbd", null, "1"), " to ", h("kbd", null, "6"), ": the tabs. ", h("kbd", null, "/"), ": search. ", h("kbd", null, "o"), ": open or close all. ", h("kbd", null, "Esc"), ": back to the list.")))
   const head = h("header", { class: "top" },
     h("div", { class: "name" }, h("h1", null, about.title || "Conversation"), h("p", { class: "note" }, `${about.project}. Recorded by Gambit ${about.version}.`)),
     h("p", { class: "totals" }, `${plural(requests.length, "request")}, ${short(input)} tokens in, `, h("b", null, `${input ? percent(cached / input) : "0%"} from the cache`), `, ${short(total("output"))} out, ${money(total("cost"))}`, failed > 0 && h("span", { class: "bad" }, `, ${plural(failed, "error")}`)),
     h("div", { class: "filters" }, search, purpose, errors, look, counted), help,
     recorded.damaged > 0 && h("p", { class: "problem" }, `${plural(recorded.damaged, "line")} of the files could not be read and ${recorded.damaged === 1 ? "is" : "are"} left out.`))
-  const columns = h("div", { class: "columns", "aria-hidden": "true" }, [["time", "Time"], ["for", "For"], ["in", "Input"], ["cached", "Cached"], ["new", "New"], ["out", "Output"], ["cost", "Cost"], ["took", "Took"]].map(([name, title]) => h("span", { class: `c ${name}` }, title)))
-  const key = h("ul", { class: "legend" }, KINDS.map(([kind, name]) => h("li", null, h("span", { class: `dot k-${kind}` }), name)))
-  document.body.append(head, h("main", null, h("section", { class: "list", "aria-label": "All requests" }, key, columns, list), detail))
+  root = buildTree()
+  const threads = [...new Set(requests.filter(one => STEPS.test(one.purpose)).map(one => one.agent))]
+  const whose = h("select", { "aria-label": "Charts of", onchange: () => { state.thread = whose.value; drawCharts() } }, threads.map(agent => h("option", { value: agent }, agent ? nodeName(agent) : "Conversation")))
+  const rows = oneOf("What the rows show", VIEWS_OF_ROWS, state.rows, name => { state.rows = name; drawList() })
+  const shut = h("button", { onclick: () => {
+    const all = nodes.filter(one => one.depth >= 0 && one.children.length)
+    state.closed = state.closed.size ? new Set() : new Set(all.map(one => one.id))
+    drawList()
+  } }, "Open or close all")
+  const views = oneOf("View", [["tree", "Timeline"], ["charts", "Charts"]], state.view, name => {
+    state.view = name
+    document.body.classList.toggle("has-charts", name === "charts")
+    drawCharts()
+    mark(true)
+  })
+  const edge = h("div", { class: "edge", role: "separator", "aria-orientation": "vertical", "aria-label": "Width of the two sides", tabindex: "0" })
+  const widen = share => { state.share = Math.max(.25, Math.min(.75, share)); main.style.setProperty("--left", `${state.share * 100}%`); edge.setAttribute("aria-valuenow", String(Math.round(state.share * 100))); drawCharts(); drawList() }
+  edge.addEventListener("pointerdown", event => { edge.setPointerCapture(event.pointerId); event.preventDefault() })
+  edge.addEventListener("pointermove", event => { if (edge.hasPointerCapture(event.pointerId)) widen(event.clientX / innerWidth) })
+  edge.addEventListener("keydown", event => { const step = { ArrowLeft: -.03, ArrowRight: .03 }[event.key]; if (step) { event.preventDefault(); event.stopPropagation(); widen((state.share || .5) + step) } })
+  const main = h("main", null, h("section", { class: "list", "aria-label": "All requests" }, h("div", { class: "views" }, views, h("div", { class: "for-tree" }, rows, shut), h("div", { class: "for-charts" }, whose)), charts, h("div", { class: "for-tree" }, key, columns, tree)), edge, detail)
+  document.body.append(head, main, tip)
+  // In a long conversation only the last turn is open.
+  if (requests.length > 120) {
+    const turns = nodes.filter(one => one.kind === "turn")
+    for (const one of nodes) if ((one.kind === "turn" && one !== turns.at(-1)) || one.kind === "agent") state.closed.add(one.id)
+  }
+  state.whose = whose
+  let waiting
+  new ResizeObserver(() => { clearTimeout(waiting); waiting = setTimeout(() => { drawCharts(); if (state.rows === "time") drawList() }, 80) }).observe(main)
   drawList()
   addEventListener("hashchange", follow)
   addEventListener("keydown", event => {
@@ -838,14 +1196,22 @@ function start() {
     const isTyping = /^(INPUT|SELECT|TEXTAREA)$/.test(event.target.tagName)
     if (event.key === "Escape") {
       if (isTyping && event.target === search && search.value) { search.value = ""; state.search = ""; drawList(); drawDetail() } else if (isTyping) event.target.blur()
-      else if (matchMedia("(max-width: 1100px)").matches) { const old = state.chosen; location.hash = ""; if (old) setTimeout(() => document.getElementById(`r-${old.span}`)?.focus()) } else list.querySelector('.row[tabindex="0"]')?.focus()
+      else if (matchMedia("(max-width: 1100px)").matches) { const old = state.chosen; location.hash = ""; if (old) setTimeout(() => document.getElementById(`r-${old.span}`)?.focus()) } else if (state.view === "charts") charts.focus()
+      else tree.querySelector('.row[tabindex="0"]')?.focus()
       return
     }
     if (isTyping) return
-    const inList = list.contains(event.target) || event.target === document.body
+    const inList = tree.contains(event.target) || charts.contains(event.target) || event.target === document.body
     if (event.key === "/") search.focus()
-    else if (event.key === "j" || (event.key === "ArrowDown" && inList)) choose(1)
-    else if (event.key === "k" || (event.key === "ArrowUp" && inList)) choose(-1)
+    else if (event.key === "j") choose(1, true)
+    else if (event.key === "k") choose(-1, true)
+    else if (event.key === "ArrowDown" && inList) choose(1)
+    else if (event.key === "ArrowUp" && inList) choose(-1)
+    else if (/^Arrow(Left|Right)$/.test(event.key) && charts.contains(event.target)) choose(event.key === "ArrowLeft" ? -1 : 1)
+    else if (/^Arrow(Left|Right)$/.test(event.key) && openOrClose(event.key)) { /* done */ }
+    else if (event.key === "Enter" && event.target.classList?.contains("row")) event.target.click()
+    else if (event.key === "z" && nodes.some(one => one.id === event.target.dataset?.id)) { let one = nodes.find(one => one.id === event.target.dataset.id); while (one.kind === "request" && one.parent.depth >= 0) one = one.parent; zoomTo(one) }
+    else if (event.key === "t" || event.key === "c") views.querySelector(`[data-name="${event.key === "t" ? "tree" : "charts"}"]`).click()
     else if (/^[1-6]$/.test(event.key) && state.chosen) openTab(TABS[event.key - 1][0], true)
     else if (event.key === "o" && state.chosen) [...detail.querySelectorAll(".buttons button")].find(one => /^(Open|Close) all$/.test(one.textContent))?.click()
     else return
