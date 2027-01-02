@@ -189,8 +189,10 @@ fn Board.hear_quietly(board: Board, number: u64, asker: u64, event: gambit.provi
 }
 
 /// Sends the request `number`, in the task of the dispatcher that began with the request `job`. False
-/// when there is none.
-fn Board.send_request(board: Board, number: u64, job: u64) -> bool needs { crypto.Crypto, http.Client, std.sys.Clock, Archive } {
+/// when there is none. `traces` is for requests that are recorded.
+fn Board.send_request(board: Board, number: u64, job: u64, traces: std.sync.Mutex<gambit.trace.Ledger>) -> bool needs {
+    crypto.Crypto, http.Client, std.sys.Clock, Archive, http.Tls, std.sys.Net, std.sys.Poll, http.HostLookup, std.sys.Fs,
+} {
     let taken: Option<(gambit.providers.Access, Option<gambit.providers.ChatRequest>, u64, bool)> = board.state.with { mut state =>
         let at = wire_at(state, number) ?? return .None
         // So that the dispatcher knows which task a request that was abandoned keeps busy.
@@ -201,7 +203,8 @@ fn Board.send_request(board: Board, number: u64, job: u64) -> bool needs { crypt
     let .Some((access, asked, asker, is_quiet)) = taken else { return board.forget_abandoned(number) }
     let .Some(request) = asked else { return true }
     let last = std.sync.Atomic.new(0u64)
-    let result = try gambit.providers.stream_chat(access, request, { event =>
+    let span = ""
+    let result = try gambit.providers.stream_chat_traced(access, request, { event =>
         if is_quiet {
             return board.hear_quietly(number, asker, event, last)
         }
@@ -212,7 +215,7 @@ fn Board.send_request(board: Board, number: u64, job: u64) -> bool needs { crypt
         }
         board.changed.ring_one(asker)
         going
-    }, { => board.state.with { mut state => if wire_at(state, number) is .Some(at) { state.wires[at].stop } else { true } } })
+    }, { => board.state.with { mut state => if wire_at(state, number) is .Some(at) { state.wires[at].stop } else { true } } }, { event => board.write_trace(traces, access, request, number, asker != number, mut span, event) })
     board.state.with { mut state =>
         if wire_at(state, number) is .Some(at) {
             state.wires[at].result = .Some(result.clone())

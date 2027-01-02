@@ -254,7 +254,7 @@ fn Board.take_handed(board: Board, number: u64) -> Vec<u64> {
 }
 
 /// Does a job, and notes that it can be cleared away.
-fn run_job(board: Board, number: u64, id: u64) needs {
+fn run_job(board: Board, number: u64, id: u64, traces: std.sync.Mutex<gambit.trace.Ledger>) needs {
     crypto.Crypto,
     http.Client,
     Archive,
@@ -273,7 +273,7 @@ fn run_job(board: Board, number: u64, id: u64) needs {
     let next = number
     loop {
         board.state.with { mut state => state.helpers.push(next) }
-        run_work(board, next)
+        run_work(board, next, traces)
         // The end of an agent calls the next one of its batch. This thread is awake and has nothing
         // to do, so it runs that one itself: handing it to the dispatcher would wake two threads.
         let called = board.take_handed(next)
@@ -296,7 +296,7 @@ fn run_job(board: Board, number: u64, id: u64) needs {
     board.state.with { mut state => state.ended.push(id) }
 }
 
-fn run_work(board: Board, number: u64) needs {
+fn run_work(board: Board, number: u64, traces: std.sync.Mutex<gambit.trace.Ledger>) needs {
     crypto.Crypto,
     http.Client,
     Archive,
@@ -314,10 +314,10 @@ fn run_work(board: Board, number: u64) needs {
 } {
     match board.what_is(number, std.sys.Clock.wall().ns) {
         .Wire => {
-            let _ = board.send_request(number, number)
+            let _ = board.send_request(number, number, traces)
             // It stays for the requests that come next, so that nobody has to start a task for each.
             while board.next_request(number) is .Some(wire) {
-                let _ = board.send_request(wire, number)
+                let _ = board.send_request(wire, number, traces)
             }
             return
         }
@@ -573,6 +573,7 @@ pub fn dispatch(
     std.os.Libc,
     std.sys.ProcSys,
 } {
+    let traces = std.sync.Mutex.new(gambit.trace.Ledger.new())
     scope {
         // An agent takes a thread for itself, one for its request and one for a command. Were they all
         // taken by agents, no request could be sent, and everyone would wait for ever.
@@ -591,7 +592,7 @@ pub fn dispatch(
             let board = Board { state, queue, changed, trees, tally, news, asks, outer }
             jobs += 1
             match board.take_place(number) {
-                .Begin(begun) => running.push_linear(Job { id: jobs, number: begun, task: fork { run_job(Board { state, queue, changed, trees, tally, news, asks, outer }, begun, jobs) } }),
+                .Begin(begun) => running.push_linear(Job { id: jobs, number: begun, task: fork { run_job(Board { state, queue, changed, trees, tally, news, asks, outer }, begun, jobs, traces) } }),
                 .Write => running.push_linear(Job { id: 0, number: 0, task: fork { write_waiting(Board { state, queue, changed, trees, tally, news, asks, outer }) } }),
                 .Wait => (),
             }
@@ -620,4 +621,5 @@ pub fn dispatch(
             std.tasks.Task.cancel(move task)
         })
     }
+    let _ = std.sync.Mutex.into_inner(move traces)
 }

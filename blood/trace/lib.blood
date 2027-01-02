@@ -1,0 +1,429 @@
+/// Requests to models as they are written down, in `trace` in the folder of the conversation.
+///
+/// Two files of JSON lines that are only added to, so that somebody could follow them while they grow:
+///
+/// - `requests.jsonl` has a line `start` for every request when it is sent, and a line `end` with the same
+///   `span_id` when it is over. One without its `end` was cut off, or still runs.
+/// - `parts.jsonl` has messages, tools and other long values once, by their hash. What a request sends is
+///   nearly all in the one before it, too.
+///
+/// The body of a request is `pieces`: text, and objects that name a part. With `base`, the first and the
+/// last pieces are those of an earlier request. All together are the body letter by letter.
+///
+/// Fields have the names OpenTelemetry uses for spans, and attributes those of its conventions for
+/// generative AI, so that a line could be handed on as a span. What they have no name for is `gambit.*`.
+namespace gambit.trace
+
+const REQUESTS: str = "requests.jsonl"
+const PARTS: str = "parts.jsonl"
+/// Only the owner may read them.
+const FOLDER_MODE: u32 = 0o700
+const FILE_MODE: u32 = 0o600
+/// Conversations and agents whose last request is remembered.
+const KEPT_THREADS: u64 = 128
+/// Stands where a key was.
+const HIDDEN: str = "[key left out by Gambit]"
+/// Anything shorter would be found in ordinary words.
+const LEAST_SECRET: u64 = 8
+
+/// A request that is about to be sent. Nothing of its headers: they carry the keys.
+@derive(std.Eq, std.Show)
+pub struct Request {
+    pub span: str,
+    /// Wall clock, in nanoseconds.
+    pub started: i64,
+    pub provider: str,
+    pub model: str,
+    pub url: str,
+    /// The form of the body: `chat`, `responses`, `messages`, `ollama` or `bedrock`.
+    pub wire: str,
+    pub conversation: str,
+    /// What it is for, in the words of `gambit.usage`.
+    pub purpose: str,
+    /// The agent that asks, and its role. Empty for the conversation itself.
+    pub agent: str = "",
+    pub role: str = "",
+    pub step: u64 = 0,
+    /// How many times the same was sent before, because that failed.
+    pub resends: u64 = 0,
+    /// Sent a second time, because the first one seemed stuck.
+    pub is_copy: bool = false,
+    /// Tokens the model takes in, or 0 when that is not known.
+    pub window: u64 = 0,
+    pub body: str,
+}
+
+/// How a request ended.
+@derive(std.Eq, std.Show)
+pub struct End {
+    pub span: str,
+    pub ended: i64,
+    /// Nanoseconds to the first byte of the answer, and to its first word or thought. 0 when there was none.
+    pub first_byte: u64 = 0,
+    pub first_word: u64 = 0,
+    /// Of HTTP, or 0.
+    pub status: u64 = 0,
+    /// What went wrong, in a word and in full. Empty when nothing did.
+    pub error: str = "",
+    pub detail: str = "",
+    pub is_stopped: bool = false,
+    pub model: str = "",
+    pub host: str = "",
+    pub finish_reason: str = "",
+    /// All tokens that were read, and how many of them came from the provider's cache or went into it.
+    pub input: u64 = 0,
+    pub cached: u64 = 0,
+    pub written: u64 = 0,
+    pub output: u64 = 0,
+    /// US dollars.
+    pub cost: f64 = 0.0,
+    pub text: str = "",
+    pub reasoning: str = "",
+    /// Id, name and arguments.
+    pub calls: Vec<(str, str, str)> = [],
+}
+
+/// The last request of a conversation or an agent.
+struct Last {
+    thread: str,
+    span: str,
+    pieces: Vec<str>,
+}
+
+/// The parts that are written down in a folder.
+struct Shelf {
+    folder: str,
+    parts: Set<str>,
+}
+
+/// What is known of the files, so that nothing is written twice. Lives as long as the program.
+pub struct Ledger {
+    shelves: Vec<Shelf> = [],
+    last: Vec<Last> = [],
+    /// Folders that could not be written to. They are left alone.
+    broken: Vec<str> = [],
+}
+
+pub fn Ledger.new() -> Ledger { Ledger {} }
+
+/// Where the requests of a conversation are kept.
+pub fn folder_of(data_dir: str, conversation: str) -> str {
+    gambit.paths.join(gambit.paths.join(gambit.paths.join(data_dir, "conversations"), conversation), "trace")
+}
+
+/// A name for a request. `seed` has to be another one for each.
+pub fn span_of(seed: str) -> str { hash_of(seed)[0..16].clone() }
+
+/// `text` without `secrets`, in case a provider repeats a key in its answer or a file with one was read.
+pub fn without(text: str, secrets: Vec<str>) -> str {
+    let out = text.clone()
+    for secret in secrets {
+        if secret.len() >= LEAST_SECRET && out.contains(secret) {
+            out = out.replace(secret, HIDDEN)
+        }
+    }
+    out
+}
+
+/// An address without a user, parameters or a fragment.
+pub fn bare_url(url: str) -> str {
+    let end = std.num.min(url.find("?") ?? url.len(), url.find("#") ?? url.len())
+    let plain = url[0..end].clone()
+    let host = (plain.find("://") ?? return plain) + 3
+    let path = plain.find_from("/", host) ?? plain.len()
+    let user = std.text.rfind(plain[host..path], "@") ?? return plain
+    "${plain[0..host]}${plain[host + user + 1..]}"
+}
+
+fn field_word(mut w: std.json.Writer, name: str, value: str) {
+    if !value.is_empty() {
+        w.field_str(name, value)
+    }
+}
+
+fn field_count(mut w: std.json.Writer, name: str, value: u64) {
+    if value > 0 {
+        w.field_u64(name, value)
+    }
+}
+
+/// Takes over from an earlier request what both begin and end with.
+struct Base {
+    span: str,
+    first: u64,
+    last: u64,
+}
+
+fn start_line(request: Request, base: Option<Base>, pieces: Vec<str>) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("kind", "start")
+    w.field_str("trace_id", request.conversation.replace("-", ""))
+    w.field_str("span_id", request.span)
+    w.field_str("name", "chat ${request.model}")
+    w.field_i64("start_time_unix_nano", request.started)
+    w.key("attributes")
+    w.begin_object()
+    w.field_str("gen_ai.operation.name", "chat")
+    w.field_str("gen_ai.provider.name", request.provider)
+    w.field_str("gen_ai.request.model", request.model)
+    w.field_str("gen_ai.conversation.id", request.conversation)
+    field_word(mut w, "gen_ai.agent.id", request.agent)
+    field_word(mut w, "gen_ai.agent.name", request.role)
+    w.field_str("http.request.method", "POST")
+    w.field_u64("http.request.body.size", request.body.len())
+    field_count(mut w, "http.request.resend_count", request.resends)
+    w.field_str("url.full", bare_url(request.url))
+    w.field_str("gambit.purpose", request.purpose)
+    w.field_str("gambit.wire", request.wire)
+    field_count(mut w, "gambit.step", request.step)
+    field_count(mut w, "gambit.window", request.window)
+    if request.is_copy {
+        w.field_bool("gambit.is_copy", true)
+    }
+    w.end_object()
+    if base is .Some(known) {
+        w.key("base")
+        w.begin_object()
+        w.field_str("span_id", known.span)
+        w.field_u64("first", known.first)
+        w.field_u64("last", known.last)
+        w.end_object()
+    }
+    // They are JSON already, made here.
+    w.field_raw("pieces", "[${std.text.join(pieces, ",")}]") ?? ()
+    w.end_object()
+    "${w.finish()}\n"
+}
+
+fn seconds(ns: u64) -> f64 { ns.to_f64() / 1_000_000_000.0 }
+
+fn end_line(end: End) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("kind", "end")
+    w.field_str("span_id", end.span)
+    w.field_i64("end_time_unix_nano", end.ended)
+    w.key("status")
+    w.begin_object()
+    w.field_str("code", if end.error.is_empty() { "ok" } else { "error" })
+    field_word(mut w, "message", end.detail)
+    w.end_object()
+    w.key("attributes")
+    w.begin_object()
+    field_word(mut w, "gen_ai.response.model", end.model)
+    if !end.finish_reason.is_empty() {
+        let reasons: Vec<str> = [end.finish_reason.clone()]
+        w.field("gen_ai.response.finish_reasons", reasons)
+    }
+    if end.first_word > 0 {
+        w.field_f64("gen_ai.response.time_to_first_chunk", seconds(end.first_word))
+    }
+    if end.first_byte > 0 {
+        w.field_f64("gambit.time_to_first_byte", seconds(end.first_byte))
+    }
+    if end.input + end.output > 0 {
+        w.field_u64("gen_ai.usage.input_tokens", end.input)
+        w.field_u64("gen_ai.usage.output_tokens", end.output)
+        w.field_u64("gen_ai.usage.cache_read.input_tokens", end.cached)
+        w.field_u64("gen_ai.usage.cache_creation.input_tokens", end.written)
+        w.field_f64("gambit.cost_usd", end.cost)
+    }
+    field_count(mut w, "http.response.status_code", end.status)
+    field_word(mut w, "error.type", end.error)
+    field_word(mut w, "gambit.host", end.host)
+    if end.is_stopped {
+        w.field_bool("gambit.is_stopped", true)
+    }
+    w.end_object()
+    w.key("answer")
+    w.begin_object()
+    field_word(mut w, "text", end.text)
+    field_word(mut w, "reasoning", end.reasoning)
+    if !end.calls.is_empty() {
+        w.key("tool_calls")
+        w.begin_array()
+        for (id, name, arguments) in end.calls {
+            w.begin_object()
+            w.field_str("id", id)
+            w.field_str("name", name)
+            w.field_str("arguments", arguments)
+            w.end_object()
+        }
+        w.end_array()
+    }
+    w.end_object()
+    w.end_object()
+    "${w.finish()}\n"
+}
+
+/// Adds to a file in one go: other agents, and other Gambits, may do so at the same time.
+fn add(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Append, FILE_MODE)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, std.bytes.of_str(text))?
+}
+
+/// Reads which parts there are, and ends a line that was only half written when Gambit was killed.
+fn open_shelf(folder: str) -> Shelf needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parts: Set<str> = Set.new()
+    if !std.sys.Fs.exists(folder)? {
+        std.sys.Fs.make_dir_all(std.path.parent_in(std.path.host_flavor(), folder) ?? folder)?
+        // Another request may have been quicker.
+        std.sys.Fs.create_dir_mode(folder, FOLDER_MODE) catch { error => if !std.sys.Fs.exists(folder)? { fail error } }
+        return Shelf { folder: folder.clone(), parts }
+    }
+    for name in [REQUESTS, PARTS] {
+        let path = gambit.paths.join(folder, name)
+        if !std.sys.Fs.exists(path)? {
+            continue
+        }
+        let bytes = std.bytes.Bytes.new()
+        std.sys.Fs.read_into(path, mut bytes)?
+        let all = bytes.view_of()
+        if all.len() > 0 && all[all.len() - 1] != '\n' {
+            add(path, "\n")?
+        }
+        if name != PARTS {
+            continue
+        }
+        let from: u64 = 0
+        while from < all.len() {
+            let end = std.bytes.find_byte(all, from, all.len(), '\n')
+            // One that is not whole is written again.
+            if end < all.len() && part_name(all[from..end]) is .Some(hash) {
+                let _ = parts.insert(hash.clone())
+            }
+            from = end + 1
+        }
+    }
+    Shelf { folder: folder.clone(), parts }
+}
+
+const PART_START: str = "{\"part\":\""
+
+/// The hash in a line of `PARTS`.
+fn part_name(line: [u8]) -> Option<str> {
+    let from = PART_START.len()
+    if line.len() < from + 34 || !std.bytes.starts_with(line, std.bytes.of_str(PART_START)) || line[line.len() - 1] != '}' {
+        return .None
+    }
+    try { .Some(std.text.from_utf8_slice(line[from..from + 32])?) } catch { std.Malformed { .. } => .None }
+}
+
+fn part_line(hash: str, text: str) -> str { "${PART_START}${hash}\",\"text\":${std.json.encode(text)}}\n" }
+
+/// How many pieces two bodies have in common at their start, and then at their end.
+fn in_common(before: Vec<str>, now: Vec<str>) -> (u64, u64) {
+    let most = std.num.min(before.len(), now.len())
+    let first: u64 = 0
+    while first < most && before[first] == now[first] {
+        first += 1
+    }
+    let last: u64 = 0
+    while first + last < most && before[before.len() - 1 - last] == now[now.len() - 1 - last] {
+        last += 1
+    }
+    (first, last)
+}
+
+/// What has to be written for a request, going by what is there already. Notes it as written.
+fn Ledger.take_in(mut ledger: Ledger, folder: str, request: Request, pieces: Vec<Piece>, written: Vec<str>) -> (str, str) {
+    let parts = ""
+    if ledger.shelves.find_index({ shelf => shelf.folder == folder }) is .Some(at) {
+        for piece in pieces {
+            if piece is .Part { hash, text, .. } && ledger.shelves[at].parts.insert(hash.clone()) {
+                parts.push(part_line(hash, text))
+            }
+        }
+    }
+    let thread = "${folder} ${request.agent} ${request.purpose}"
+    let base: Option<Base> = .None
+    let own = written.clone()
+    if ledger.last.find_index({ one => one.thread == thread }) is .Some(at) {
+        let (first, last) = in_common(ledger.last[at].pieces, written)
+        if first + last > 0 {
+            base = .Some(Base { span: ledger.last[at].span.clone(), first, last })
+            own = written.slice(first, written.len() - last)
+        }
+        ledger.last.retain { one => one.thread != thread }
+    } else if ledger.last.len() >= KEPT_THREADS {
+        ledger.last = ledger.last[1..].to_vec()
+    }
+    ledger.last.push(Last { thread, span: request.span.clone(), pieces: written.clone() })
+    (parts, start_line(request, base, own))
+}
+
+/// Gives up on a folder, with all that is thought to be in it.
+fn Ledger.give_up(mut ledger: Ledger, folder: str) -> bool {
+    if ledger.broken.contains(folder) {
+        return false
+    }
+    ledger.broken.push(folder.clone())
+    ledger.shelves.retain { shelf => shelf.folder != folder }
+    true
+}
+
+/// Why nothing more is written down for a conversation, for the user. Said once.
+fn trouble(error: std.sys.IoError) -> str { "Requests to the model are not recorded any more: ${std.text.show(error.kind)} at ${error.path}. Everything else goes on." }
+
+/// Writes down a request. Answers with a problem the first time there is one; after that, this folder
+/// is left alone until Gambit is started again. The ledger is not held while a file is
+/// written.
+pub fn write_start(folder: str, request: Request, book: std.sync.Mutex<Ledger>) -> Option<str> needs { std.sys.Fs } {
+    let (is_known, is_broken) = (false, false)
+    book.with { mut ledger =>
+        is_known = ledger.shelves.any { shelf => shelf.folder == folder }
+        is_broken = ledger.broken.contains(folder)
+    }
+    if is_broken {
+        return .None
+    }
+    let pieces = split(request.body)
+    let written = pieces.map { piece => piece.json() }
+    let failed: Option<str> = .None
+    try {
+        if !is_known {
+            let shelf = open_shelf(folder)?
+            book.with { mut ledger =>
+                if !ledger.shelves.any({ one => one.folder == folder }) {
+                    ledger.shelves.push(Shelf { folder: shelf.folder.clone(), parts: shelf.parts.clone() })
+                }
+            }
+        }
+        let (parts, line) = ("", "")
+        book.with { mut ledger =>
+            let (more, text) = ledger.take_in(folder, request, pieces, written)
+            parts = more
+            line = text
+        }
+        if !parts.is_empty() {
+            add(gambit.paths.join(folder, PARTS), parts)?
+        }
+        add(gambit.paths.join(folder, REQUESTS), line)?
+    } catch {
+        error => failed = .Some(trouble(error)),
+    }
+    first_time(folder, failed, book)
+}
+
+/// Writes down how a request ended.
+pub fn write_end(folder: str, end: End, book: std.sync.Mutex<Ledger>) -> Option<str> needs { std.sys.Fs } {
+    let is_broken = false
+    book.with { mut ledger => is_broken = ledger.broken.contains(folder) }
+    if is_broken {
+        return .None
+    }
+    let failed: Option<str> = .None
+    try { add(gambit.paths.join(folder, REQUESTS), end_line(end))? } catch { error => failed = .Some(trouble(error)) }
+    first_time(folder, failed, book)
+}
+
+fn first_time(folder: str, failed: Option<str>, book: std.sync.Mutex<Ledger>) -> Option<str> {
+    if failed.is_none() {
+        return .None
+    }
+    let is_first = false
+    book.with { mut ledger => is_first = ledger.give_up(folder) }
+    if is_first { failed.clone() } else { .None }
+}

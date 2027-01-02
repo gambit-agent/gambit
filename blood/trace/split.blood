@@ -1,0 +1,179 @@
+/// Cutting the body of a request into parts that come again in the next one.
+namespace gambit.trace
+
+/// Shorter ones stay where they are: naming one takes about as much room.
+const LEAST_PART: u64 = 80
+
+/// What tells a provider up to where to cache. It wanders towards the end with every request, so it is
+/// taken out of a part, which would not be the same one otherwise.
+const MARKS: [str; 2] = [",\"cache_control\":{\"type\":\"ephemeral\"}", ",{\"cachePoint\":{\"type\":\"default\"}}"]
+
+/// Something taken out of a part: the text, and how many bytes of the part come after it.
+@derive(std.Eq, std.Show)
+pub struct Mark {
+    pub before_end: u64,
+    pub text: str,
+}
+
+/// A piece of a body. All of them one after the other are the body, letter by letter.
+@derive(std.Eq, std.Show)
+pub enum Piece {
+    /// Text that stays in the request.
+    Plain { text: str },
+    /// A whole JSON value that is kept once, by its hash.
+    Part { hash: str, text: str, marks: Vec<Mark> },
+}
+
+/// 128 bits of SHA-256, which is plenty to tell parts apart.
+fn hash_of(text: str) -> str { std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(text)))[0..32].clone() }
+
+/// Where the text that begins with the quote at `from` ends, behind its closing quote.
+fn after_text(body: [u8], from: u64) -> u64 {
+    let at = from + 1
+    while at < body.len() {
+        at = std.bytes.find_byte2(body, at, body.len(), '"', '\\')
+        if at >= body.len() {
+            return body.len()
+        }
+        if body[at] == '"' {
+            return at + 1
+        }
+        at += 2
+    }
+    body.len()
+}
+
+/// Whether the innermost list that is open holds messages, tools or the like: one directly in the body,
+/// or in an object of the body, as Bedrock has its tools.
+fn is_list(open: Vec<u8>) -> bool {
+    let depth = open.len()
+    (depth == 2 || (depth == 3 && open[1] == '{')) && open[0] == '{' && open[depth - 1] == '['
+}
+
+/// Where the values are that are worth keeping once: long texts of the body, and what its lists hold.
+fn cuts(body: [u8]) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let open: Vec<u8> = []
+    // Where the value of the list begins that is being read.
+    let start: u64 = 0
+    let is_value = false
+    let at: u64 = 0
+    while at < body.len() {
+        let c = body[at]
+        if c == '"' {
+            let end = std.num.min(after_text(body, at), body.len())
+            if is_value && open.len() == 1 && end - at >= LEAST_PART {
+                out.push((at, end))
+            }
+            at = end
+            continue
+        }
+        match c {
+            '{' | '[' => {
+                open.push(c)
+                if is_list(open) {
+                    start = at + 1
+                }
+                is_value = false
+            }
+            '}' | ']' => {
+                if is_list(open) && at - start >= LEAST_PART {
+                    out.push((start, at))
+                }
+                if !open.is_empty() {
+                    open.truncate(open.len() - 1)
+                }
+            }
+            ',' => {
+                if is_list(open) {
+                    if at - start >= LEAST_PART {
+                        out.push((start, at))
+                    }
+                    start = at + 1
+                }
+                is_value = false
+            }
+            ':' => is_value = open.len() == 1,
+            _ => (),
+        }
+        at += 1
+    }
+    out
+}
+
+/// Takes the marks out of a value. They are never inside of a text, where every quote has a `\` before it.
+fn part_of(value: str) -> Piece {
+    let found: Vec<(u64, str)> = []
+    for mark in MARKS {
+        let from: u64 = 0
+        loop {
+            let at = value.find_from(mark, from) ?? break
+            found.push((at, mark.clone()))
+            from = at + mark.len()
+        }
+    }
+    if found.is_empty() {
+        return .Part { hash: hash_of(value), text: value.clone(), marks: [] }
+    }
+    found.sort_by { a, b => a.0.cmp(b.0) }
+    let plain = ""
+    let places: Vec<(u64, str)> = []
+    let from: u64 = 0
+    for (at, mark) in found {
+        // The page counts letters from the end, and not bytes, which is the same only without others.
+        if std.bytes.find_non_ascii(value, at, value.len()) < value.len() {
+            continue
+        }
+        plain.push(value[from..at])
+        places.push((plain.len(), mark.clone()))
+        from = at + mark.len()
+    }
+    plain.push(value[from..])
+    let marks: Vec<Mark> = places.map { place => Mark { before_end: plain.len() - place.0, text: place.1.clone() } }
+    .Part { hash: hash_of(plain), text: plain, marks }
+}
+
+/// Cuts a body into pieces.
+pub fn split(body: str) -> Vec<Piece> {
+    let out: Vec<Piece> = []
+    let from: u64 = 0
+    for (start, end) in cuts(body) {
+        if start > from {
+            out.push(.Plain(body[from..start].clone()))
+        }
+        out.push(part_of(body[start..end].clone()))
+        from = end
+    }
+    if from < body.len() {
+        out.push(.Plain(body[from..].clone()))
+    }
+    out
+}
+
+/// A part as it was sent.
+pub fn with_marks(part: str, marks: Vec<Mark>) -> str {
+    let out = ""
+    let from: u64 = 0
+    for mark in marks {
+        let at = part.len() - std.num.min(mark.before_end, part.len())
+        out.push(part[from..at])
+        out.push(mark.text)
+        from = at
+    }
+    out.push(part[from..])
+    out
+}
+
+/// A piece as it is written down: a text, or an object that names a part.
+fn Piece.json(piece: Piece) -> str {
+    match piece {
+        .Plain(text) => std.json.encode(text),
+        .Part { hash, marks, .. } => {
+            if marks.is_empty() {
+                return "{\"part\":\"${hash}\"}"
+            }
+            let places = marks.map { mark => "[${mark.before_end},${std.json.encode(mark.text)}]" }
+            "{\"part\":\"${hash}\",\"marks\":[${std.text.join(places, ",")}]}"
+        }
+    }
+}

@@ -1,0 +1,70 @@
+/// What somebody who records requests gets to know of them.
+namespace gambit.providers
+
+/// Where a request is recorded, and what it is for.
+@derive(std.Eq, std.Show)
+pub struct Trace {
+    /// A folder of `gambit.trace`.
+    pub folder: str,
+    pub conversation: str,
+    /// A word of `gambit.usage`, such as `summary`.
+    pub purpose: str,
+    /// The agent that asks, and its role. Empty for the conversation itself.
+    pub agent: str = "",
+    pub role: str = "",
+    pub step: u64 = 0,
+}
+
+/// One attempt to have a request answered. Nothing in it is from the headers, which carry the keys.
+pub enum Traced {
+    /// It goes out now. `body` is what is sent, letter by letter.
+    Sent { url: str, body: str, wire: str, resends: u64 },
+    /// It is over. `turn` is the answer, or what there was of it. Times are nanoseconds since it was
+    /// sent, and 0 for what never came.
+    Over { turn: Turn, error: Option<ChatError>, status: u16, first_byte: u64, first_word: u64, is_stopped: bool },
+}
+
+/// How an attempt goes on its way.
+struct Trip {
+    is_traced: bool = false,
+    resends: u64 = 0,
+    sent: Option<u64> = .None,
+    status: u16 = 0,
+    first_byte: u64 = 0,
+    first_word: u64 = 0,
+}
+
+/// Time since it was sent, and never 0.
+fn Trip.so_far(trip: Trip) -> u64 needs { std.sys.Clock } { std.num.max(std.sys.Clock.now() - (trip.sent ?? 0), 1) }
+
+/// How the attempt ended. What a failed one has brought is still in `draft`.
+fn Trip.over(trip: Trip, result: Result<Turn, ChatError>, draft: Draft, model: str, is_stopped: bool) -> Traced {
+    let (turn, error): (Turn, Option<ChatError>) = match result {
+        .Ok(turn) => (turn.clone(), .None),
+        .Err(error) => (draft.clone().turn(model), .Some(error.clone())),
+    }
+    .Over { turn, error, status: trip.status, first_byte: trip.first_byte, first_word: trip.first_word, is_stopped }
+}
+
+fn Form.word(form: Form) -> str {
+    match form {
+        .Chat => "chat",
+        .Responses => "responses",
+        .Messages => "messages",
+        .Ollama => "ollama",
+        .Bedrock => "bedrock",
+    }
+}
+
+/// What went wrong, in a word that programs can sort by.
+pub fn ChatError.word(error: ChatError) -> str {
+    if error.status() is .Some(told) {
+        return "${told.0}"
+    }
+    match error {
+        .Http(_) => "connection",
+        .BadStream(_) => "bad_answer",
+        .InvalidHeader(_) => "invalid_header",
+        _ => "refused",
+    }
+}

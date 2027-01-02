@@ -1,0 +1,128 @@
+namespace gambit.trace
+
+const WORDS: str = "0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789"
+
+priv fn asked(span: str, body: str) -> Request {
+    Request { span: span.clone(), started: 1_000, provider: "anthropic", model: "claude", url: "https://me:pw@api.test/v1/messages?key=abc#x", wire: "messages", conversation: "11111111-2222-3333-4444-555555555555", purpose: "conversation", step: 1, body: body.clone() }
+}
+
+priv fn message(text: str) -> str { "{\"role\":\"user\",\"content\":${std.json.encode("${text} ${WORDS}")}}" }
+
+priv fn body_of(texts: Vec<str>) -> str { "{\"model\":\"claude\",\"messages\":[${std.text.join(texts.map { text => message(text) }, ",")}],\"stream\":true}" }
+
+priv fn read_all(path: str) -> str needs { std.sys.Fs } { std.sys.Fs.read_text(path) ?? "" }
+
+/// The body of every request in the files, by its name.
+priv fn read_back(folder: str) -> Vec<(str, str)> needs { std.sys.Fs } {
+    let parts: Map<str, str> = Map.new()
+    for line in (std.sys.Fs.read_text(gambit.paths.join(folder, PARTS)) ?? "").lines() {
+        let value = std.json.Value.parse(line) ?? continue
+        parts.insert(word(value, "part"), word(value, "text"))
+    }
+    let all: Vec<(str, str, Vec<str>)> = []
+    for line in (std.sys.Fs.read_text(gambit.paths.join(folder, REQUESTS)) ?? "").lines() {
+        let value = std.json.Value.parse(line) ?? continue
+        if word(value, "kind") != "start" {
+            continue
+        }
+        let own: Vec<str> = []
+        if value.get_view("pieces") is .Some(list) {
+            for i in 0..list.len() {
+                if list.at_view(i) is .Some(one) {
+                    own.push(text_of(one.to_owned(), parts))
+                }
+            }
+        }
+        let pieces = own
+        if value.get_view("base") is .Some(base) {
+            let (first, last) = (count(base.to_owned(), "first"), count(base.to_owned(), "last"))
+            let span = word(base.to_owned(), "span_id")
+            if all.find_index({ one => one.0 == span }) is .Some(at) {
+                let before = all[at].2.clone()
+                let whole = before.slice(0, first)
+                whole.append_move(pieces)
+                whole.append_move(before.slice(before.len() - last, before.len()))
+                pieces = whole
+            }
+        }
+        all.push((word(value, "span_id"), "", pieces))
+    }
+    all.map { one => (one.0.clone(), std.text.join(one.2, "")) }
+}
+
+priv fn word(value: std.json.Value, name: str) -> str { if value.get_view(name) is .Some(found) { found.as_str() ?? "" } else { "" } }
+priv fn count(value: std.json.Value, name: str) -> u64 { if value.get_view(name) is .Some(found) { found.as_u64() ?? 0 } else { 0 } }
+
+priv fn text_of(piece: std.json.Value, parts: Map<str, str>) -> str {
+    if piece.as_str() is .Some(text) {
+        return text
+    }
+    let marks: Vec<Mark> = []
+    if piece.get_view("marks") is .Some(list) {
+        for i in 0..list.len() {
+            if list.at_view(i) is .Some(one) && one.at_view(0) is .Some(place) && one.at_view(1) is .Some(text) {
+                marks.push(Mark { before_end: place.as_u64() ?? 0, text: text.as_str() ?? "" })
+            }
+        }
+    }
+    with_marks(parts.lookup(word(piece, "part")) ?? "MISSING", marks)
+}
+
+test "requests share what they have in common and can be read back" {
+    provide { std.sys.MemFs } {
+        let ledger = std.sync.Mutex.new(Ledger {})
+        let folder = folder_of("/d", "c")
+        let bodies = [body_of(["a"]), body_of(["a", "b"]), body_of(["a", "b", "c"]), body_of(["x", "c"])]
+        for i in 0..bodies.len() {
+            assert write_start(folder, asked("s${i}", bodies[i]), ledger) == .None
+        }
+        let back = read_back(folder)
+        for i in 0..bodies.len() {
+            assert back[i] == ("s${i}", bodies[i].clone())
+        }
+        let parts = read_all(gambit.paths.join(folder, PARTS))
+        assert parts.lines().len() == 4
+        // A Gambit started later knows what is there, and begins a new line after one that broke off.
+        add(gambit.paths.join(folder, REQUESTS), "{\"kind\":\"sta") ?? ()
+        let next = std.sync.Mutex.new(Ledger {})
+        assert write_start(folder, asked("s4", bodies[2]), next).is_none()
+        assert write_end(folder, End { span: "s4", ended: 5_000, input: 10, cached: 4, output: 2, cost: 0.5, text: "ok", calls: [("1", "read", "{}")], finish_reason: "stop" }, next).is_none()
+        assert read_all(gambit.paths.join(folder, PARTS)) == parts
+        let again = read_back(folder)
+        assert again.len() == 5 && again[4].1 == bodies[2]
+        let _ = std.sync.Mutex.into_inner(move ledger)
+        let _ = std.sync.Mutex.into_inner(move next)
+    }
+}
+
+test "an address says nothing about who asks" {
+    let pairs: Vec<(str, str)> = [
+        ("https://me:pw@api.test/v1/messages?key=abc#x", "https://api.test/v1/messages"), ("http://localhost:11434/api/chat", "http://localhost:11434/api/chat"),
+        ("https://api.test?key=a@b", "https://api.test"), ("https://a/b@c", "https://a/b@c"), ("odd?x", "odd"),
+    ]
+    for (given, wanted) in pairs {
+        assert bare_url(given) == wanted
+    }
+    assert without("a sk-secret-1 b sk-secret-1", ["", "b", "sk-secret-1"]) == "a ${HIDDEN} b ${HIDDEN}"
+    let line = start_line(asked("s", "{}"), .None, [])
+    assert !line.contains("pw") && !line.contains("abc") && line.contains("\"gen_ai.request.model\":\"claude\"")
+}
+
+/// A disk that is full.
+priv layer std.sys.Fs.Full: std.sys.Fs needs { std.sys.Fs } {
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } { fail std.sys.IoError { path: "disk", kind: .Other { code: 28 } } }
+    ..
+}
+
+test "a full disk is told once, and then the folder is left alone" {
+    provide { std.sys.MemFs, std.sys.Fs.Full } {
+        let ledger = std.sync.Mutex.new(Ledger {})
+        let told = write_start("/d/conversations/c/trace", asked("s", body_of(["a"])), ledger)
+        assert told is .Some(why) && why.contains("not recorded any more")
+        assert write_start("/d/conversations/c/trace", asked("t", body_of(["a"])), ledger).is_none()
+        assert write_end("/d/conversations/c/trace", End { span: "s", ended: 1 }, ledger).is_none()
+        // Another conversation may be on another disk.
+        assert write_start("/e/conversations/c/trace", asked("u", body_of(["a"])), ledger).is_some()
+        let _ = std.sync.Mutex.into_inner(move ledger)
+    }
+}
