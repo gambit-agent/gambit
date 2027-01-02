@@ -402,7 +402,8 @@ struct ClearedCall {
     about: gambit.hooks.Occasion,
     /// Notes of the hooks so far.
     notes: Vec<str>,
-    /// What it may read outside of the folder; see `gambit.tools.read_beyond`.
+    /// Where the file or folder really was that it reads, before anybody was asked, or empty; see
+    /// `gambit.tools.read_place`. What was allowed is about this place, and no other is opened.
     permitted: str = "",
 }
 
@@ -518,7 +519,8 @@ fn clear_call(cfg: AgentConfig, board: Option<Board>, active: Vec<gambit.tools.A
     }
     // Looked up before the question: the answer is about this file.
     let is_picture = gambit.tools.canonical_id(call.function.name) == "viewImage"
-    let permitted = if (is_picture || has_commands(cfg)) && !is_saved_output(cfg, call) { gambit.tools.read_beyond(cfg.workspace, call.function.name, call.function.arguments) ?? "" } else { "" }
+    let (place, is_beyond) = gambit.tools.read_place(cfg.workspace, call.function.name, call.function.arguments)
+    let permitted = if is_beyond && (is_picture || has_commands(cfg)) && !is_saved_output(cfg, call) { place.clone() } else { "" }
     // Nobody has to decide about a file that is not there. Rules come first all the same.
     let is_missing = !permitted.is_empty() && !gambit.files.exists(permitted)
     let leaves = if gambit.tools.changes_beyond(cfg.workspace, call.function.name, call.function.arguments) {
@@ -543,7 +545,7 @@ fn clear_call(cfg: AgentConfig, board: Option<Board>, active: Vec<gambit.tools.A
     if Frontend.stopped() {
         return .Err((plain_result(CANCELLED_RESULT, false), .Cancelled))
     }
-    .Ok(ClearedCall { call, about, notes: before.context.clone(), permitted })
+    .Ok(ClearedCall { call, about, notes: before.context.clone(), permitted: if is_beyond { permitted } else { place } })
 }
 
 /// Whether a call can have brought new files into the project, such as a checkout with `.env` files.
@@ -632,16 +634,24 @@ fn run_call(cfg: AgentConfig, board: Option<Board>, offered: Vec<str>, asked: ga
 /// What a call may show, which searches ask, and others about what is outside of the folder or behind a link.
 fn guard_for(ws: gambit.tools.Workspace, call: gambit.providers.ToolCall, permitted: str) -> gambit.permissions.ReadGuard needs { Frontend, std.sys.Fs } {
     let facts = gambit.tools.call_facts(call.function.name, call.function.arguments)
-    let is_read = facts.tool == "read" && (!permitted.is_empty() || facts.paths.any({ path => gambit.tools.reads_link(ws, path) }))
+    let is_read = facts.tool == "read" && ((!permitted.is_empty() && !gambit.paths.contains(ws.root, permitted)) || facts.paths.any({ path => gambit.tools.reads_link(ws, path) }))
     if !is_read && !gambit.tools.is_search(facts.tool) && facts.tool != "viewImage" && facts.tool != gambit.lsp.TOOL {
         return gambit.permissions.ReadGuard.shut()
     }
     let guard = Frontend.read_guard(facts.tool)
     for path in facts.paths {
         let at = gambit.paths.locate(ws.root, path, ws.folders())
-        guard = guard.asked_about(at.full, at.real)
+        guard = guard.asked_about(at.full, if permitted.is_empty() { at.real } else { permitted })
     }
     guard
+}
+
+/// What becomes of a call to the language server for a file that is another one now. The other tools look themselves.
+fn has_moved(cfg: AgentConfig, call: gambit.providers.ToolCall, permitted: str) -> Option<gambit.tools.ToolResult> needs { std.sys.Fs } {
+    if call.function.name != gambit.lsp.TOOL || permitted.is_empty() || gambit.tools.read_place(cfg.workspace, call.function.name, call.function.arguments).0 == permitted {
+        return .None
+    }
+    .Some(plain_result("Access denied: the file is another one now than the one that was permitted. Make the call again to ask for it.", false))
 }
 
 /// A note about files that a search left out because a rule asks about them.
@@ -757,6 +767,9 @@ fn do_call(cfg: AgentConfig, board: Option<Board>, active: Vec<gambit.tools.Acti
     }
     if gambit.tools.canonical_id(call.function.name) == "viewImage" && !sees_images_for(cfg.keys, model) {
         return gambit.tools.ToolResult { text: "The current model cannot see images, so viewImage is not available.", ok: false }
+    }
+    if has_moved(cfg, call, permitted) is .Some(refused) {
+        return refused.clone()
     }
     if Outside.run(call) is .Some(done) {
         return gambit.tools.ToolResult { text: joined(done.text, [done.note.clone()]), ..done.clone() }

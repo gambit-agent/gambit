@@ -39,7 +39,10 @@ test "what is outside is told from what is free, and opened once it is permitted
         let closed = provide { Drafts.Alone } { execute(FAR, "read", "{\"path\":\"/home/me/notes/b.md\"}", { _, _ => true }, { => false }) }
         assert closed.text == "Access denied: /home/me/notes/b.md is outside of the workspace /w, installed skills and saved memories. No other file tool can read it either."
         for tool in ["write", "edit"] {
-            assert permitted_call(Workspace { permitted: "/home/me/notes/b.md", ..FAR.clone() }, tool, "{\"path\":\"~/notes/b.md\",\"content\":\"x\",\"oldString\":\"n\",\"newString\":\"x\"}", { _, _ => true }, { => false }).text.starts_with("Access denied")
+            // What may be read may not be written.
+            let ws = Workspace { permitted: "/home/me/notes/b.md", ..FAR.clone() }
+            let done = provide { Drafts.Alone } { execute(ws, tool, "{\"path\":\"/home/me/notes/b.md\",\"content\":\"x\",\"oldString\":\"n\",\"newString\":\"x\"}", { _, _ => true }, { => false }) }
+            assert done.text.starts_with("Access denied") && std.sys.Fs.read_text("/home/me/notes/b.md")? == "needle b"
         }
     }
 }
@@ -59,11 +62,13 @@ test "the file that was permitted is the one that is opened" {
             true
         }, { => false }).ok
         assert std.text.join(seen, "\n") == std.text.join(["link/b.md /home/me/notes/b.md", "link/deep/c.md /home/me/notes/deep/c.md"], "\n")
+        // So far each of them opens it.
+        assert execute(Workspace { permitted: "/home/me/notes", ..FAR.clone() }, "grep", "{\"path\":\"link\",\"pattern\":\"needle\"}", { _, _ => true }, { => false }).text.contains("needle b")
         std.sys.Fs.remove("/w/link")?
         std.sys.Fs.symlink("/home/me/private", "/w/link")?
         std.sys.Fs.symlink("/home/me/private/id.pem", "/home/me/private/b.md")?
-        for (tool, path) in [("read", "link/b.md"), ("grep", "link")] {
-            let text = execute(ws, tool, "{\"path\":\"${path}\",\"pattern\":\"needle\"}", { _, _ => true }, { => false }).text
+        for (tool, path, permitted) in [("read", "link/b.md", "/home/me/notes/b.md"), ("grep", "link", "/home/me/notes")] {
+            let text = execute(Workspace { permitted: permitted.clone(), ..ws.clone() }, tool, "{\"path\":\"${path}\",\"pattern\":\"needle\"}", { _, _ => true }, { => false }).text
             assert text.starts_with("Access denied") && text.contains("another file now")
         }
         assert execute(ws, "read", "{\"path\":\"/home/me/notes/b.md\"}", { _, real => real != "/home/me/notes/b.md" }, { => false }).text.contains("permission rule")
@@ -237,5 +242,64 @@ test "of a file that does not say how large it is only the beginning is read" {
             assert execute_plain(FAR, "read", "{\"path\":\"endless-short.txt\"}", { _, _ => true }, { => false }).text == "all of it\n"
             assert free_call("viewImage", "{\"path\":\"endless.txt\"}").text.starts_with("Cannot read image")
         }
+    }
+}
+
+test "a folder that becomes a link while a search runs is left out" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed } {
+        lay_outside()?
+        gambit.files.save("/home/me/notes/more/id.pem", "needle more")?
+        let found = permitted_call(FAR, "grep", "{\"pattern\":\"needle\",\"path\":\"~/notes\"}", { name, _ =>
+            if name.ends_with("c.md") {
+                std.sys.Fs.remove_tree("/home/me/notes/more") ?? ()
+                std.sys.Fs.symlink("/home/me/private", "/home/me/notes/more") ?? ()
+            }
+            true
+        }, { => false }).text
+        assert found == "/home/me/notes/b.md:1:needle b\n/home/me/notes/deep/c.md:1:needle c" && std.sys.Fs.read_text("/home/me/notes/more/id.pem")? == "needle id"
+    }
+}
+
+/// A disk where files with `log` in their name have grown after somebody has looked for the first time.
+layer std.sys.Fs.Growing: std.sys.Fs needs { std.sys.Fs } {
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } { as_before(path, std.sys.Fs.stat(path)?) }
+    fn stat_follow_os(path: std.path.OsPath) -> std.sys.Stat fails { std.sys.IoError } { as_before(path.display_safe(), std.sys.Fs.stat_follow_os(path)?) }
+    ..
+}
+
+fn as_before(path: str, stat: std.sys.Stat) -> std.sys.Stat needs { std.sys.Fs } {
+    if !path.contains("log") || gambit.files.exists("/looked") {
+        return stat
+    }
+    std.sys.Fs.write("/looked", []) ?? ()
+    std.sys.Stat { len: 1, ..stat }
+}
+
+test "files that grow while they are read are not read beyond the limits, and it is said" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed } {
+        lay_outside()?
+        gambit.files.save("/w/log.txt", "needle\n".repeat(MAX_PLAIN / 7 + 1))?
+        gambit.files.save("/home/me/notes/log.txt", "needle\n".repeat(OUTSIDE_FILE_BYTES / 7 + 1))?
+        provide { std.sys.Fs.Growing, Drafts.Alone } {
+            std.sys.Fs.remove("/looked") ?? ()
+            assert execute_plain(FAR, "read", "{\"path\":\"log.txt\"}", { _, _ => true }, { => false }).text == "log.txt is larger than 4 MB. Use grep or bash for it."
+            std.sys.Fs.remove("/looked") ?? ()
+            let found = each_grown()
+            assert found.note.contains("1 file over 50 MB left out") && found.text.contains("b.md:1:needle b") && !found.text.contains("log.txt")
+        }
+    }
+}
+
+priv fn each_grown() -> ToolResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock } { free_call("grep", "{\"pattern\":\"needle\",\"path\":\"~/notes\"}") }
+
+test "a plan that is a link to a file with keys is not written" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, Drafts.Alone } {
+        lay_outside()?
+        std.sys.Fs.make_dir_all("/plans")?
+        std.sys.Fs.symlink("/home/me/.gambit/config.json", "/plans/x.md")?
+        let ws = Workspace { plan: "/plans/x.md", ..FAR.clone() }
+        assert execute(ws, "write", "{\"path\":\"/plans/x.md\",\"content\":\"# Plan\"}", { _, _ => true }, { => false }).text.contains("holds keys") && std.sys.Fs.read_text("/home/me/.gambit/config.json")? == "needle key"
+        std.sys.Fs.remove("/plans/x.md")?
+        assert execute(ws, "write", "{\"path\":\"/plans/x.md\",\"content\":\"# Plan\"}", { _, _ => true }, { => false }).ok
     }
 }

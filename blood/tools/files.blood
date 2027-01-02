@@ -127,12 +127,12 @@ pub fn changes_beyond(ws: Workspace, name: str, arguments: str) -> bool needs { 
 /// question.
 fn changeable(ws: Workspace, path: str) -> Target needs { std.sys.Fs } fails { ToolError } {
     let target = editable(ws, path)?
-    if is_plan(ws, target.path) {
-        return target
-    }
     // What the tools say about a change shows the lines around it.
     if gambit.files.exists(target.path) && KeyFiles.of(ws).hold(target.real) {
         fail ToolError { message: "Access denied: ${target.display} ${HOLDS_KEYS}" }
+    }
+    if is_plan(ws, target.path) {
+        return target
     }
     let real = gambit.paths.display(gambit.paths.locate(ws.root, ".").real, target.real)
     if real.split("/").any({ part => gambit.paths.is_part(part, ".git") }) {
@@ -156,6 +156,9 @@ pub fn readable(ws: Workspace, path: str) -> Target needs { std.sys.Fs } fails {
     if KeyFiles.of(ws).hold(at.real) {
         fail ToolError { message: "Access denied: ${gambit.paths.to_slash(at.full)} ${HOLDS_KEYS}" }
     }
+    if !ws.permitted.is_empty() && at.real != ws.permitted {
+        fail ToolError { message: "Access denied: ${gambit.paths.display(ws.root, at.full)} is another file now than the one that was permitted. Make the call again to ask for it." }
+    }
     if ws.readable.any({ dir => is_inside(dir, at) }) {
         return Target { display: gambit.paths.to_slash(at.full), ..target_of(ws, at) }
     }
@@ -165,9 +168,6 @@ pub fn readable(ws: Workspace, path: str) -> Target needs { std.sys.Fs } fails {
     }
     if ws.permitted.is_empty() {
         fail ToolError { message: "Access denied: ${gambit.paths.to_slash(at.full)} is outside of ${reach_text(ws)}, installed skills and saved memories. No other file tool can read it either." }
-    }
-    if at.real != ws.permitted {
-        fail ToolError { message: "Access denied: ${target.display} is another file now than the one that was permitted. Make the call again to ask for it." }
     }
     Target { path: at.real.clone(), is_outside: true, ..target }
 }
@@ -226,24 +226,28 @@ fn KeyFiles.hold_found(keys: KeyFiles, real: str) -> bool needs { std.sys.Fs } {
 
 fn name_at(path: str) -> str { std.text.lower(std.path.file_name_in(std.path.host_flavor(), path) ?? "") }
 
-/// Where a file or folder really is that a call reads, when that is not free: outside of the workspace and
-/// of all that `readable` allows. Permissions treat that like a change outside of the folder, see
-/// `changes_beyond`. `.None` also for what no permission opens; the tool says so.
-pub fn read_beyond(ws: Workspace, name: str, arguments: str) -> Option<str> needs { std.sys.Fs } {
+/// Where a file or folder really is that a call reads, and whether that is not free: outside of the workspace and
+/// of all that `readable` allows. Permissions treat that like a change outside of the folder, see `changes_beyond`.
+/// Asked before the rules and the user are, because what they say is about this place. Empty for a call that reads
+/// none, and for what no permission opens; the tool says so.
+pub fn read_place(ws: Workspace, name: str, arguments: str) -> (str, bool) needs { std.sys.Fs } {
     let facts = call_facts(name, arguments)
-    if facts.tool != "viewImage" && facts.tool != "read" && !is_search(facts.tool) {
-        return .None
+    let reads = facts.tool == "viewImage" || facts.tool == "read" || facts.tool == "lsp" || is_search(facts.tool)
+    if !reads || facts.paths.is_empty() {
+        return ("", false)
     }
-    for path in facts.paths {
-        if (try readable(Workspace { permitted: "", ..ws.clone() }, path)).is_ok() {
-            continue
-        }
-        let at = (try located(ws, path)).ok() ?? continue
-        if !KeyFiles.of(ws).hold(at.real) {
-            return .Some(at.real)
-        }
+    let path = facts.paths[0].clone()
+    if (try readable(Workspace { permitted: "", ..ws.clone() }, path)) is .Ok(target) {
+        return (target.real.clone(), false)
     }
-    .None
+    let .Ok(at) = try located(ws, path) else { return ("", false) }
+    if facts.tool == "lsp" || KeyFiles.of(ws).hold(at.real) { ("", false) } else { (at.real.clone(), true) }
+}
+
+/// The place of `read_place` when it is not free.
+pub fn read_beyond(ws: Workspace, name: str, arguments: str) -> Option<str> needs { std.sys.Fs } {
+    let (place, is_beyond) = read_place(ws, name, arguments)
+    if is_beyond { .Some(place) } else { .None }
 }
 
 /// Whether a command in the sandbox would not find what is at `real`.
@@ -376,12 +380,18 @@ fn hides_size(target: Target, stat: std.sys.Stat) -> bool { stat.len == 0 || (!(
 /// The beginning of such a file, and whether there is more.
 fn read_start(target: Target) -> (str, bool) needs { std.sys.Fs } fails { ToolError } {
     let data = std.bytes.Bytes.new()
+    let is_file = true
     try {
-        let fd = std.sys.Fs.open(target.real, .Read)?
+        // It can have become a pipe, which would wait for somebody who writes.
+        let fd = std.sys.Fs.open(target.real, .ReadNonBlock)?
         defer std.sys.Fs.close_quiet(move fd)
-        while data.len() <= MAX_UNSIZED && std.sys.Fs.read_at(fd, data.len(), MAX_UNSIZED + 1 - data.len(), mut data)? > 0 {}
+        is_file = std.sys.Fs.stat_fd(fd)?.kind is .File
+        while is_file && data.len() <= MAX_UNSIZED && std.sys.Fs.read_at(fd, data.len(), MAX_UNSIZED + 1 - data.len(), mut data)? > 0 {}
     } catch {
         std.sys.IoError { kind, .. } => fail unread(target, kind)
+    }
+    if !is_file {
+        fail ToolError { message: "Path is not a regular file: ${target.display}" }
     }
     let is_cut = data.len() > MAX_UNSIZED
     let all = data.view_of()

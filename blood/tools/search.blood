@@ -15,6 +15,19 @@ const SYSTEM_FOLDERS: [str; 4] = ["/proc", "/sys", "/dev", "/System/Volumes"]
 /// How much of a file is checked for a zero byte, the sign that it is not text.
 const BINARY_PROBE: u64 = 8_192
 
+/// Whether `top` and all folders from there down to `below` are folders and no links. Somebody can have put one in
+/// the place of a folder since a walk has found it there.
+fn is_folder_way(top: str, below: str) -> bool needs { std.sys.Fs } {
+    let at = top.clone()
+    for part in gambit.paths.to_slash(below).split("/") {
+        at = if part.is_empty() { at } else { gambit.paths.join(at, part) }
+        if !((try std.sys.Fs.stat(at)) is .Ok(stat) && stat.kind is .Dir) {
+            return false
+        }
+    }
+    true
+}
+
 /// Visits the files of `path`, in order, until `visit` answers false. Outside of the workspace it ends after
 /// `limit_ns`, and answers then with a note that not all were visited.
 fn each_file(
@@ -47,6 +60,8 @@ fn each_file(
     let files = walk.Walk.new(options)
     let began = std.perf.now_ns()
     let looked: u64 = 0
+    // The folder outside that the last file was in, and whether that is where it was found.
+    let (folder, is_there) = ("", start.is_outside && is_folder_way(start.real, ""))
     while files.next() is .Some(entry) {
         let now = std.perf.now_ns()
         if now >= looked + LOOK_UP_NS {
@@ -75,6 +90,16 @@ fn each_file(
         }
         // Links are not followed, so none is below the start.
         let real = gambit.paths.join(start.real, rel)
+        if start.is_outside && !rel.is_empty() {
+            let up = std.path.parent_in(std.path.host_flavor(), rel) ?? ""
+            if up != folder {
+                is_there = is_folder_way(start.real, up)
+                folder = up
+            }
+            if !is_there {
+                continue
+            }
+        }
         if keys.hold_found(real) {
             continue
         }
@@ -188,6 +213,8 @@ fn search_files(ws: Workspace, args: GrepArgs, visible: |str, str| -> bool, stop
                     data.push_bytes(found.view_of())
                     true
                 } else {
+                    // It can have grown in between.
+                    large += if (try std.sys.Fs.stat(path)) is .Ok(now) && now.len > OUTSIDE_FILE_BYTES { 1 } else { 0 }
                     false
                 },
                 .Err(_) => false,
