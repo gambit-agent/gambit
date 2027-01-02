@@ -1,0 +1,108 @@
+namespace gambit.agent
+
+/// A model whose window is `known`, or 0. It wants a file of about 2,000 tokens `files` times, and notes how long
+/// requests were and which window they name. In request `at` it writes `settings` into `config.json`.
+layer Model.Unsure(sizes: view std.sync.Mutex<Vec<(u64, u64)>>, known: u64, files: u64, at: u64, settings: str): Model needs { std.sys.Fs } {
+    fn step(request: gambit.providers.ChatRequest, shown: bool) -> gambit.providers.Turn fails { gambit.providers.ChatError } {
+        if !shown {
+            return gambit.providers.Turn { message: gambit.providers.assistant_message(.Some("note"), []), usage: gambit.providers.Usage {}, finish_reason: .None, model: .None, reasoning: "" }
+        }
+        let size = gambit.compaction.count_tokens(request.messages)
+        let window = request.window
+        let step = sizes.with { mut all =>
+            all.push((size, window))
+            all.len()
+        }
+        if step == at {
+            gambit.files.save("/data/config.json", settings) ?? ()
+        }
+        let calls: Vec<gambit.providers.ToolCall> = if step > files { [] } else { [gambit.providers.ToolCall { id: "c${step}", kind: "function", function: gambit.providers.FunctionCall { name: "read", arguments: "{\"path\":\"a.txt\"}" } }] }
+        gambit.providers.Turn { message: gambit.providers.assistant_message(.Some("x"), calls), usage: gambit.providers.Usage {}, finish_reason: .None, model: .None, reasoning: "" }
+    }
+    fn window(id: str) -> u64 { known }
+}
+
+layer Frontend.Noting(notes: view std.sync.Mutex<Vec<str>>): Frontend {
+    fn show(event: Event) {
+        if event is .Notice(text) {
+            notes.with { mut all => all.push(text.clone()) }
+        }
+    }
+    fn authorize(call: gambit.providers.ToolCall, limits: Vec<Vec<gambit.tools.Active>>, advice: gambit.permissions.Advice) -> Verdict { .Allow }
+    fn consult(call: gambit.providers.ToolCall) -> gambit.tools.ToolResult { gambit.tools.ToolResult { text: "", ok: true } }
+    fn read_guard(tool: str) -> gambit.permissions.ReadGuard { gambit.permissions.ReadGuard.open() }
+    fn stopped() -> bool { false }
+}
+
+/// The sizes of the requests of a turn with the window each named, and what the user was told.
+priv fn unsure_turn(cfg: AgentConfig, known: u64, files: u64, at: u64 = 0, settings: str = "") -> (Vec<(u64, u64)>, Vec<str>) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    gambit.files.save("/w/a.txt", "${"word ".repeat(19)}word\n".repeat(80)) ?? ()
+    let (sizes, notes): (std.sync.Mutex<Vec<(u64, u64)>>, std.sync.Mutex<Vec<str>>) = (std.sync.Mutex.new([]), std.sync.Mutex.new([]))
+    let done = provide { Outside.Nothing, Frontend.Noting(notes), Model.Unsure(sizes, known, files, at, settings.clone()) } { run_prompt(cfg, .None, [], "Read all.") }
+    assert done.error.is_none()
+    (std.sync.Mutex.into_inner(move sizes), std.sync.Mutex.into_inner(move notes))
+}
+
+priv fn most_of(sizes: Vec<(u64, u64)>) -> u64 {
+    let most: u64 = 0
+    for (size, _) in sizes {
+        most = std.num.max(most, size)
+    }
+    most
+}
+
+test "the window that was set counts in a turn, whatever the list and the provider say" {
+    for (model, window, known, me) in [("custom:m", 0u64, 0u64, ""), ("custom:m", 200_000u64, 0u64, ""), ("custom:m", 0u64, 1_000_000u64, "a1"), ("custom:m:nitro", 0u64, 0u64, "")] {
+        provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live } {
+            gambit.files.save("/data/config.json", "{\"models\":{\"custom:m\":{\"contextWindow\":40000}}}")?
+            let cfg = AgentConfig { model: model.clone(), data_dir: "/data", window, me: me.clone(), ..steady(0) }
+            let (sizes, notes) = unsure_turn(cfg, known, 40)
+            assert most_of(sizes) > 25_000 && most_of(sizes) < 40_000 && notes.is_empty()
+            assert sizes.all { one => one.1 == 40_000 }
+            // What the model proved counts more when it is less.
+            cfg.keys.narrow_window(model, 30_000, 45_000)
+            assert most_of(unsure_turn(cfg, known, 40).0) < 30_000
+        }
+    }
+}
+
+test "a window that is set while a turn runs counts from its next step on" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live } {
+        let (sizes, _) = unsure_turn(AgentConfig { data_dir: "/data", window: 200_000, ..steady(0) }, 0, 35, 30, "{\"models\":{\"custom:m\":{\"contextWindow\":\"40k\"}}}")
+        assert sizes[29].0 > 50_000 && sizes[30].0 < 40_000 && sizes[30].1 == 40_000
+    }
+}
+
+test "the model that writes summaries and recaps has the window that was set for it" {
+    let sizes: std.sync.Mutex<Vec<(u64, u64)>> = std.sync.Mutex.new([])
+    provide { std.sys.MemFs, Model.Unsure(sizes, 0, 0, 0, "") } {
+        gambit.files.save("/data/config.json", "{\"models\":{\"b\":{\"contextWindow\":40000}}}") ?? ()
+        let cfg = AgentConfig { data_dir: "/data", ..steady(0) }
+        assert cfg.window_for("b") == 40_000 && cfg.window_for("other") == DEFAULT_WINDOW
+    }
+    let _ = std.sync.Mutex.into_inner(move sizes)
+}
+
+test "with Ollama a window counts up to what the model takes" {
+    provide { std.sys.MemFs } {
+        gambit.files.save("/data/config.json", "{\"models\":{\"ollama:m\":{\"contextWindow\":90000}}}")?
+        let cfg = AgentConfig { model: "ollama:m", data_dir: "/data", ..steady(0) }
+        // Only the server knows the most, and is asked.
+        assert cfg.set_window("ollama:m") == 0
+        let listed = AgentConfig { window: 32_768, window_most: 131_072, ..cfg.clone() }
+        assert listed.set_window("ollama:m") == 90_000 && AgentConfig { window: 32_768, window_most: 40_000, ..cfg }.set_window("ollama:m") == 40_000
+        assert listed.reach("ollama:m", 32_768, 40_000).window == 40_000
+    }
+}
+
+test "that a window is assumed is said once, with the line that sets it" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live } {
+        let cfg = AgentConfig { data_dir: "/data", ..steady(0) }
+        // An agent keeps it to itself, and so the user still hears it.
+        assert unsure_turn(AgentConfig { me: "a1", ..cfg.clone() }, 0, 15).1.is_empty()
+        let (_, notes) = unsure_turn(cfg, 0, 15)
+        assert notes.len() == 1 && notes[0].contains("custom:m") && notes[0].contains("128k") && notes[0].contains("\"models\": { \"custom:m\": { \"contextWindow\": 32768 } }")
+        assert unsure_turn(cfg, 0, 15).1.is_empty()
+        assert unsure_turn(AgentConfig { model: "custom:n", ..cfg.clone() }, 200_000, 15).1.is_empty()
+    }
+}
