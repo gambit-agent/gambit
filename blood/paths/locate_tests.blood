@@ -6,6 +6,20 @@ layer std.sys.Fs.WithShortNames: std.sys.Fs needs { std.sys.Fs } {
     ..
 }
 
+/// A disk where following a link ends where `ways` says, as the disk in memory does not know links of Windows.
+layer std.sys.Fs.WithWays(move ways: Vec<(str, str)>): std.sys.Fs needs { std.sys.Fs } {
+    fn stat_follow_os(path: std.path.OsPath) -> std.sys.Stat fails { std.sys.IoError } {
+        let name = path.display_safe()
+        for (link, place) in ways {
+            if name == link || name.starts_with("${link}/") {
+                name = "${place}${name[link.len()..]}"
+            }
+        }
+        std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(name))?
+    }
+    ..
+}
+
 /// Leaves the file `/asked` when somebody looks at a path that holds `never`.
 layer std.sys.Fs.Watched(move never: str): std.sys.Fs needs { std.sys.Fs } {
     fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } {
@@ -66,16 +80,51 @@ test "links are followed part by part" {
         for (target, link) in [("C:/out", "C:/w/link"), ("\\\\?\\C:\\out", "C:/w/junction"), ("../out/deep", "C:/w/near"), ("/out", "C:/w/rooted"), ("link/deep", "C:/w/twice"), ("C:/w/two", "C:/w/one"), ("C:/w/one", "C:/w/two")] {
             std.sys.Fs.symlink(target, link)?
         }
-        for (path, real) in [
-            ("link/deep/b.md", "C:/out/deep/b.md"), ("junction/deep/b.md", "C:/out/deep/b.md"), ("near/b.md", "C:/out/deep/b.md"), ("rooted/deep/b.md", "C:/out/deep/b.md"), ("twice/b.md", "C:/out/deep/b.md"), ("link/../src/a.md", "C:/w/src/a.md"),
-            ("new/c.md", "C:/w/new/c.md"), ("link/new/c.md", "C:/out/new/c.md"), (".", "C:/w"), ("C:/w/src", "C:/w/src"),
-        ] {
-            assert windows("C:/w", path) == (to_slash_in(.Windows, resolve_in(.Windows, "C:/w", path)), real.clone(), "")
+        provide { std.sys.Fs.WithWays([("C:/w/link", "C:/out"), ("C:/w/junction", "C:/out"), ("C:/w/near", "C:/out/deep"), ("C:/w/rooted", "C:/out"), ("C:/w/twice", "C:/out/deep")]) } {
+            for (path, real) in [
+                ("link/deep/b.md", "C:/out/deep/b.md"), ("junction/deep/b.md", "C:/out/deep/b.md"), ("near/b.md", "C:/out/deep/b.md"), ("rooted/deep/b.md", "C:/out/deep/b.md"), ("twice/b.md", "C:/out/deep/b.md"), ("link/../src/a.md", "C:/w/src/a.md"),
+                ("new/c.md", "C:/w/new/c.md"), ("link/new/c.md", "C:/out/new/c.md"), (".", "C:/w"), ("C:/w/src", "C:/w/src"),
+            ] {
+                assert windows("C:/w", path) == (to_slash_in(.Windows, resolve_in(.Windows, "C:/w", path)), real.clone(), "")
+            }
+        }
+        // Windows has the last word, for a new file about the folder it is going to be in.
+        for path in ["link/deep/b.md", "link/deep/new.md", "link/deep"] {
+            assert provide { std.sys.Fs.WithWays([("C:/w/link/deep", "C:/w/src"), ("C:/w/src/b.md", "C:/w/src/a.md")]) } { windows("C:/w", path) }.2 == "leads to another place than its links say"
         }
         assert windows("C:/w", "one/x").2 == "cannot be followed"
         std.sys.Fs.make_dir_all("/w")?
         std.sys.Fs.symlink("/w/again", "/w/again")?
         assert locate_in(.Posix, "/w", "again/x", []).refused == "cannot be followed"
+    }
+}
+
+test "a link of Windows that can be read in two ways is refused" {
+    provide { std.sys.MemFs } {
+        put("C:/out/deep/b.md")?
+        put("C:/w/src/a.md")?
+        std.sys.Fs.symlink("C:/out/deep", "C:/w/link")?
+        let i: u64 = 0
+        for target in ["missing/../away", "missing/a/../../away", "link/../away", "src/../away", "../w/link/../away", "C:/w/link/../away", "C:away", "1:away", "src./a.md", "src /a.md", "src:x/a.md", "a.md::$$DATA"] {
+            i += 1
+            std.sys.Fs.symlink(target, "C:/w/to${i}")?
+            for path in ["to${i}", "to${i}/new.md"] {
+                assert !windows("C:/w", path).2.is_empty()
+            }
+        }
+    }
+}
+
+test "a part that Windows takes for another one is refused" {
+    provide { std.sys.MemFs } {
+        put("C:/w/.ssh/id")?
+        for path in [".ssh./id", ".ssh /id", ".ssh.. ./id", ".ssh:x/id", ".ssh::$$INDEX_ALLOCATION/id", ".ssh/id.", ".ssh/id::$$DATA", "C:/w/.ssh./id", ".../id", "new./a.md", "new/a.md:x"] {
+            assert windows("C:/w", path).2.starts_with("has a part that ends in a dot")
+        }
+        for path in [".ssh/id", "./.ssh/../.ssh/id", ".ssh/", ".", "..", "C:/", ".ssh/a.b c"] {
+            assert windows("C:/w", path).2.is_empty()
+        }
+        assert locate_in(.Posix, "/w", "a./b:c", []).refused.is_empty()
     }
 }
 
@@ -90,7 +139,7 @@ test "short names of Windows are the long ones, and known folders keep the name 
             for path in ["in/SECRET~1.TXT", "./in/secret-notes.txt", "C:/ALONGF~1/w/in/SECRET~1.TXT"] {
                 assert windows(long, path) == ("${long}/in/secret-notes.txt", "${long}/in/secret-notes.txt", "")
             }
-            assert windows("C:/other", "link/SECRET~1.TXT") == ("C:/other/link/secret-notes.txt", "${long}/in/secret-notes.txt", "")
+            assert provide { std.sys.Fs.WithWays([("C:/other/link", "${long}/in")]) } { windows("C:/other", "link/SECRET~1.TXT") } == ("C:/other/link/secret-notes.txt", "${long}/in/secret-notes.txt", "")
             // The workspace was opened by its short name: what is in it is still found in it.
             let root = "C:/ALONGF~1/w"
             for path in ["in/SECRET~1.TXT", "C:/ALONGF~1/w/in/secret-notes.txt"] {
@@ -106,10 +155,13 @@ test "short names of Windows are the long ones, and known folders keep the name 
     }
 }
 
-test "~ is the one in the workspace when there is one, and nothing else is looked at" {
+test "~ is the folder in the workspace when there is one, and nothing else is looked at" {
     provide { std.sys.MemFs } {
         put("/p/~/a.md")?
-        for (root, path, wanted) in [("/p", "~/a.md", "~/a.md"), ("/p", "~/new.md", "~/new.md"), ("/p", "~", "~"), ("/q", "~/a.md", "/home/me/a.md"), ("/p", "~you/a.md", "~you/a.md")] {
+        put("/file/~")?
+        std.sys.Fs.make_dir_all("/broken")?
+        std.sys.Fs.symlink("/gone", "/broken/~")?
+        for (root, path, wanted) in [("/p", "~/a.md", "~/a.md"), ("/p", "~/new.md", "~/new.md"), ("/p", "~", "~"), ("/q", "~/a.md", "/home/me/a.md"), ("/file", "~/a.md", "/home/me/a.md"), ("/broken", "~/a.md", "/home/me/a.md"), ("/p", "~you/a.md", "~you/a.md")] {
             assert meant(root, "/home/me", path) == wanted
         }
     }
