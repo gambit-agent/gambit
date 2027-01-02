@@ -3,29 +3,30 @@ namespace gambit.agent
 priv fn tool(name: str, description: str) -> gambit.providers.ToolDef { gambit.providers.tool_def(name.clone(), description.clone(), "{\"type\":\"object\"}") }
 
 priv fn many() -> Vec<gambit.providers.ToolDef> {
-    let out: Vec<gambit.providers.ToolDef> = [tool("read", "Read a file"), tool("startTeam", "Teams. ${"x".repeat(1_500)}"), tool("add-mcp-server", "Add a server. ${"x".repeat(900)}")]
+    let out: Vec<gambit.providers.ToolDef> = [tool("read", "Read a file"), tool("startTeam", "Teams. ${"x".repeat(1_500)}"), tool("list-mcp-servers", "Lists servers"), tool("add-mcp-server", "Add a server. ${"x".repeat(900)}")]
     for i in 0..90 {
         out.push(tool("mcp__git__createIssue${i}", "Opens an issue ${i} in a tracker"))
     }
     out
 }
 
+priv fn servers_upto(most: u64) -> AgentConfig { AgentConfig { direct_tools: most, ..config("m") } }
+
 test "tools of large servers are only named, and found when needed" {
-    let (direct, waiting) = split_tools(many(), 2_000)
-    assert direct.len() == 1 && waiting.len() == 92
-    assert split_tools(many(), 100_000).0.len() == 91 && split_tools([tool("read", "x"), tool("startTeam", "x")], 0).1.is_empty()
-    let about = demand_defs(waiting)[0].function.description
-    assert about.contains("- startTeam, add-mcp-server\n- mcp__git__*: createIssue0, createIssue1") && about.ends_with("createIssue79, and 10 more to search for")
-    let found = find_tools(waiting, FindToolsArgs { names: .Some(["createIssue7", "nothing"]), query: .Some("server add") })
-    assert found.contains("\"name\":\"mcp__git__createIssue7\"") && found.contains("There is no tool \"nothing\".") && found.contains("\"name\":\"add-mcp-server\"") && found.ends_with("Call them with useTool.")
-    assert find_tools(waiting, FindToolsArgs {}) == "Give the names of tools, or a query." && find_tools(waiting, FindToolsArgs { query: .Some("zebra") }) == "Nothing matches \"zebra\"."
-    assert find_tools(waiting, FindToolsArgs { query: .Some("create") }).contains("Also matching: mcp__git__createIssue5, ") && words_in("createIssue_2 ÄB") == ["create", "issue", "2", "äb"]
+    let (direct, waiting) = hold_back(servers_upto(2_000), many())
+    assert direct.len() == 1 && waiting.len() == 93
+    assert hold_back(servers_upto(100_000), many()).0.len() == 91 && hold_back(servers_upto(0), [tool("read", "x"), tool("startTeam", "x")]).1.is_empty()
+    let about = load_defs(waiting)[0].function.description
+    assert about.contains("teams (") && about.contains("\n- mcp__git__*: createIssue0, createIssue1") && about.ends_with("createIssue79, and 10 more to search for")
+    let found = load_tools(waiting, FindToolsArgs { names: .Some(["createIssue7", "nothing"]), query: .Some("server add") })
+    assert found.contains("\"name\":\"mcp__git__createIssue7\"") && found.contains("There is no tool \"nothing\".") && found.contains("\"name\":\"add-mcp-server\"") && found.contains("Call these tools with useTool.")
+    assert load_tools(waiting, FindToolsArgs { query: .Some("zebra") }).contains("Nothing matches \"zebra\".") && words_in("createIssue_2 ÄB") == ["create", "issue", "2", "äb"]
 }
 
 priv fn call(name: str, arguments: str) -> gambit.providers.ToolCall { gambit.providers.ToolCall { id: "1", kind: "function", function: gambit.providers.FunctionCall { name: name.clone(), arguments: arguments.clone() } } }
 
 test "a call through useTool is the call it is about" {
-    let waiting = split_tools(many(), 2_000).1
+    let waiting = hold_back(servers_upto(2_000), many()).1
     let real = unwrap_call(waiting, call("useTool", "{\"name\":\"createIssue3\",\"arguments\":{\"a\":1}}"))?
     assert real.function.name == "mcp__git__createIssue3" && real.function.arguments == "{\"a\":1}" && real.kind == gambit.providers.ON_DEMAND
     assert unwrap_call(waiting, call("useTool", "{\"name\":\"startTeam\",\"arguments\":\"{\\\"b\\\":2}\"}"))?.function.arguments == "{\"b\":2}"

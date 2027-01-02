@@ -138,7 +138,9 @@ conversation, searches in many files, edits, scripts, images, many agents, a pro
 
 There is one way from the model to a tool, also for scripts, workflows, `useTool` and agents:
 
-`PreToolUse` hooks and plugins, then `allowed-tools` and the limits of the agent, then permission rules (deny, ask,
+First the list of the run: an agent, `--agent` or `--allowed-tools` leaves it only some tools, and a call of any other
+is refused, whatever the model was offered (`blood/agent/given.blood`). No hook, rule or answer of the user lifts that.
+Then `PreToolUse` hooks and plugins, then `allowed-tools` and the limits of the agent, then permission rules (deny, ask,
 allow), then the permission mode. Where these leave the decision to the user, auto-review (`gambit.guardian`) may
 answer first when it is on, and otherwise the user is asked. Then the tool runs, commands in the sandbox
 (`gambit.sandbox`) when that is on. Then `PostToolUse` hooks and plugins, which can replace the result.

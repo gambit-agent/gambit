@@ -14,6 +14,9 @@ pub enum SettingKind {
     Theme,
     /// US dollars.
     Amount,
+    /// A number of tokens or a share of the window, as `gambit.config.read_compact_at` reads it. The first step
+    /// is what holds without a choice.
+    Limit { steps: Vec<str> },
 }
 
 @derive(std.Eq, std.Show)
@@ -49,6 +52,18 @@ const KINDS: [(str, str, str); 4] = [
 /// On or off, with what holds without a choice first.
 fn switched(is_on: bool) -> SettingKind { .OneOf(if is_on { ["on", "off"] } else { ["off", "on"] }) }
 
+/// The usual value comes first, and only once.
+fn limit_steps() -> Vec<str> {
+    let usual = gambit.config.usual_compact_at()
+    let out: Vec<str> = [usual.text()]
+    for step in gambit.config.COMPACT_STEPS {
+        if gambit.config.read_compact_at(step) != .Ok(usual) {
+            out.push(step.clone())
+        }
+    }
+    out
+}
+
 pub fn settings() -> Vec<Setting> {
     let out: Vec<Setting> = [Setting { name: CONVERSATION.clone(), group: "Models", title: "Conversation", about: "The model you talk to. It also leads teams and swarms, because those are led by the conversation.", kind: .Model(true) }]
     for (name, title, about) in KINDS {
@@ -59,6 +74,7 @@ pub fn settings() -> Vec<Setting> {
         Setting { name: "autoReviewModel", group: "Models", title: "Auto-review", about: "Judges risky calls when auto-review is on.", kind: .Model(false) },
         Setting { name: "autoReview", group: "Work", title: "Auto-review", about: "Have a model judge risky calls before you are asked.", kind: switched(false) },
         Setting { name: "keepCacheWarm", group: "Work", title: "Keep Claude's cache", about: "Ask again before Claude forgets what it has cached: while Gambit works, always (also for half an hour after an answer), or never.", kind: .OneOf(["working", "always", "off"]) },
+        Setting { name: "compactAt", group: "Work", title: "Summarize at", about: "When older messages are summarized: from 180k tokens, say, or from a share of the window such as 70%. Earlier costs less, but less is kept word for word.", kind: .Limit(limit_steps()) },
         Setting { name: "spendingLimit", group: "Work", title: "Spending limit", about: "US dollars a conversation may cost before you are asked.", kind: .Amount },
         Setting { name: "nextSteps", group: "Work", title: "Next steps", about: "End answers with what could come next.", kind: switched(true), needs_restart: true },
         Setting { name: "theme", group: "Look", title: "Theme", about: "The colours.", kind: .Theme },
@@ -146,6 +162,12 @@ pub fn SettingRow.text(row: SettingRow) -> str {
     if !row.value.is_empty() {
         // An effort or a host alone.
         let has_no_model = row.setting.kind is .Model(_) && row.choice().model.is_empty()
+        if row.setting.kind is .Limit(_) {
+            return match gambit.config.read_compact_at(row.value) {
+                .Ok(rule) => rule.text(),
+                .Err(_) => "${gambit.config.usual_compact_at().text()}, because ${row.value} cannot be used",
+            }
+        }
         return if has_no_model { "same as the conversation, ${row.value}" } else { row.value.clone() }
     }
     match row.setting.kind {
@@ -153,6 +175,7 @@ pub fn SettingRow.text(row: SettingRow) -> str {
         .Model(_) => if row.setting.name == CONVERSATION { "not chosen" } else { "same as the conversation" },
         .Theme => "dark-blood",
         .Amount => "none",
+        .Limit(_) => gambit.config.usual_compact_at().text(),
     }
 }
 
@@ -280,6 +303,20 @@ pub fn change_setting(ready: Ready, name: str, words: str) -> Result<str, str> n
             }
             gambit.config.write_setting(dir, setting.name, if is_back { .None } else { .Some(std.json.Value.from_f64(amount)) })
         }
+        .Limit(_) => {
+            // The usual value is no choice, so that another one can be usual some day.
+            let is_usual = is_back || value.lower() == "off"
+            let rule = match gambit.config.read_compact_at(if is_usual { "off" } else { value }) {
+                .Ok(rule) => rule,
+                .Err(why) => return .Err(why.clone()),
+            }
+            let new: std.json.Value = match rule {
+                .Tokens(count) => std.json.Value.from_u64(count),
+                // As it was typed, which can be more exact than what is shown.
+                .Share(_) => .Str(value.replace(" ", "")),
+            }
+            gambit.config.write_setting(dir, setting.name, if is_usual { .None } else { .Some(new) })
+        }
     }
     if !is_saved {
         return .Err("Could not save \"${setting.title}\" in config.json.")
@@ -351,9 +388,10 @@ pub fn Ready.take_settings(mut ready: Ready) needs { std.sys.Fs } {
     if !(std.json.Value.parse(text) ?? return).is_object() {
         return
     }
-    let user = gambit.config.parse_user_config(.Some(text))
+    let user = gambit.config.parse_user_config(.Some(text.clone()))
     ready.agent.agent_models = read_agent_models(gambit.config.read_setting(ready.data_dir, "agentModels"))
     ready.agent.compaction_model = gambit.config.clean(user.compactionModel)
+    ready.agent.compact = gambit.config.compact_rules_in(text) ?? gambit.config.CompactRules {}
     ready.agent.traces = ready.trace_now ?? user.trace ?? false
     ready.agent.keep_cache = keep_of(gambit.config.cache_choice(user.keepCacheWarm))
 }
