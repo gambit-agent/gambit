@@ -101,7 +101,7 @@ This is new, and has only been tried with a server made for the tests, not with 
 - `/settings <name> <value>` does the same without the dialog, also with `gambit -p` and in editors: `/settings reviewer anthropic:claude-sonnet-5-6 medium`. `/settings reviewer default` takes it back. `/settings` alone lists all of them there.
 - Or tell Gambit what you want, such as "use Sonnet for reviews from now on". It knows these settings.
 
-They live in `~/.gambit/config.json` (under `GAMBIT_DATA_HOME` when set), and every entry is optional. `agentModels`, `compactionModel`, `keepCacheWarm`, `spendingLimit` and `providers` count from the next message on, also when you change the file by hand, and `autoReview`, `autoReviewModel`, `sidebar`, `showThinking` and `theme` at once with `/settings`. The others count after a restart:
+They live in `~/.gambit/config.json` (under `GAMBIT_DATA_HOME` when set), and every entry is optional. `agentModels`, `compactionModel`, `keepCacheWarm`, `spendingLimit`, `trace` and `providers` count from the next message on, also when you change the file by hand, and `autoReview`, `autoReviewModel`, `notifications`, `sidebar`, `showThinking` and `theme` at once with `/settings`. The others count after a restart:
 
 | Entry | Default | Meaning |
 |---|---|---|
