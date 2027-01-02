@@ -90,7 +90,7 @@ Read when Gambit starts, also from a `.env` file in the folder where it starts. 
 | `GAMBIT_DATA_HOME` | Folder instead of `~/.gambit` |
 | `WORKSPACE_ROOT` | Workspace instead of the current folder |
 | `GAMBIT_MODEL`, `OPENROUTER_MODEL` | Model when none was chosen |
-| `GAMBIT_MAX_DIRECT_MCP_TOKENS` | How large the tools of MCP servers may be before they are only listed by name (2,000) |
+| `GAMBIT_MAX_DIRECT_MCP_TOKENS` | How large the tools of MCP servers may be before they are only listed by name (1,000) |
 | `GAMBIT_LMSTUDIO_CONTEXT_LENGTH` | Window of models in LM Studio |
 | `GAMBIT_OLLAMA_CONTEXT_LENGTH` | Window asked of Ollama (at most 32,768 unless set) |
 | `GAMBIT_IMAGE_PROTOCOL` | Same as `imageProtocol`, and comes before it |

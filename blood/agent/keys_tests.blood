@@ -8,7 +8,7 @@ priv fn knowing(root: str) -> gambit.secrets.Vault { gambit.secrets.Vault.open([
 
 priv fn keyed(root: str) -> AgentConfig { AgentConfig { workspace: gambit.tools.Workspace { root: root.clone(), vault: knowing(root) }, model: "m", session: "s", max_steps: 20 } }
 
-priv fn a_call(id: str, name: str, arguments: str) -> gambit.providers.ToolCall { gambit.providers.ToolCall { id: id.clone(), kind: "function", function: gambit.providers.FunctionCall { name: name.clone(), arguments: arguments.clone() } } }
+priv fn keyed_call(id: str, name: str, arguments: str) -> gambit.providers.ToolCall { gambit.providers.ToolCall { id: id.clone(), kind: "function", function: gambit.providers.FunctionCall { name: name.clone(), arguments: arguments.clone() } } }
 
 priv fn count_up(seen: std.sync.Mutex<Vec<Vec<gambit.providers.Message>>>, messages: Vec<gambit.providers.Message>) -> u64 {
     seen.with { mut all =>
@@ -21,7 +21,7 @@ priv fn count_up(seen: std.sync.Mutex<Vec<Vec<gambit.providers.Message>>>, messa
 layer Model.Plays(calls: view Vec<(str, str)>, seen: view std.sync.Mutex<Vec<Vec<gambit.providers.Message>>>): Model {
     fn step(request: gambit.providers.ChatRequest, shown: bool) -> gambit.providers.Turn fails { gambit.providers.ChatError } {
         let at = count_up(seen, request.messages)
-        let made: Vec<gambit.providers.ToolCall> = if at < calls.len() { [a_call("c${at}", calls[at].0, calls[at].1)] } else { [] }
+        let made: Vec<gambit.providers.ToolCall> = if at < calls.len() { [keyed_call("c${at}", calls[at].0, calls[at].1)] } else { [] }
         let original: Option<gambit.providers.Original> = .Some(gambit.providers.Original { model: "m", items: "[{\"signature\":\"${at}\"}]" })
         gambit.providers.Turn { message: gambit.providers.Message { original, ..gambit.providers.assistant_message(.Some("step ${at}"), made) }, usage: gambit.providers.Usage {}, finish_reason: .None, model: .None, reasoning: "" }
     }
@@ -109,9 +109,9 @@ test "a mark that is typed into a terminal in two pieces is refused" {
         assert with_board({ board =>
             board.add(Task { id: "a", kind: .Command, title: "shell", status: .Running, background: true, session: "s", started_by: "" }, work_command_tty())
             board.state.with { mut state => state.stdin[0].pending = ["export K=[hidden: OPENAI_"] }
-            let call = a_call("1", "writeStdin", text_args([("taskId", "a"), ("text", "API_KEY]\n")]))
+            let call = keyed_call("1", "writeStdin", text_args([("taskId", "a"), ("text", "API_KEY]\n")]))
             assert mark_in_call(keyed("/w"), .Some(board), call) == .Some(MARK)
-            let harmless = a_call("1", "writeStdin", text_args([("taskId", "a"), ("text", "x\n")]))
+            let harmless = keyed_call("1", "writeStdin", text_args([("taskId", "a"), ("text", "x\n")]))
             assert mark_in_call(keyed("/w"), .Some(board), harmless).is_none()
         })
     }
@@ -369,5 +369,32 @@ test "a task with a number that is also a password can be read again" {
         })
         let saved = saved_tasks(root, "s", vault)
         assert saved.len() == 1 && saved[0].task.title == "watch [hidden: DB_PASSWORD]" && saved[0].repeats is .Some(one) && one.since == 1_798_761_600_000
+    }
+}
+
+test "findings and workflows of an older version come back without keys" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("gambit-old-tasks")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.sys.Fs.resolve(dir.path())?
+        let task = Task { id: "w", kind: .Workflow, title: "flow", status: .Completed, background: true, session: "s" }
+        let saved = SavedTask { task, flow: .Some(SavedFlow { script: "log('${KEY}')" }) }
+        gambit.files.save(gambit.paths.join(task_folder(root, "s", "w"), "task.json"), std.json.encode(saved))?
+        assert last_workflow(root, "s", knowing(root)) == .Some("log('${MARK}')") && seen_findings(root, "s", knowing(root)).is_empty()
+    }
+}
+
+test "the model hears what a mark is when there are keys, and a memory with one is no news with every prompt" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/w")?
+        let cfg = AgentConfig { system_prompt: "<gambit_instructions/>", changing: [("memories", "- **shop** (feedback, x.md): use ${KEY}")], ..keyed("/w") }
+        let start = begin_now(cfg, [], true)
+        let bare = begin_now(AgentConfig { workspace: gambit.tools.Workspace { root: "/w" }, ..cfg.clone() }, [], true)
+        assert start.system.contains("`[hidden: NAME]` is a key you cannot see") && !bare.system.contains("[hidden:")
+        // As it was told and saved, with a mark. What is there now says the same.
+        let note = note_between([], start.parts)
+        assert note.contains("use ${MARK}") && !note.contains("0123456789")
+        let told = Start { parts: [], ..start.clone() }
+        assert note_between(without_keys_in(cfg.workspace.vault, known_by(told, [gambit.providers.user_message(note)])), start.parts).is_empty()
     }
 }
