@@ -11,6 +11,7 @@ The skill `gambit-config` has the file formats.
 | Accept-edits | The same, and changes of files, commands that only read, and agents. Other commands ask |
 | Plan | Reading (not `viewImage` where `read` may not look), commands that only read, agents, and writing the plan file. Other commands and changes of files are denied; the rest asks |
 
+- `read`, `grep` and `glob` also reach files outside of the workspace: Auto-accept and Plan open them without asking while commands are free, Normal and Accept-edits ask.
 - At the start: Auto-accept in a trusted folder, otherwise Normal. `gambit -p` starts in Auto-accept, an editor in Normal.
 - `Shift+Tab` goes Auto-accept, Normal, Plan. `/mode <mode>` takes any of them. The mode is not saved.
 - With `-p` nobody can answer, so what would be asked is denied.

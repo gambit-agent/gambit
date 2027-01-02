@@ -177,6 +177,7 @@ test "no way to write a path gets past the rules" {
             assert at_home("write", "{\"path\":\"${path}\",\"content\":\"x\"}", "{\"deny\":[\"Bash\"]}")?.0 == "asked: ${gambit.permissions.LEAVING}"
         }
         // What a hook makes of the arguments is read the same way.
+        gambit.files.save("${home}/.agents/skills/mine/SKILL.md", "x")?
         let .Ok(plugin) = gambit.plugins.read("p", "p.lua", "plugin.on('PreToolUse', 'Read', function(event)\n  if event.tool_input.path ~= '${home}/a.md' then return { block = 'seen as ' .. event.tool_input.path } end\n  return { args = { path = '~/.agents/skills/mine/SKILL.md' } }\nend)") else { assert false; return }
         let hooks = gambit.hooks.Hooks { root: "/w", data_dir: "/d", session: "s1", plugins: [plugin.clone()] }
         for path in spellings("a.md") {
@@ -347,4 +348,32 @@ layer Frontend.Ruled(judge: view gambit.permissions.Judge): Frontend needs { std
     fn consult(call: gambit.providers.ToolCall) -> gambit.tools.ToolResult { gambit.tools.ToolResult { text: "", ok: true } }
     fn read_guard(tool: str) -> gambit.permissions.ReadGuard { judge.read_guard(tool) }
     fn stopped() -> bool { false }
+}
+
+test "nobody is asked about a file outside that is not there, and a rule says no more than before" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", "/home/u"), ("USERPROFILE", "/home/u")])?) } {
+        for mode in [gambit.permissions.Mode.Normal, gambit.permissions.Mode.AutoAccept] {
+            for tool in ["read", "grep", "glob"] {
+                assert read_outcome(tool, mode, "{}", .None, [], "/home/u/notes/gone.md")? == "File not found: /home/u/notes/gone.md"
+                for path in ["/home/u/private/gone.pem", "/home/u/private/id.pem"] {
+                    assert read_outcome(tool, mode, "{\"deny\":[\"Read(~/private/**)\"]}", .None, [], path)?.starts_with("Permission denied for ${tool} by the rule")
+                    assert read_outcome(tool, mode, "{\"ask\":[\"Read(~/private/**)\"]}", .None, [], path)?.starts_with("asked: Read(~/private/**)")
+                }
+            }
+        }
+        // Whoever stays in the folder is not told what is outside.
+        for path in ["/home/u/notes/gone.md", "/home/u/notes/a.md"] {
+            assert read_outcome("read", .AutoAccept, "{}", .Some(["read"]), [], path)? == "runs"
+        }
+    }
+}
+
+test "the language server shows no file with keys" {
+    provide { std.sys.MemFs } {
+        for path in ["/w/servers.json", "/w/other.json"] {
+            gambit.files.save(path, "{}")?
+            let guard = gambit.permissions.ReadGuard.open()
+            assert may_show(guard, "/w", ["/w/servers.json"], "x", path) == (path == "/w/other.json") && !may_show(gambit.permissions.ReadGuard.shut(), "/w", [], "x", path)
+        }
+    }
 }
