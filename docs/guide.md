@@ -14,9 +14,11 @@ gambit --agent <name>        # run the conversation as an agent
 
 ![The list of saved conversations, newest first](images/resume.png)
 
-`gambit -r` and `/resume` show this list. Type to search titles and what was said.
+`gambit -r` and `/resume` show this list. Type to search it. From three letters on, that also finds what you, Gambit and its agents said: conversations in which one message has all the words come below those with a fitting title, with the sentence that was found. Thinking, the output of tools and attached files are not searched.
 
-Other entry points: `gambit acp` serves [ACP](acp.md) over stdio, `gambit install [--install-dir PATH] [--no-modify-path]` copies the running binary into the user bin directory, and `gambit update [latest|VERSION]` updates from GitHub Releases. If you have Gambit from Homebrew or Scoop, it tells you how to [update it there](../INSTALL.md#package-managers).
+![Two conversations in which "whole cents" was said, each with the sentence](images/resume-search.png)
+
+Other entry points: `gambit acp` serves [ACP](acp.md) over stdio, `gambit install [--install-dir PATH] [--no-modify-path]` copies the running binary into the user bin directory, `gambit trace` shows [what was sent to the model](#what-was-sent-to-the-model), and `gambit update [latest|VERSION]` updates from GitHub Releases. If you have Gambit from Homebrew or Scoop, it tells you how to [update it there](../INSTALL.md#package-managers).
 
 ## Commands
 
@@ -141,6 +143,8 @@ A **prompt template** is a Markdown file in `~/.gambit/prompts/` or `.gambit/pro
 - **Pasting.** Long text appears as `[Pasted text #1 +120 lines]` where the cursor is. It moves and deletes as one piece. `Ctrl+Y` shows what is in it.
 - **Files.** A file of the project that you drop on the terminal is mentioned with `@`, an image is attached. See [Images](#images).
 - **Copying.** Drag over text to copy it. Over SSH the terminal puts it on the clipboard of your own computer, if it allows that (OSC 52).
+- **Notifications.** While the window of your terminal is not in front, Gambit calls you when it asks something, and when work of 10 seconds or more is done or has failed. A [loop](#loops) only calls when it fails. The notification names the folder, but no command or question. It needs a terminal that tells whether it is in front. In tmux, set `focus-events on` and use `/settings notifications bell`. `/settings notifications off` ends the calls. When you have a [hook](hooks.md#events) for `Notification`, Gambit leaves to it what it is for.
+- **Status for the terminal.** Terminals that know OSC 7501 can show in a tab or a list of panes whether Gambit is idle, at work, waiting for you, done or stopped with an error. They are told nothing else.
 - **Questions.** When a decision is yours, Gambit asks. Pick an answer, add to it, or write your own.
 
   ![A question with three answers and a preview of the first](images/question.png)
@@ -252,6 +256,10 @@ When a conversation fills 85% of the model's context window, Gambit replaces the
 
 `/settings compactAt 180k`, or a share such as `70%`, summarizes [earlier](configuration.md#settings). That costs less, but less is kept word for word. Set `"compactionModel": "<model-id>"` in `~/.gambit/config.json` to have a cheaper model write the summaries.
 
+When the model still turns a request down as too long, Gambit summarizes and asks again, up to three times in a row. Until you close Gambit, it remembers that this model takes in less. When your own message is too long, its middle is left out, and Gambit says so.
+
+When the summary cannot be written, for example because the provider cannot be reached, the conversation stays as it is. Gambit goes on while there is room. Otherwise the turn ends and says why, and you can send a message later to try again.
+
 ## Costs
 
 ![What the conversation has cost, with requests, tokens and the share from the cache](images/cost.png)
@@ -267,6 +275,25 @@ With OpenRouter, these are the amounts it charged. For Anthropic, OpenAI and Ama
 | `/cost limit off`, `/cost limit off everywhere` | Lift the limit |
 
 At the limit, everything waits before its next request, background agents included, until you raise it or stop. A request that is already on its way is finished, so the final amount can be a little higher. `gambit -p` has nobody to ask and stops; `--max-cost 0.50` limits a single run, and the JSON output has `total_cost_usd`. Refused or incomplete answers count when the provider reports usage.
+
+## What was sent to the model
+
+`gambit trace` makes a page about a conversation and opens it in the browser: each request with its messages, what changed since the one before, what came from the provider's cache, how long it took and what it cost.
+
+![The page of a recorded conversation: its steps on the left, and the prompt of the last one on the right](images/trace.png)
+
+| Command | Shows |
+|---|---|
+| `gambit trace` | The newest conversation of this project |
+| `gambit trace <conversation-id>` | This conversation |
+| `gambit trace --list` | The last 20 conversations of this project, as text with their ids, requests and costs |
+| `gambit trace --project`, `--all` | What all conversations of this project, or of all projects, cost |
+
+- **Recording.** Every conversation can be shown as far as it is saved: messages, calls, results, tokens and costs. The system prompt, the tools and the exact requests are only there when they were recorded. `/settings trace on` records from the next message on, and the status line then shows `recording`. `GAMBIT_TRACE=1` in your environment does it for one run. Of side conversations, only the numbers are recorded.
+- **Options.** `-o FILE` writes the page to another file, and `--no-open` does not open it. `--saved` leaves out what was recorded. Of a very large conversation, the page has only the beginning of the longest texts; `--whole` leaves nothing out.
+- **Look at the page before you pass it on.** It holds the whole conversation, with what was read in files. The [keys that Gambit knows](permissions.md#hidden-keys) are left out, and what looks like a key of a well-known service, but not every secret can be known.
+
+The page is one file that loads nothing and sends nothing. Recordings and pages are kept in the [folder of the conversation](configuration.md#files).
 
 ## Images
 

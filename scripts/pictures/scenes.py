@@ -67,6 +67,7 @@ SCENES = {
     "language-server": dict(size=(139, 34), steps=["Say how old the user is when you greet them\r", "@server noticed", 1], files=TYPESCRIPT),
     "model": dict(size=(139, 36), steps=["/model anthropic/claude-sonnet-5.6\r", "@Anthropic · input", 0.6], crop="panel"),
     "resume": dict(size=(139, 30), before=["Give members a 10% discount", "How do I run a single test?", "Why is shipping free from 50 euros?", "Write a commit message"], steps=["/resume\r", "@discount", 0.6], crop="panel"),
+    "resume-search": dict(size=(139, 30), before=["Give members a 10% discount", "How do I run a single test?", "Why is shipping free from 50 euros?", "Write a commit message"], steps=["/resume\r", "@discount", "whole cents", "@rounded to whole cents", 0.6], crop="panel"),
     "team": dict(size=(139, 30), steps=["/team add billing: one for the API, one for the page, one who tests both\r", "@One report comes", 2]),
     "mention": dict(size=(139, 30), steps=["Is the rounding right in @ca", 1.5], crop=("@ca", "@ca"), above=5, below=1),
     "connect": dict(size=(139, 41), steps=["/connect\r", "@Bedrock", 0.5], crop="panel"),
@@ -90,6 +91,7 @@ for theme in THEMES:
 BY_HAND = {
     "sign-in": "a code that OpenAI has given out",
     "mcp-login": "a page in the browser",
+    "trace": "the page of gambit trace in the browser, for a recorded conversation",
     "update": "a release that is newer than the newest one",
     "review": "agents that look for a problem and check it, which takes several models",
     "demo": "the recording at the top of the README, demo.webp",

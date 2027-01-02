@@ -70,7 +70,8 @@ Done means it works and is tested. Partly says what is missing. Last checked aga
 ### Terminal UI
 
 - [x] Streaming transcript, tool lines, thinking, command menu, prompt history
-- [x] Model and conversation pickers, permission questions with the change shown
+- [x] Notifications when Gambit needs the user and its window is not in front, and its status for the terminal (OSC 7501). New, not in the TypeScript version
+- [x] Model and conversation pickers, with a search in what was said, permission questions with the change shown
 - [x] Esc and Ctrl+C stop a turn or a running command; Shift+Tab changes the mode
 - [x] The original's look: header, message blocks, folded calls, inline changes, dialogs, status line, all 14 themes with `/themes`
 - [x] Welcome screen with the turning chess piece
@@ -94,6 +95,7 @@ Done means it works and is tested. Partly says what is missing. Last checked aga
 - [x] `-p` with `text`, `json` and `stream-json`
 - [x] `-p` waits for background agents and goes on with their results
 - [x] `--image`
+- [x] `gambit trace`: a page with the requests of a conversation, recorded with the setting `trace`. New, not in the TypeScript version
 - [x] `--agent`, in the terminal UI and with `-p`
 - [x] Teams: `startTeam`, `teamTasks`, `messageTeam`, `/team`
 - [x] Loops: `/loop`, `schedule`
@@ -165,7 +167,7 @@ these is a parity item of the TypeScript version.
   `.gambit/prompts` and `.gambit/commands`.
 - `/vim` mode and `/keymap` remapping.
 - Voice: `/voice`, realtime audio, audio attachments.
-- Rollout traces, OpenTelemetry, `/rollout`, `/warnings`, `/feedback`.
+- OpenTelemetry (`gambit trace` shows recorded requests, but hands nothing on), `/rollout`, `/warnings`, `/feedback`.
 - Cosmetics: `/pets` (a Sixel terminal pet), Dot, Daybreak.
 
 ### Models, memory, MCP, plugins

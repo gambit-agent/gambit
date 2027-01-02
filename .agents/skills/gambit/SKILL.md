@@ -20,7 +20,7 @@ Gambit is a coding agent for the terminal, written in Blood and shipped as one p
 
 | Thing | Value |
 |---|---|
-| Start | `gambit` (terminal UI), `gambit -p "<prompt>"`, `gambit acp`, `gambit install`, `gambit update`, `gambit --version` |
+| Start | `gambit` (terminal UI), `gambit -p "<prompt>"`, `gambit acp`, `gambit install`, `gambit update`, `gambit trace`, `gambit --version` |
 | User data | `~/.gambit`, or the folder in `GAMBIT_DATA_HOME` |
 | Settings | `~/.gambit/config.json`; there is none per project |
 | Project files | `.gambit/` (agents, commands, prompts, skills, `plugins/`, `hooks.json`, `permissions.json`), `.agents/skills/`, `.claude/agents/`, `AGENTS.md`, `system.prompt.md` |
@@ -35,7 +35,7 @@ Gambit is a coding agent for the terminal, written in Blood and shipped as one p
 
 | File | Read it for |
 |---|---|
-| `references/cli-and-tui.md` | Flags, `-p`, output formats, updating, providers and models, slash commands, keys, mentions, side conversations, undo, costs, context |
+| `references/cli-and-tui.md` | Flags, `-p`, output formats, updating, providers and models, slash commands, keys, mentions, side conversations, undo, costs, context, notifications, `gambit trace` |
 | `references/tools-and-agents.md` | Tools, scripts, background work, agents, `@agent`, teams, workflows, loops, `/swarm`, `/review`, worktrees |
 | `references/permissions-and-hooks.md` | Permission modes, rules, auto-review, hidden keys, sandbox, trusted folders, hooks |
 | `references/extensibility.md` | Plugins, skills, own commands, templates, memory, MCP servers, project docs |
