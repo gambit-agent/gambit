@@ -12,6 +12,10 @@ pub struct Target {
     pub display: str,
     /// Where it is after following links.
     real: str = "",
+    /// It is only reached because this call was permitted to. Then `path` has no link left either.
+    is_outside: bool = false,
+    /// The path as the call names it, when it is outside.
+    asked: str = "",
 }
 
 /// Where `path` really is, when that is inside `dir`: a link inside the workspace must not lead out
@@ -126,8 +130,17 @@ fn in_linked_skill(ws: Workspace, full: str) -> Option<str> needs { std.sys.Fs }
     if gambit.skills.linked_folders(shelves).any({ folder => gambit.paths.contains(folder, real) }) { .Some(real) } else { .None }
 }
 
-/// Like `editable`, but also allows the folders that may only be read.
+/// Like `editable`, but also allows the folders that may only be read, and the one place outside that was
+/// permitted for this call. A link that leads elsewhere since then does not count.
 pub fn readable(ws: Workspace, path: str) -> Target needs { std.sys.Fs } fails { ToolError } {
+    let target = reachable(ws, path)?
+    if holds_keys(ws, target.real) {
+        fail ToolError { message: "Access denied: ${target.display} holds keys, so no file tool shows it." }
+    }
+    target
+}
+
+fn reachable(ws: Workspace, path: str) -> Target needs { std.sys.Fs } fails { ToolError } {
     let name = gambit.paths.clean(path)
     if name.is_empty() {
         fail ToolError { message: "Parameter \"path\" must be a non-empty string." }
@@ -139,43 +152,70 @@ pub fn readable(ws: Workspace, path: str) -> Target needs { std.sys.Fs } fails {
         }
     }
     editable(ws, path) catch {
-        ToolError { .. } => if in_linked_skill(ws, full) is .Some(real) { Target { display: gambit.paths.to_slash(full), path: full, real } } else { fail ToolError { message: "Access denied: ${gambit.paths.to_slash(full)} is outside of ${reach_text(ws)}, installed skills and saved memories. No other file tool can read it either. Only commands reach further, where the user permits them." } }
-    }
-}
-
-/// Like `readable`, for looking at a picture, which may be anywhere: commands leave screenshots and
-/// plots in folders such as `/tmp`, and a model has no other way to see one. Of what `readable`
-/// refuses, only the file that was permitted: a link that leads elsewhere since then does not count.
-fn viewable(ws: Workspace, path: str) -> Target needs { std.sys.Fs } fails { ToolError } {
-    readable(ws, path) catch {
-        ToolError { message } => {
-            let full = gambit.paths.resolve(ws.root, gambit.paths.clean(path))
+        ToolError { .. } => {
+            if in_linked_skill(ws, full) is .Some(real) {
+                return Target { display: gambit.paths.to_slash(full), path: full, real }
+            }
             let real = std.sys.Fs.resolve(full) ?? full.clone()
-            if ws.picture.is_empty() {
-                fail ToolError { message: message.clone() }
+            if ws.permitted.is_empty() || holds_keys(ws, real) {
+                let why = if holds_keys(ws, real) { "holds keys, so no file tool shows it." } else { "is outside of ${reach_text(ws)}, installed skills and saved memories. No other file tool can read it either." }
+                fail ToolError { message: "Access denied: ${gambit.paths.to_slash(full)} ${why}" }
             }
-            if real != ws.picture {
-                fail ToolError { message: "Access denied: ${gambit.paths.display(ws.root, full)} is another file now than the one that was permitted. Call viewImage again to ask for it." }
+            if real != ws.permitted {
+                fail ToolError { message: "Access denied: ${gambit.paths.display(ws.root, full)} is another file now than the one that was permitted. Make the call again to ask for it." }
             }
-            Target { display: gambit.paths.display(ws.root, full), path: real.clone(), real }
+            Target { display: gambit.paths.display(ws.root, full), path: real.clone(), real, is_outside: true, asked: full }
         }
     }
 }
 
-/// Where the picture really is that a call looks at, when `read` would refuse it. Permissions treat
-/// that like a change outside of the folder, see `changes_beyond`: the picture goes to the provider
-/// of the model.
-pub fn picture_beyond(ws: Workspace, name: str, arguments: str) -> Option<str> needs { std.sys.Fs } {
-    if canonical_id(name) != "viewImage" {
+/// Files with keys, which no file tool shows, wherever the workspace is. By their place on the disk as well,
+/// because one file can have several names.
+fn holds_keys(ws: Workspace, real: str) -> bool needs { std.sys.Fs } {
+    if ws.key_files.any({ file => gambit.paths.same(file, real) }) {
+        return true
+    }
+    if ws.key_files.is_empty() {
+        return false
+    }
+    let id = place_on_disk(real) ?? return false
+    ws.key_files.any { file => place_on_disk(file) == .Some(id) }
+}
+
+fn place_on_disk(path: str) -> Option<std.sys.FileId> needs { std.sys.Fs } { if (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))) is .Ok(stat) { stat.file_id() } else { .None } }
+
+/// Whether rules could miss a file because it goes by another name here: a share or a device of Windows, a
+/// short name that a link leads to, and the second name that a Mac has for its whole disk.
+fn has_other_name(real: str) -> bool {
+    match std.os.target() {
+        .Windows => gambit.paths.to_slash(real).starts_with("//") || gambit.paths.to_slash(real).split("/").any({ part => gambit.paths.is_short_name(part) }),
+        .MacOs => gambit.paths.contains("/System/Volumes", real),
+        _ => false,
+    }
+}
+
+/// Where a file or folder really is that a call reads, when that is not free: outside of the workspace and
+/// of all that `readable` allows. Permissions treat that like a change outside of the folder, see
+/// `changes_beyond`. `.None` also for what no permission opens; the tool says so.
+pub fn read_beyond(ws: Workspace, name: str, arguments: str) -> Option<str> needs { std.sys.Fs } {
+    let facts = call_facts(name, arguments)
+    if facts.tool != "viewImage" && facts.tool != "read" && !is_search(facts.tool) {
         return .None
     }
-    for path in call_facts(name, arguments).paths {
-        if !path.is_empty() && (try readable(ws, path)).is_err() {
-            let full = gambit.paths.resolve(ws.root, path)
-            return .Some(std.sys.Fs.resolve(full) ?? full)
+    for path in facts.paths {
+        if path.is_empty() || (try readable(ws, path)).is_ok() {
+            continue
         }
+        let full = gambit.paths.resolve(ws.root, path)
+        let real = std.sys.Fs.resolve(full) ?? full.clone()
+        return if holds_keys(ws, real) || (facts.tool != "viewImage" && (has_other_name(full) || has_other_name(real))) { .None } else { .Some(real) }
     }
     .None
+}
+
+/// Whether a command in the sandbox would not find what is at `real`.
+pub fn is_hidden_in_sandbox(ws: Workspace, real: str) -> bool {
+    gambit.sandbox.state_of(ws.sandbox) is .Active && std.os.target() is .Linux && ["/proc", "/run", "/dev"].any({ dir => gambit.paths.contains(dir, real) })
 }
 
 /// One page of `rows`, as `(from, to)` positions. Fails when it starts after the last one.
@@ -219,8 +259,9 @@ fn clip_line(line: str) -> str {
     "${line[0..line.floor_char_boundary(MAX_LINE_CHARS)]}${CUT_LINE}"
 }
 
-fn read_path(ws: Workspace, args: ReadArgs) -> str needs { Drafts, std.sys.Fs } fails { ToolError } {
+fn read_path(ws: Workspace, args: ReadArgs, visible: |str, str| -> bool) -> str needs { Drafts, std.sys.Fs } fails { ToolError } {
     let target = readable(ws, args.path)?
+    must_be_visible(target, visible)?
     let stat = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(target.path)) catch {
         std.sys.IoError { .. } => fail ToolError { message: "File not found: ${target.display}" }
     }
@@ -248,6 +289,13 @@ fn read_path(ws: Workspace, args: ReadArgs) -> str needs { Drafts, std.sys.Fs } 
     }
     let body = std.text.join(rows, "\n")
     clip("<path>${target.display}</path>\n<type>file</type>\n<content>\n${body}\n\n${footer}\n</content>", MAX_RESULT_CHARS)
+}
+
+/// Asks the rules once more about a file outside, now that nothing can change where its name leads.
+fn must_be_visible(target: Target, visible: |str, str| -> bool) fails { ToolError } {
+    if target.is_outside && !visible(target.display, target.real) {
+        fail ToolError { message: "Access denied: ${target.display} may not be read by a permission rule." }
+    }
 }
 
 fn unread(target: Target, kind: std.sys.IoKind) -> ToolError { ToolError { message: "${if kind is .NotFound { "File not found" } else { "Cannot read file" }}: ${target.display}" } }

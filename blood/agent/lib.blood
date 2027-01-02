@@ -382,15 +382,19 @@ struct ClearedCall {
     about: gambit.hooks.Occasion,
     /// Notes of the hooks so far.
     notes: Vec<str>,
-    /// The picture outside of the folder that it may show; see `gambit.tools.picture_beyond`.
-    picture: str = "",
+    /// What it may read outside of the folder; see `gambit.tools.read_beyond`.
+    permitted: str = "",
 }
 
-/// Whether this run could reach any file with a command. Only then may its file tools change those
-/// outside of the folder, or show a picture there, without a question: an agent without `bash` was
-/// kept in the folder.
+/// Whether this run has commands at all. An agent without `bash` was kept in the folder: nobody is even
+/// asked whether it may read outside, such as one that looks at a stranger's code.
+fn has_commands(cfg: AgentConfig) -> bool { if cfg.tools is .Some(offered) { offered.contains("bash") } else { true } }
+
+/// Whether this run could reach any file with a command. Only then may its file tools read or change those
+/// outside of the folder without a question.
 fn has_free_commands(cfg: AgentConfig, bounds: Vec<Vec<gambit.tools.Active>>) -> bool needs { std.sys.Fs } {
-    if cfg.tools is .Some(offered) && !offered.contains("bash") {
+    // While the sandbox is missing, every command is refused or asks.
+    if !has_commands(cfg) || gambit.sandbox.state_of(cfg.workspace.sandbox) is .Unavailable {
         return false
     }
     if cfg.judge is .Some(judge) { judge.frees_commands(bounds) } else { false }
@@ -429,16 +433,17 @@ fn clear_call(cfg: AgentConfig, board: Option<Board>, active: Vec<gambit.tools.A
         bounds.push(active.clone())
     }
     // Looked up before the question: the answer is about this file.
-    let picture = gambit.tools.picture_beyond(cfg.workspace, call.function.name, call.function.arguments) ?? ""
+    let is_picture = gambit.tools.canonical_id(call.function.name) == "viewImage"
+    let permitted = if (is_picture || has_commands(cfg)) && !is_saved_output(cfg, call) { gambit.tools.read_beyond(cfg.workspace, call.function.name, call.function.arguments) ?? "" } else { "" }
     let leaves = if gambit.tools.changes_beyond(cfg.workspace, call.function.name, call.function.arguments) {
         gambit.permissions.LEAVING.clone()
-    } else if !picture.is_empty() {
-        gambit.permissions.looking_at(picture)
+    } else if !permitted.is_empty() {
+        if is_picture { gambit.permissions.looking_at(permitted) } else { gambit.permissions.reading_at(permitted) }
     } else {
         ""
     }
     let advice = gambit.permissions.Advice { asks: before.asks, allows: before.allows, reason: before.reason.clone(), leaves }
-    if !advice.leaves.is_empty() && !advice.asks && !has_free_commands(cfg, bounds) {
+    if !advice.leaves.is_empty() && !advice.asks && (!has_free_commands(cfg, bounds) || gambit.tools.is_hidden_in_sandbox(cfg.workspace, permitted)) {
         advice.asks = true
         advice.reason = advice.leaves.clone()
     }
@@ -449,7 +454,7 @@ fn clear_call(cfg: AgentConfig, board: Option<Board>, active: Vec<gambit.tools.A
     if Frontend.stopped() {
         return .Err((plain_result(CANCELLED_RESULT, false), .Cancelled))
     }
-    .Ok(ClearedCall { call, about, notes: before.context.clone(), picture })
+    .Ok(ClearedCall { call, about, notes: before.context.clone(), permitted })
 }
 
 /// Runs the hooks after a call, and adds what they and those before had to say. Also tells whether
@@ -507,7 +512,7 @@ fn run_call(cfg: AgentConfig, board: Option<Board>, offered: Vec<str>, asked: ga
     } else if ready.call.function.name.starts_with(gambit.plugins.TOOL_PREFIX) {
         run_plugin(cfg, board, active, offered, ready.call)
     } else {
-        do_call(cfg, board, active, ready.call, ready.picture, model, messages, upto)
+        do_call(cfg, board, active, ready.call, ready.permitted, model, messages, upto)
     }
     if result.active is .Some(skill) {
         limits.add(skill)
@@ -516,9 +521,14 @@ fn run_call(cfg: AgentConfig, board: Option<Board>, offered: Vec<str>, asked: ga
     (told, status)
 }
 
-/// What a tool may show, which only searches ask.
-fn guard_for(tool: str) -> gambit.permissions.ReadGuard needs { Frontend } {
-    if gambit.tools.is_search(tool) || gambit.tools.canonical_id(tool) == "viewImage" { Frontend.read_guard(gambit.tools.canonical_id(tool)) } else { gambit.permissions.ReadGuard.shut() }
+/// What a tool may show, which searches ask, and others about what is outside of the folder.
+fn guard_for(tool: str, permitted: str) -> gambit.permissions.ReadGuard needs { Frontend } {
+    let name = gambit.tools.canonical_id(tool)
+    if permitted.is_empty() && !gambit.tools.is_search(name) && name != "viewImage" {
+        return gambit.permissions.ReadGuard.shut()
+    }
+    let guard = Frontend.read_guard(name)
+    if permitted.is_empty() { guard } else { guard.asked_about(permitted) }
 }
 
 /// Whether the catalogue says `model` cannot see images. Without a data directory there is no
@@ -603,7 +613,7 @@ fn is_about_pictures(answer: Result<gambit.providers.Turn, gambit.providers.Chat
     (status == 400 || status == 404 || status == 415 || status == 422) && !error.is_too_long()
 }
 
-fn do_call(cfg: AgentConfig, board: Option<Board>, active: Vec<gambit.tools.Active>, call: gambit.providers.ToolCall, picture: str, model: str, messages: Vec<gambit.providers.Message>, upto: u64) -> gambit.tools.ToolResult needs {
+fn do_call(cfg: AgentConfig, board: Option<Board>, active: Vec<gambit.tools.Active>, call: gambit.providers.ToolCall, permitted: str, model: str, messages: Vec<gambit.providers.Message>, upto: u64) -> gambit.tools.ToolResult needs {
     Frontend,
     Outside,
     std.sys.Fs,
@@ -626,8 +636,8 @@ fn do_call(cfg: AgentConfig, board: Option<Board>, active: Vec<gambit.tools.Acti
     if saved_read(cfg, call) is .Some(result) {
         return result.clone()
     }
-    let guard = guard_for(call.function.name)
-    let shown: Option<gambit.tools.Workspace> = if picture.is_empty() { .None } else { .Some(gambit.tools.Workspace { picture: picture.clone(), ..cfg.workspace.clone() }) }
+    let guard = guard_for(call.function.name, permitted)
+    let shown: Option<gambit.tools.Workspace> = if permitted.is_empty() { .None } else { .Some(gambit.tools.Workspace { permitted: permitted.clone(), ..cfg.workspace.clone() }) }
     provide { gambit.tools.Drafts.OnBoard(board) } {
         gambit.tools.execute(
             if shown is .Some(ws) { ws } else { cfg.workspace },

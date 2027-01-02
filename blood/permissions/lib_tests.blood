@@ -525,3 +525,23 @@ test "when the sandbox is on but unavailable, commands are refused with the reas
     // Other tools are not about the sandbox.
     assert decide(Mode.AutoAccept, .None, gambit.tools.CallFacts { tool: "read", paths: ["a"], sandbox: gambit.sandbox.State.Unavailable { reason: "no sandbox on this system: test" } }) == Outcome.Allow
 }
+
+test "a search outside leaves out what is forbidden and what a rule asks about" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/w")?
+        std.sys.Fs.make_dir_all("/disk/keys")?
+        std.sys.Fs.make_dir_all("/home/me")?
+        std.sys.Fs.symlink("/disk/keys", "/home/me/keys")?
+        let rules: Vec<Rule> = [Rule { action: .Deny, text: "Read(~/private/**)", source: .Here }, Rule { action: .Deny, text: "Read(~/keys/**)", source: .Here }, Rule { action: .Ask, text: "Read(~/mail/**)", source: .Here }]
+        let guard = ReadGuard.new(Place { root: "/w", home: .Some("/home/me") }, rules, "read")
+        let wide = guard.asked_about("/home/me")
+        for (path, is_free) in [("/home/me/a", true), ("/home/me/private/a", false), ("/disk/keys/a", false), ("/home/me/mail/a", false)] {
+            assert wide.allows(path, path) == is_free
+        }
+        // The question was about this folder.
+        let asked = guard.asked_about("/home/me/mail/2026")
+        assert asked.allows("/home/me/mail/2026/a", "/home/me/mail/2026/a") && !asked.allows("/home/me/private/a", "/home/me/private/a")
+        // In the workspace a search goes on as before.
+        assert guard.allows("/home/me/mail/a", "/home/me/mail/a")
+    }
+}

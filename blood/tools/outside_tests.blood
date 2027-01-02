@@ -1,0 +1,152 @@
+namespace gambit.tools
+
+const FAR: Workspace = Workspace { root: "/w", home: "/home/me", key_files: ["/home/me/.gambit/config.json", "/home/me/.gambit/mcp-oauth.json"] }
+
+/// A project, and around it files of the user.
+priv fn lay_outside() needs { std.sys.Fs } fails { std.sys.IoError } {
+    for (path, text) in [
+        ("/w/a.md", "needle here"), ("/home/me/notes/b.md", "needle b"), ("/home/me/notes/deep/c.md", "needle c"), ("/home/me/private/id.pem", "needle id"),
+        ("/home/me/.gambit/config.json", "needle key"), ("/home/me/.gambit/mcp-oauth.json", "needle token"), ("/home/me/.gambit/hooks.json", "needle hooks"), ("/home/me/other/config.json", "needle other"),
+    ] {
+        gambit.files.save(path, text)?
+    }
+}
+
+/// Runs a call that was permitted, as `clear_call` does.
+priv fn permitted_call(ws: Workspace, name: str, arguments: str, visible: |str, str| -> bool, stopped: || -> bool) -> ToolResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let plain = plain_arguments(ws, name, arguments)
+    provide { Drafts.Alone } { execute(Workspace { permitted: read_beyond(ws, name, plain) ?? "", ..ws.clone() }, name, plain, visible, stopped) }
+}
+
+priv fn free_call(name: str, arguments: str) -> ToolResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock } { permitted_call(FAR, name, arguments, { _, _ => true }, { => false }) }
+
+test "what is outside is told from what is free, and opened once it is permitted" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed } {
+        lay_outside()?
+        for tool in ["read", "glob", "grep"] {
+            assert read_beyond(FAR, tool, "{\"path\":\"/home/me/notes\",\"pattern\":\"x\"}") == .Some("/home/me/notes")
+            assert read_beyond(FAR, tool, "{\"path\":\"a.md\",\"pattern\":\"x\"}").is_none() && read_beyond(Workspace { readable: ["/home/me/notes"], ..FAR.clone() }, tool, "{\"path\":\"/home/me/notes/b.md\",\"pattern\":\"x\"}").is_none()
+        }
+        assert read_beyond(FAR, "grep", "{\"pattern\":\"x\"}").is_none() && read_beyond(FAR, "write", "{\"path\":\"/home/me/x\",\"content\":\"\"}").is_none() && read_beyond(FAR, "bash", "{\"command\":\"ls /\"}").is_none()
+        for path in ["/home/me/notes/b.md", "~/notes/b.md", "../home/me/notes/b.md"] {
+            assert free_call("read", "{\"path\":\"${path}\"}").text.contains("1: needle b")
+        }
+        assert free_call("read", "{\"path\":\"~/notes\"}").text.contains("deep/") && free_call("read", "{\"path\":\"~/gone.md\"}").text == "File not found: /home/me/gone.md"
+        assert free_call("grep", "{\"pattern\":\"needle\",\"path\":\"~/notes\"}").text == "/home/me/notes/b.md:1:needle b\n/home/me/notes/deep/c.md:1:needle c"
+        assert free_call("glob", "{\"pattern\":\"**/*.md\",\"path\":\"~/notes\"}").text == "/home/me/notes/b.md\n/home/me/notes/deep/c.md"
+        assert free_call("grep", "{\"pattern\":\"needle\",\"path\":\"~/notes/b.md\"}").text == "/home/me/notes/b.md:1:needle b"
+        // Not permitted, nor for writing.
+        let closed = provide { Drafts.Alone } { execute(FAR, "read", "{\"path\":\"/home/me/notes/b.md\"}", { _, _ => true }, { => false }) }
+        assert closed.text == "Access denied: /home/me/notes/b.md is outside of the workspace /w, installed skills and saved memories. No other file tool can read it either."
+        for tool in ["write", "edit"] {
+            assert permitted_call(Workspace { permitted: "/home/me/notes/b.md", ..FAR.clone() }, tool, "{\"path\":\"~/notes/b.md\",\"content\":\"x\",\"oldString\":\"n\",\"newString\":\"x\"}", { _, _ => true }, { => false }).text.starts_with("Access denied")
+        }
+    }
+}
+
+test "the file that was permitted is the one that is opened" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, Drafts.Alone } {
+        lay_outside()?
+        std.sys.Fs.symlink("/home/me/notes", "/w/link")?
+        let ws = Workspace { permitted: read_beyond(FAR, "read", "{\"path\":\"link/b.md\"}") ?? "", ..FAR.clone() }
+        assert ws.permitted == "/home/me/notes/b.md"
+        assert execute(ws, "read", "{\"path\":\"link/b.md\"}", { _, _ => true }, { => false }).text.contains("needle b")
+        assert permitted_call(FAR, "grep", "{\"pattern\":\"needle\",\"path\":\"link\"}", { _, _ => true }, { => false }).text == "link/b.md:1:needle b\nlink/deep/c.md:1:needle c"
+        // What a rule says about the name in the call holds for what is found, too.
+        let seen: Vec<str> = []
+        assert permitted_call(FAR, "grep", "{\"pattern\":\"needle\",\"path\":\"link\"}", { name, real =>
+            seen.push("${name} ${gambit.paths.to_slash(real)}")
+            true
+        }, { => false }).ok
+        assert std.text.join(seen, "\n") == std.text.join(["link/b.md /home/me/notes/b.md", "link/deep/c.md /home/me/notes/deep/c.md"], "\n")
+        std.sys.Fs.remove("/w/link")?
+        std.sys.Fs.symlink("/home/me/private", "/w/link")?
+        std.sys.Fs.symlink("/home/me/private/id.pem", "/home/me/private/b.md")?
+        for (tool, path) in [("read", "link/b.md"), ("grep", "link")] {
+            let text = execute(ws, tool, "{\"path\":\"${path}\",\"pattern\":\"needle\"}", { _, _ => true }, { => false }).text
+            assert text.starts_with("Access denied") && text.contains("another file now")
+        }
+        assert execute(ws, "read", "{\"path\":\"/home/me/notes/b.md\"}", { _, real => real != "/home/me/notes/b.md" }, { => false }).text.contains("permission rule")
+    }
+}
+
+test "files with keys are shown by no tool, wherever the workspace is" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed } {
+        lay_outside()?
+        std.sys.Fs.symlink("/home/me/.gambit/config.json", "/w/innocent.txt")?
+        std.sys.Fs.symlink("/home/me/.gambit", "/w/data")?
+        for path in ["~/.gambit/config.json", "/home/me/.gambit/mcp-oauth.json", "~/notes/../.gambit/config.json", "innocent.txt", "data/config.json"] {
+            for tool in ["read", "grep", "viewImage"] {
+                let arguments = "{\"path\":\"${path}\",\"pattern\":\"needle\"}"
+                assert read_beyond(FAR, tool, plain_arguments(FAR, tool, arguments)).is_none()
+                let said = free_call(tool, arguments).text
+                assert said.contains("holds keys") && !said.contains("needle")
+            }
+        }
+        // Found by no search either, but others of their name and beside them are.
+        for (ws, path) in [(FAR.clone(), "~/.gambit"), (FAR.clone(), "data"), (Workspace { root: "/home/me/.gambit", ..FAR.clone() }, ".")] {
+            let found = permitted_call(ws, "grep", "{\"pattern\":\"needle\",\"path\":\"${path}\"}", { _, _ => true }, { => false }).text
+            assert found.contains("hooks.json:1:needle hooks") && !found.contains("needle key") && !found.contains("needle token")
+            assert !permitted_call(ws, "glob", "{\"pattern\":\"*.json\",\"path\":\"${path}\"}", { _, _ => true }, { => false }).text.contains("config.json")
+        }
+        assert free_call("grep", "{\"pattern\":\"needle\",\"path\":\"~/other\"}").text.contains("needle other")
+        assert !permitted_call(Workspace { root: "/home/me/.gambit", ..FAR.clone() }, "read", "{\"path\":\"config.json\"}", { _, _ => true }, { => false }).ok
+    }
+}
+
+test "a search ends when it is stopped, and outside also when it takes long" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed } {
+        lay_outside()?
+        for path in [".", "~/notes"] {
+            for tool in ["grep", "glob"] {
+                let ended = permitted_call(FAR, tool, "{\"pattern\":\"needle\",\"path\":\"${path}\"}", { _, _ => true }, { => true })
+                assert !ended.ok && ended.text == "The search was stopped."
+            }
+        }
+        for (path, note) in [("/w", ""), ("/home/me/notes", "(Stopped after 0 seconds, before all files were looked at. Use a narrower path.)")] {
+            let ws = Workspace { permitted: if path == "/w" { "" } else { path.clone() }, ..FAR.clone() }
+            let count: u64 = 0
+            assert each_file(ws, .Some(path.clone()), .None, { _, _ => true }, { => false }, 0, { _, _, _ =>
+                count += 1
+                true
+            })? == note && count == if path == "/w" { 1 } else { 0 }
+        }
+        assert with_note(NO_MATCHES, "(x)") == "${NO_MATCHES}\n(x)" && with_note("a", "") == "a"
+    }
+}
+
+test "very large files outside are left out of a search, and it says so" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed } {
+        lay_outside()?
+        std.sys.Fs.write("/home/me/notes/disk.img", Vec.filled<u8>(OUTSIDE_FILE_BYTES + 1, 'n'))?
+        let found = free_call("grep", "{\"pattern\":\"needle\",\"path\":\"~/notes\"}").text
+        assert found.contains("needle c") && found.ends_with("\n(1 file over 50 MB left out.)")
+    }
+}
+
+test "names that rules do not know are not followed" {
+    if !(std.os.target() is .Windows) {
+        return
+    }
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed } {
+        for path in ["//server/share/a.md", "//?/C:/Users/me/a.md", "//./C:/Users/me/a.md", "\\\\\\\\localhost\\\\C$$\\\\a.md"] {
+            assert read_beyond(FAR, "read", "{\"path\":\"${path}\"}").is_none() && !free_call("read", "{\"path\":\"${path}\"}").ok
+        }
+    }
+}
+
+test "where the system describes itself is not searched" {
+    if std.os.target() is .Windows {
+        return
+    }
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed } {
+        lay_outside()?
+        gambit.files.save("/proc/kmsg", "needle p")?
+        gambit.files.save("/srv/proc/x", "needle s")?
+        assert free_call("grep", "{\"pattern\":\"needle\",\"path\":\"/proc\"}").text.contains("searches do not look at /proc")
+        let whole = free_call("grep", "{\"pattern\":\"needle\",\"path\":\"/\"}").text
+        assert whole.contains("/srv/proc/x:1:needle s") && !whole.contains("kmsg") && free_call("read", "{\"path\":\"/proc/kmsg\"}").ok
+        let sandboxed = Workspace { sandbox: .Some(gambit.sandbox.Gate { settings: gambit.sandbox.Settings {}, availability: gambit.sandbox.Availability { backend: .Some(.Bwrap), reason: "" } }), ..FAR.clone() }
+        assert is_hidden_in_sandbox(sandboxed, "/proc/1/environ") == (std.os.target() is .Linux) && !is_hidden_in_sandbox(sandboxed, "/home/me/a") && !is_hidden_in_sandbox(FAR, "/proc/1/environ")
+    }
+}

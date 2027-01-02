@@ -182,3 +182,85 @@ test "no way to write a path gets past the rules" {
         }
     }
 }
+
+/// What becomes of reading `path` from `/repo/app`.
+priv fn read_outcome(tool: str, mode: gambit.permissions.Mode, rules: str, tools: Option<Vec<str>>, active: Vec<gambit.tools.Active>, path: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
+    gambit.files.save("/home/u/notes/a.md", "x")?
+    gambit.files.save("/home/u/private/id.pem", "x")?
+    outcome_of(tool, mode, rules, tools, active, path)?
+}
+
+test "reading outside of the folder runs in Auto and Plan, and asks in the other modes" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", "/home/u"), ("USERPROFILE", "/home/u")])?) } {
+        let far = "/home/u/notes"
+        let asked = "asked: ${gambit.permissions.reading_at(far)}"
+        for tool in ["read", "grep", "glob"] {
+            for (mode, wanted) in [(gambit.permissions.Mode.AutoAccept, "runs"), (gambit.permissions.Mode.Plan, "runs"), (gambit.permissions.Mode.Normal, asked.clone()), (gambit.permissions.Mode.AcceptEdits, asked.clone())] {
+                assert read_outcome(tool, mode, "{}", .None, [], far)? == wanted && read_outcome(tool, mode, "{}", .None, [], "a.txt")? == "runs"
+                // The rest of a trusted repository is free.
+                assert read_outcome(tool, mode, "{}", .None, [], FAR)? == "runs"
+            }
+            // A rule that allows reading is about the folder, as for images and edits.
+            assert read_outcome(tool, .Normal, "{\"allow\":[\"Read\",\"Grep\",\"Glob\"]}", .None, [], far)? == asked
+            // Where commands are not free, Auto and Plan ask as well.
+            let limited = gambit.tools.Active { source: "--allowed-tools", allowed: ["Read", "Grep", "Glob", "Bash(pwd)"] }
+            for mode in [gambit.permissions.Mode.AutoAccept, gambit.permissions.Mode.Plan] {
+                assert read_outcome(tool, mode, "{}", .None, [limited], far)? == asked && read_outcome(tool, mode, "{\"deny\":[\"Bash\"]}", .None, [], far)? == asked
+            }
+        }
+    }
+}
+
+test "rules hold outside in every mode" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", "/home/u"), ("USERPROFILE", "/home/u")])?) } {
+        gambit.files.save("/disk/secret/id.pem", "x")?
+        std.sys.Fs.make_dir_all("/home/u")?
+        std.sys.Fs.symlink("/disk/secret", "/home/u/keys")?
+        std.sys.Fs.symlink("/home/u/private", "/home/u/door")?
+        for mode in [gambit.permissions.Mode.AutoAccept, gambit.permissions.Mode.Normal, gambit.permissions.Mode.AcceptEdits, gambit.permissions.Mode.Plan] {
+            for (rule, path) in [
+                ("Read(~/private/**)", "/home/u/private/id.pem"), ("Read(~/private/**)", "../../home/u/private/id.pem"), ("Read(*.pem)", "/home/u/private/id.pem"), ("Read(~/private)", "/home/u/private"),
+                // Through a link, and by the name a link in the rule stands for.
+                ("Read(~/private/**)", "/home/u/door/id.pem"), ("Read(~/keys/**)", "/disk/secret/id.pem"), ("Read(~/keys/*.pem)", "/disk/secret/id.pem"), ("Read(~/keys/id.pem)", "/disk/secret/id.pem"),
+            ] {
+                assert read_outcome("read", mode, "{\"deny\":[\"${rule}\"]}", .None, [], path)?.starts_with("Permission denied for read by the rule \"${rule}\"")
+                assert read_outcome("read", mode, "{\"ask\":[\"${rule}\"]}", .None, [], path)?.starts_with("asked: ${rule}")
+            }
+        }
+    }
+}
+
+test "an agent without commands is not asked about what is outside, and a missing sandbox frees nothing" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", "/home/u")])?) } {
+        gambit.files.save("/home/u/a.md", "x")?
+        std.sys.Fs.make_dir_all("/w")?
+        let judge = gambit.permissions.Judge.new("/data", "/w")
+        let base = AgentConfig { judge: .Some(judge.clone()), ..config("m") }
+        let missing = gambit.sandbox.Gate { settings: gambit.sandbox.Settings {}, availability: gambit.sandbox.Availability { backend: .None, reason: "none here" } }
+        let call = gambit.providers.ToolCall { id: "1", kind: "function", function: gambit.providers.FunctionCall { name: "read", arguments: "{\"path\":\"/home/u/a.md\"}" } }
+        for (cfg, permitted) in [
+            (base.clone(), "/home/u/a.md"), (AgentConfig { tools: .Some(["read", "bash"]), ..base.clone() }, "/home/u/a.md"),
+            // Such as one that looks at the code of a stranger: the tool refuses, and nobody is asked.
+            (AgentConfig { tools: .Some(["read", "glob", "grep"]), ..base.clone() }, ""),
+        ] {
+            let .Ok(ready) = provide { Frontend.InMode(.AutoAccept, judge) } { clear_call(cfg.clone(), .None, [], call) } else { assert false; return }
+            assert ready.permitted == permitted
+        }
+        let shut = AgentConfig { workspace: gambit.tools.Workspace { sandbox: .Some(missing), ..base.workspace.clone() }, ..base.clone() }
+        let .Err((result, _)) = provide { Frontend.InMode(.AutoAccept, judge) } { clear_call(shut, .None, [], call) } else { assert false; return }
+        assert result.text == "asked: ${gambit.permissions.reading_at("/home/u/a.md")}"
+    }
+}
+
+test "a script reads outside what was permitted" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", "/home/u")])?), Outside.Nothing } {
+        gambit.files.save("/home/u/a.md", "needle")?
+        std.sys.Fs.make_dir_all("/w")?
+        let judge = gambit.permissions.Judge.new("/data", "/w")
+        let call = gambit.providers.ToolCall { id: "1", kind: "function", function: gambit.providers.FunctionCall { name: "read", arguments: "{\"path\":\"/home/u/a.md\"}" } }
+        let cfg = AgentConfig { judge: .Some(judge.clone()), ..config("m") }
+        provide { Frontend.InMode(.AutoAccept, judge) } {
+            assert !run_plain(cfg, .None, call).ok && run_plain(cfg, .None, call, "/home/u/a.md").text == "needle"
+        }
+    }
+}
