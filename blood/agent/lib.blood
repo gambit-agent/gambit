@@ -36,8 +36,10 @@ pub enum Event {
     Said { text: str }
     /// A tool call is about to run. `preamble` is the model's one-line reason, when it gave one.
     ToolStart { call: gambit.providers.ToolCall, preamble: Option<str> }
-    /// The tool returned; `output` is what the model sees, and `pictures` go with it.
-    ToolEnd { call: gambit.providers.ToolCall, preamble: Option<str>, output: str, status: ToolStatus, pictures: Vec<gambit.providers.Picture> = [] }
+    /// The tool returned; `output` is what the model sees, and `pictures` go with it. `step` is the one the
+    /// model called it in, or 0, and `made` the call to the letter as it wrote it: a conversation that is
+    /// opened again has to be sent as it was, or the provider has cached it for nothing.
+    ToolEnd { call: gambit.providers.ToolCall, preamble: Option<str>, output: str, status: ToolStatus, pictures: Vec<gambit.providers.Picture> = [], step: u64 = 0, made: Option<gambit.providers.FunctionCall> = .None }
     /// Older messages are being summarized.
     Compacting,
     /// `summary` now stands for all messages but the last `kept` and the request being worked on.
@@ -1193,8 +1195,14 @@ pub fn run_prompt(
                 // The question goes, and what the user got is what was said last.
                 messages.truncate(messages.len() - 1)
                 said = list.clone()
-            } else if !said.is_empty() {
-                Frontend.show(Event.Text { text: said.clone() })
+            } else {
+                if was_asked {
+                    // It stays in the conversation, so it is saved with it.
+                    Frontend.show(Event.Heard { letter: Letter.Hook { text: MORE.clone() } })
+                }
+                if !said.is_empty() {
+                    Frontend.show(Event.Text { text: said.clone() })
+                }
             }
         }
         if !is_over && !Frontend.stopped() && (!turn.reasoning.trim().is_empty() || turn.message.original.is_some()) {
@@ -1240,7 +1248,7 @@ pub fn run_prompt(
                 gambit.tools.ToolError { message } => {
                     messages.push(gambit.providers.tool_message(call.id.clone(), message.clone()))
                     Frontend.show(Event.ToolStart { call: call.clone(), preamble: preamble.clone() })
-                    Frontend.show(Event.ToolEnd { call: call.clone(), preamble: preamble.clone(), output: message.clone(), status: .Failed })
+                    Frontend.show(Event.ToolEnd { call: call.clone(), preamble: preamble.clone(), output: message.clone(), status: .Failed, step: steps, made: .Some(call.function.clone()) })
                     preamble = .None
                     continue
                 }
@@ -1299,7 +1307,7 @@ pub fn run_prompt(
             let pictures = std.mem.take(mut result.pictures)
             let shown = pictures.clone()
             messages.push(gambit.providers.Message { pictures, ..gambit.providers.tool_message(call.id.clone(), output.clone()) })
-            Frontend.show(Event.ToolEnd { call: real.clone(), preamble: preamble.clone(), output, status, pictures: shown })
+            Frontend.show(Event.ToolEnd { call: real.clone(), preamble: preamble.clone(), output, status, pictures: shown, step: steps, made: .Some(call.function.clone()) })
             // Only the first call of a step has the step's text as its reason.
             preamble = .None
         }
