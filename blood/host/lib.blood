@@ -1,0 +1,43 @@
+/// What the environment says about this computer. Apart from `gambit.paths`, so that whoever only needs paths may not
+/// read the environment: it holds keys.
+namespace gambit.host
+
+const GIT_BASH: str = "usr/bin/bash.exe"
+
+/// The user's home folder, or `.None` when the environment names none. Git Bash can have set it its own way,
+/// and everything that is measured from it has to have one name.
+pub fn home_dir_in(flavor: std.path.PathFlavor) -> Option<str> needs { std.sys.Env } {
+    let home = std.sys.Env.var_non_empty("HOME")
+    match flavor {
+        .Windows => match std.sys.Env.var_non_empty("USERPROFILE") {
+            .Some(profile) => .Some(gambit.paths.plain_in(flavor, "", profile)),
+            .None => if home is .Some(folder) { .Some(gambit.paths.plain_in(flavor, "", folder)) } else { .None },
+        },
+        .Posix => home,
+    }
+}
+
+pub fn home_dir() -> Option<str> needs { std.sys.Env } { home_dir_in(std.path.host_flavor()) }
+
+fn exists(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) ?? false }
+
+/// The `bash` to run commands with. On Windows, a plain `bash` is usually the WSL launcher in
+/// System32, which sees another file system, so prefer the one that comes with Git.
+pub fn bash_program() -> str needs { std.sys.Env, std.sys.Fs } {
+    if !(std.os.target() is .Windows) {
+        return "bash"
+    }
+    for dir in std.path.split_paths(std.sys.Env.var("PATH") ?? "") {
+        if dir.is_empty() || !exists(gambit.paths.join(dir, "git.exe")) {
+            continue
+        }
+        // `Git/cmd/git.exe` and `Git/bin/git.exe` are one folder down, `Git/mingw64/bin` is two.
+        for up in ["..", "../.."] {
+            let candidate = gambit.paths.resolve(gambit.paths.join(dir, up), GIT_BASH)
+            if exists(candidate) {
+                return candidate
+            }
+        }
+    }
+    "bash"
+}

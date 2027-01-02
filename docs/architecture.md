@@ -19,6 +19,7 @@ flowchart TD
   GUARD["gambit.permissions, hooks"]
   MODELS["gambit.providers, accounts"]
   KEYS["gambit.secrets"]
+  PATHS["gambit.paths<br/>where a path leads"]
   SAVED["gambit.session, usage, changes, memory, trace"]
 
   APP --> TUI
@@ -37,6 +38,9 @@ flowchart TD
   TOOLS --> KEYS
   MODELS --> KEYS
   SAVED --> KEYS
+  TOOLS --> PATHS
+  GUARD --> PATHS
+  KEYS --> PATHS
 ```
 
 The three front ends share everything below `gambit.launch`. Each implements the service `Frontend`
@@ -48,7 +52,8 @@ network.
 
 | Package | Job | Built on |
 |---|---|---|
-| `gambit.paths` | Path rules of the host, home, project root, which `bash`. `locate` gives each file its one name, or refuses it, before rules and tools look at it | `std.path` |
+| `gambit.host` | What the environment says: the home folder, and which `bash` | `gambit.paths` |
+| `gambit.paths` | Path rules of the host, project root. Reads no environment. `locate` gives each file its one name, or refuses it, before rules and tools look at it | `std.path` |
 | `gambit.files` | Text files people edit too, with a YAML header | `yaml` |
 | `gambit.config` | `.env`, environment and `~/.gambit` settings | `config` |
 | `gambit.secrets` | Which keys there are, a mark in the place of each in what the model and the disk get, and the key back in files | `regex`, `std.hot` |
