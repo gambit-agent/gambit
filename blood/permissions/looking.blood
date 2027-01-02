@@ -1,11 +1,23 @@
-/// A rule for `Read` in commands. It stops what names the file, wherever that stands: nothing of the command is
-/// understood, its text is cut into pieces and compared. Besides, a few programs that print or copy whole folders are
-/// stopped when such a file is in one, see `folders.blood`. Any other program that reads a folder by itself, or puts
-/// the name together, is not.
+/// A rule for `Read` in commands. It stops two things: what names the file, wherever that stands in the command, and a few
+/// programs that print or copy all of a folder with such a file in it. A program that reads a folder by itself, a name
+/// that is put together and another shell in the command are not seen.
 namespace gambit.permissions
 
-/// The arguments of a longer command are not looked up.
+/// Of a longer command only the text is compared.
 const LONG: u64 = 10_000
+/// Linux opens no longer path, and to follow one takes time.
+const LONGEST_PATH: u64 = 4_096
+/// How long folders are looked through for one command, in nanoseconds. What was not found by then is not stopped.
+const LOOKING_TIME: u64 = 1_000_000_000
+
+/// They print or copy all that is in a folder, with one of these letters or always.
+const WHOLE: [(str, str); 20] = [
+    ("ack", ""), ("ag", ""), ("rg", ""), ("git grep", ""), ("rgrep", ""), ("egrep", "rR"), ("fgrep", "rR"), ("grep", "rR"), ("7z", ""), ("cp", "aRr"), ("diff", ""), ("git diff", ""), ("gzip", "r"), ("mv", ""), ("rsync", ""), ("scp", "r"), ("tar", "cru"), ("zip", "r"), ("7za", ""), ("bsdtar", "cru"),
+]
+/// The first word behind these is what to look for, and without a folder they take the one they run in.
+const SEARCHERS: [str; 8] = ["ack", "ag", "egrep", "fgrep", "git grep", "grep", "rg", "rgrep"]
+/// They print what they are given.
+const READERS: [str; 12] = ["awk", "base64", "cat", "head", "less", "more", "nl", "sed", "strings", "tac", "tail", "xxd"]
 
 /// A rule for `Read` as the text of commands is compared with it.
 struct NameRule {
@@ -13,41 +25,10 @@ struct NameRule {
     /// The path in any folder, and what is in it when it is one.
     itself: walk.Glob,
     inside_it: walk.Glob,
-    /// The last part of the path, and the one before when signs stand for a part of the last: `config/*.json` is
-    /// not about every such file.
-    last: walk.Glob,
-    folder: str,
-    /// The longest part of the last that has no signs, in small letters.
+    /// The last part of the path when it can be no usual word: it has a dot and no signs.
+    last: Option<str>,
+    /// What each file of the rule has in its path, in small letters. Nothing when that cannot be said.
     fixed: str,
-}
-
-fn is_letter(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') }
-
-/// Whether `c` can be in a piece of a command that names a file. Everything else cuts it, and bytes of other
-/// alphabets do not.
-fn names_files(c: u8) -> bool { is_letter(c) || c >= 128 || has_byte("0123456789_-./~+", c) }
-
-/// The longest run of a pattern in which every letter stands for itself.
-fn fixed_part(pattern: str) -> str {
-    let (best, run) = ("", "")
-    let depth: u64 = 0
-    for c in pattern.chars() {
-        if c == '[' || c == '{' {
-            depth += 1
-        }
-        if depth > 0 || c == '*' || c == '?' {
-            run = ""
-        } else {
-            run.push_char(c)
-            if run.len() > best.len() {
-                best = run.clone()
-            }
-        }
-        if (c == ']' || c == '}') && depth > 0 {
-            depth -= 1
-        }
-    }
-    std.text.lower(best)
 }
 
 fn NameRule.new(rule: Rule) -> Option<NameRule> {
@@ -56,132 +37,326 @@ fn NameRule.new(rule: Rule) -> Option<NameRule> {
         return .None
     }
     // Where the path begins makes no difference, nor does what follows the name of a folder.
-    let path: str = gambit.paths.to_slash((limit ?? return .None).trim())
+    let path: str = std.text.lower(gambit.paths.to_slash((limit ?? return .None).trim()))
     if path.len() > 1 && path.byte(1) == ':' {
         path = path[2..].clone()
     }
-    let parts = path.split("/").filter({ part => !part.is_empty() && part != "." && part != "~" && part != "**" }).map { part => part.clone() }
-    while !parts.is_empty() && fixed_part(parts[parts.len() - 1]).is_empty() && !parts[parts.len() - 1].contains("[") && !parts[parts.len() - 1].contains("{") {
+    let parts = path.split("/").filter({ part => !one_of(part, ["", ".", "~", "**"]) }).map { part => part.clone() }
+    while !parts.is_empty() && parts[parts.len() - 1] == "*" {
         let _ = parts.pop() ?? ""
     }
     if parts.is_empty() {
         return .None
     }
-    let last = parts[parts.len() - 1].clone()
-    let name = std.text.join(parts, "/")
-    .Some(NameRule {
-        rule: rule.clone(), itself: parse_glob("**/${name}", true), inside_it: parse_glob("**/${name}/**", true), last: parse_glob(last, true),
-        folder: if parts.len() > 1 && std.text.lower(last) != fixed_part(last) { fixed_part(parts[parts.len() - 2]) } else { "" }, fixed: fixed_part(last),
-    })
+    let (last, name) = (parts[parts.len() - 1].clone(), std.text.join(parts, "/"))
+    let fixed = ""
+    for run in last.replace("?", "*").split("*") {
+        if run.len() > fixed.len() && !last.contains("[") && !last.contains("{") {
+            fixed = run.clone()
+        }
+    }
+    .Some(NameRule { rule: rule.clone(), itself: parse_glob("**/${name}", true), inside_it: parse_glob("**/${name}/**", true), last: if fixed == last && last.contains(".") { .Some(last) } else { .None }, fixed })
 }
 
-/// Whether `text`, in small letters and without quotes, names a file of the rule. `pieces` are those of it.
-fn NameRule.is_in(rule: NameRule, text: str, pieces: Vec<str>) -> bool {
-    if !text.contains(rule.fixed) {
+/// Whether a piece of a command, in small letters, names a file of the rule. A usual word does not.
+fn NameRule.is_named(rule: NameRule, piece: str) -> bool {
+    if !piece.contains(rule.fixed) {
         return false
     }
-    // A name with a space in it, for instance, is never one piece.
-    for i in 0..rule.fixed.len() {
-        if !names_files(rule.fixed.byte(i)) {
-            return true
-        }
-    }
-    pieces.any { piece =>
-        if !piece.contains(rule.fixed) {
-            return false
-        }
-        let name = piece[(if (try piece.rfind("/")) is .Ok(at) { at + 1 } else { 0 })..].clone()
-        rule.itself.matches(piece, .File) || rule.inside_it.matches(piece, .File) || (rule.last.matches(name, .File) && text.contains(rule.folder))
-    }
+    rule.last == .Some(piece.clone()) || (piece.contains("/") || piece.contains(".")) && (rule.itself.matches(piece, .File) || rule.inside_it.matches(piece, .File))
 }
 
-/// A command in small letters without its quotes. A backslash is nothing here and a slash there.
-fn bare_text(command: str) -> str {
-    let text = std.text.lower(command).replace("\\\n", "").replace("'", "").replace("\"", "")
-    if text.contains("\\") { "${text.replace("\\", "")} ${text.replace("\\", "/")}" } else { text }
-}
+/// Whether `c` can be in a piece of a command that names a file. Everything else cuts it, and bytes of other alphabets
+/// do not.
+fn names_files(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c >= 128 || has_byte("_-./~+\\", c) }
 
-/// The pieces of a command that can be names of files, without what leads to `root`.
-fn pieces_of(text: str, root: str) -> Vec<str> {
-    let here = "${std.text.lower(gambit.paths.to_slash(if root.len() > 1 && root.byte(1) == ':' { root[2..].clone() } else { root.clone() }))}/"
-    let out: Vec<str> = []
+/// The pieces of a text that can be names of files, each once, and as they are without the quotes around them.
+fn pieces_of(text: str) -> Vec<str> {
+    let bare = text.replace("\\\n", "").replace("'", "").replace("\"", "")
+    let (out, seen): (Vec<str>, std.Map<str, bool>) = ([], std.Map.new())
     let start: u64 = 0
-    for i in 0..text.len() + 1 {
-        if i < text.len() && names_files(text.byte(i)) {
+    for i in 0..bare.len() + 1 {
+        if i < bare.len() && names_files(bare.byte(i)) {
             continue
         }
         // `.env.` at the end of a sentence, and for Windows, is `.env`.
         let end = i
-        while end > start && has_byte("/.", text.byte(end - 1)) {
+        while end > start && has_byte("/.", bare.byte(end - 1)) {
             end -= 1
         }
-        let piece: str = text[start..end].clone()
+        let piece: str = bare[start..end].clone()
         start = i + 1
-        if (try piece.find(here)) is .Ok(at) {
-            piece = piece[at + here.len()..].clone()
-        }
-        while piece.starts_with("/") {
-            piece = piece[1..].clone()
-        }
-        // `-f.env`
-        if piece.starts_with("-") && piece.len() > 2 && piece.is_char_boundary(2) {
-            out.push(piece[2..].clone())
-        }
-        if !piece.is_empty() {
-            out.push(piece)
+        // Also `-f.env`, and `-.env` in `$${X:-.env}`.
+        for from in 0..(if piece.starts_with("-") { 3u64 } else { 1 }) {
+            let one: str = if from < piece.len() && piece.is_char_boundary(from) { piece[from..].clone() } else { "" }
+            if !one.is_empty() && !seen.contains(one) {
+                seen.insert(one.clone(), true)
+                out.push(one)
+            }
         }
     }
     out
 }
 
+/// A simple command, and the folder it runs in as far as `cd` says.
+struct Step {
+    program: str,
+    args: Vec<str>,
+    base: str,
+}
+
+/// The programs of a command, without `sudo` and the like in front.
+fn steps_of(reading: Reading, place: Place, start: str) -> Vec<Step> needs { std.sys.Fs } {
+    let (out, base): (Vec<Step>, str) = ([], start.clone())
+    for all in simple_commands(reading) {
+        let words = all.map { word => place.filled(base, word) }
+        // Behind those stand their own options and numbers, as in `timeout -k 5 10s`.
+        let at: u64 = 0
+        while at + 1 < words.len() && (is_assignment(words[at]) || one_of(program_name(words[at]), WRAPPERS) || (at > 0 && has_any(words[at][0..words[at].floor_char_boundary(1)], "-0123456789"))) {
+            at += 1
+        }
+        words = words.slice(at, words.len())
+        let (program, args) = (program_name(words[0]), words.slice(1, words.len()))
+        if program == "cd" {
+            let target: str = if args.is_empty() { (place.home ?? ".").clone() } else { args[0].clone() }
+            let to = gambit.paths.locate(base, target)
+            base = if is_folder(to.real) { to.full } else { base }
+            continue
+        }
+        if program == "git" && args.find_index({ arg => arg == "grep" || arg == "--no-index" }) is .Some(at) {
+            program = if args[at] == "grep" { "git grep" } else { "git diff" }
+            args = args.slice(at + 1, args.len())
+        }
+        out.push(Step { program, args, base: base.clone() })
+    }
+    out
+}
+
+/// A word of a command with the two variables that everybody has.
+fn Place.filled(place: Place, base: str, word: str) -> str {
+    let home: str = (place.home ?? "").clone()
+    gambit.paths.plain(home, word.replace("$$PWD", base).replace("$${PWD}", base).replace("$$HOME", home).replace("$${HOME}", home))
+}
+
+/// Whether a program takes all of a folder, when it is called like this.
+fn Step.takes_all(step: Step) -> bool {
+    for (program, letters) in WHOLE {
+        if program == step.program {
+            // `tar czf` has its letters without a dash.
+            return letters.is_empty() || step.args.any({ arg => (arg.starts_with("-") || (arg == step.args[0] && letters == "cru")) && (arg.starts_with("--") == false) && has_any(arg, letters) }) || step.args.any({ arg => one_of(arg, ["--archive", "--create", "--recursive", "--dereference-recursive", "--directories=recurse", "recurse"]) })
+        }
+    }
+    false
+}
+
+fn has_any(text: str, letters: str) -> bool {
+    for i in 0..letters.len() {
+        if has_byte(text, letters.byte(i)) {
+            return true
+        }
+    }
+    false
+}
+
+/// What a step reads or copies, as far as its words say: folders, files, or patterns for them.
+fn Step.targets(step: Step) -> Vec<str> {
+    let out = step.args.filter { arg => !arg.starts_with("-") && !is_number(arg) }
+    if one_of(step.program, SEARCHERS) && !step.args.any({ arg => arg.starts_with("-e") || arg.starts_with("-f") || arg.starts_with("--regexp") }) && !out.is_empty() {
+        out = out.slice(1, out.len())
+    }
+    // The last is where it goes.
+    if one_of(step.program, ["cp", "mv", "rsync", "scp"]) && !step.args.any({ arg => arg.starts_with("-t") || arg.starts_with("--target") }) && !out.is_empty() {
+        out.truncate(out.len() - 1)
+    }
+    out
+}
+
+fn is_folder(path: str) -> bool needs { std.sys.Fs } { if (try std.sys.Fs.stat(path)) is .Ok(found) { found.kind is .Dir } else { false } }
+
+/// What is looked for in folders: files of these rules.
+struct Look {
+    place: Place,
+    guard: ReadGuard,
+    about: Vec<NameRule>,
+    until: u64,
+}
+
+/// Whether a rule is about what a word names, when that is a file that is there.
+fn Look.is_denied(look: Look, base: str, word: str) -> bool needs { std.sys.Fs } {
+    if word.is_empty() || word.len() > LONGEST_PATH {
+        return false
+    }
+    let at = gambit.paths.locate(base, word, look.place.folders())
+    at.refused.is_empty() && !look.guard.allows(at.full, at.real) && gambit.files.exists(at.real) && !is_folder(at.real)
+}
+
+/// A file of the rules below the folder that `target` names, or that its pattern reaches.
+fn Look.find_below(look: Look, step: Step, target: str) -> Option<str> needs { std.sys.Fs } {
+    // Behind a sign of the shell nobody knows, but for who takes the whole.
+    let cut = target[0..target.find("$$") ?? target.len()].clone()
+    let (folder, pattern) = if cut.is_empty() { ("", "") } else { gambit.paths.split_pattern(cut) }
+    let whole = step.takes_all()
+    if (pattern.is_empty() && !whole) || cut.len() > LONGEST_PATH {
+        return .None
+    }
+    let at = gambit.paths.locate(step.base, if folder.is_empty() { "." } else { folder }, look.place.folders())
+    if !at.refused.is_empty() || !is_folder(at.real) {
+        return .None
+    }
+    let parts: Vec<str> = if whole || pattern.is_empty() { [] } else { pattern.split("/").map { part => part.clone() } }
+    // Those skip what is hidden or ignored, until one of many options tells them otherwise.
+    let skips = one_of(step.program, ["ag", "rg"]) && !step.args.any({ arg => arg == "-." || arg.starts_with("--hid") || arg.starts_with("--no-i") || arg.starts_with("--un") || (arg.starts_with("-u") && !arg.starts_with("-t")) || arg == "*" || (arg.starts_with(".") && has_any(arg, "*?[")) || arg.starts_with("-g.") })
+    let passes_links = whole && one_of(step.program, SEARCHERS) && !step.args.any({ arg => arg == "--follow" || (arg.starts_with("-") && !arg.starts_with("--") && has_any(arg, "RL")) })
+    // First what is near, because the time can be over.
+    for depth in [1u64, std.num.max(parts.len(), 1), walk.MAX_DEPTH] {
+        if !parts.is_empty() && depth != parts.len() {
+            continue
+        }
+        let files = walk.Walk.new(walk.Options { hidden: !skips, no_ignore: !skips, sorted: false, max_depth: .Some(depth), ..walk.Options.new([std.path.OsPath.from_str(at.real)]) })
+        while files.next() is .Some(entry) {
+            if std.perf.now_ns() > look.until {
+                return .None
+            }
+            let (path, rel) = (entry.path.to_str() ?? continue, entry.rel.to_str() ?? continue)
+            let is_link = entry.kind is .Symlink
+            if entry.kind is .Dir || (is_link && passes_links) || !is_reached(parts, rel) || !step.lets_in(rel) {
+                continue
+            }
+            let low = std.text.lower(path)
+            if (is_link || look.about.any({ one => low.contains(one.fixed) })) && !look.guard.allows(path, if is_link { gambit.paths.locate(at.real, path).real } else { path.clone() }) && (step.program != "git grep" || step.args.any({ arg => arg.starts_with("--no-i") || arg.starts_with("--un") }) || is_tracked(step.base, path)) {
+                return .Some(path)
+            }
+        }
+    }
+    .None
+}
+
+/// Whether git knows the file at `path`, which is all that `git grep` shows. Its index has each path as it is.
+fn is_tracked(base: str, path: str) -> bool needs { std.sys.Fs } {
+    let root = gambit.paths.project_root(base)
+    // In a worktree `.git` is a file that says where it is.
+    let said = std.sys.Fs.read_text(gambit.paths.join(root, ".git")) ?? ""
+    let folder = gambit.paths.resolve(root, if said.starts_with("gitdir: ") { said["gitdir: ".len()..].trim().clone() } else { ".git" })
+    let index = std.bytes.Bytes.new()
+    if (try std.sys.Fs.read_into(gambit.paths.join(folder, "index"), mut index)).is_err() {
+        return true
+    }
+    std.text.from_utf8_lossy(index).contains("${gambit.paths.display(root, path)}\0")
+}
+
+/// Whether the shell makes `rel` of a pattern, part for part. A name that begins with a dot is only meant by a pattern
+/// that does as well.
+fn is_reached(pattern: Vec<str>, rel: str) -> bool {
+    let parts = rel.split("/")
+    if pattern.is_empty() {
+        return true
+    }
+    if parts.len() != pattern.len() {
+        return false
+    }
+    for i in 0..parts.len() {
+        if !walk.Glob.parse(pattern[i]).matches(parts[i], .File) || (parts[i].starts_with(".") && !pattern[i].starts_with(".")) {
+            return false
+        }
+    }
+    true
+}
+
+/// `grep --include='*.ts'` is exact, as long as nothing says what to leave out. No other option is understood.
+fn Step.lets_in(step: Step, rel: str) -> bool {
+    let wanted = step.args.filter { arg => arg.starts_with("--include=") }
+    if wanted.is_empty() || !one_of(step.program, ["grep", "egrep", "fgrep", "rgrep"]) || step.args.any({ arg => arg.starts_with("--exclude") && !arg.starts_with("--exclude-dir") }) {
+        return true
+    }
+    wanted.any { arg => walk.Glob.parse("**/${arg["--include=".len()..]}").matches(rel, .File) }
+}
+
 /// `said`, which is what the rules say about a command, together with what they say about the files it names.
 fn Judge.heed_files(judge: Judge, rules: Vec<Rule>, call: gambit.tools.CallFacts, said: Option<Ruling>) -> Option<Ruling> needs { std.sys.Fs } {
-    if said is .Some(found) && found.action == Action.Deny {
-        return said.clone()
-    }
     let about: Vec<NameRule> = []
     for rule in rules {
         if NameRule.new(rule) is .Some(one) {
             about.push(one.clone())
         }
     }
-    if about.is_empty() {
+    if about.is_empty() || (said is .Some(found) && found.action == Action.Deny) {
         return said.clone()
     }
+    let from = place(judge)
+    let base = gambit.paths.locate(if from.start.is_empty() { from.root } else { from.start }, if call.folder.is_empty() { "." } else { call.folder }).full
     let is_typed = call.tool == "writeStdin"
+    let text = if is_typed { std.text.join(typed_texts(call), "\n") } else { "${call.folder} ${call.command}" }
+    let pieces = pieces_of(text)
     let reading = read_command(if is_typed || call.command.len() > LONG { "" } else { call.command })
-    let uses = uses_in(call.command, simple_commands(reading))
-    // Also what it gets as its input. Each once: code has the same few words all over.
-    let (words, seen): (Vec<str>, std.Map<str, bool>) = ([], std.Map.new())
-    for piece in reading.pieces {
-        if piece is .Word(word) && !seen.contains(word) {
-            seen.insert(word.clone(), true)
-            words.push(word.clone())
-        }
-    }
-    let text = bare_text("${call.folder} ${if is_typed { std.text.join(typed_texts(call), "\n") } else { call.command.clone() }}")
-    for one in uses {
-        // Who leaves a file out names it as well.
-        for filter in one.filters {
-            let written = std.text.lower(filter.written)
-            if filter.leaves_out && (try text.find(written)) is .Ok(at) {
-                text = "${text[0..at]} ${text[at + written.len()..]}"
-                words.retain { word => word != filter.written && !filter.written.ends_with(" ${word}") }
+    let steps = steps_of(reading, from, base)
+    for i in 1..std.num.max(reading.pieces.len(), 1) {
+        // What a program gets as its input, as if it was given to `cat`.
+        if reading.pieces[i - 1] is .Redirect(op) && op == "<" && reading.pieces[i] is .Word(word) {
+            let places = steps.map { step => step.base.clone() }
+            for at in places {
+                steps.push(Step { program: "cat", args: [from.filled(at, word)], base: at.clone() })
             }
         }
     }
-    let pieces = pieces_of(text, judge.root)
-    let from = place(judge)
-    let base = gambit.paths.locate(if from.start.is_empty() { from.root } else { from.start }, if call.folder.is_empty() { "." } else { call.folder }).full
     for action in [Action.Deny, .Ask] {
+        if (if said is .Some(own) { own.action == Action.Ask } else { false }) && action == Action.Ask {
+            break
+        }
         let own = about.filter { one => one.rule.action == action }
         if own.is_empty() {
             continue
         }
-        let found: Option<Ruling> = if own.find({ one => one.is_in(text, pieces) }) is .Some(one) { .Some(Ruling { action, rule: one.rule.text.clone() }) } else { look_up(from, own, uses, words, base) }
-        if found is .Some(ruling) && (ruling.action == Action.Deny || said.is_none() || (said is .Some(own_said) && own_said.action == Action.Allow)) {
-            return .Some(ruling)
-        }
+        let list = own.map { one => one.rule.clone() }
+        let look = Look { place: place(judge), guard: ReadGuard.new(from, list.map { rule => Rule { action: .Deny, ..rule.clone() } }, "read"), about: own, until: std.perf.now_ns() + LOOKING_TIME }
+        let (stopped, is_for_folder) = look.stops(pieces, steps, base, judge.root) ?? continue
+        let named = evaluate(from, list, gambit.tools.CallFacts { tool: "read", paths: [stopped.clone()] })
+        return .Some(Ruling { action, rule: if named is .Some(found) { found.rule.clone() } else { stopped }, is_for_folder })
     }
     said.clone()
+}
+
+/// What a command may not reach: the rule that one of its pieces is about, or a file. And whether only because a program
+/// takes the folder it is in.
+fn Look.stops(look: Look, pieces: Vec<str>, steps: Vec<Step>, base: str, root: str) -> Option<(str, bool)> needs { std.sys.Fs } {
+    let here = "${std.text.lower(gambit.paths.to_slash(if root.len() > 1 && root.byte(1) == ':' { root[2..].clone() } else { root.clone() }))}/"
+    let bases: Vec<str> = [base.clone()]
+    for step in steps {
+        add_new(mut bases, step.base)
+    }
+    for piece in pieces {
+        // A backslash is nothing, unless with it there is such a file, as on Windows.
+        let plain = std.text.lower(piece.replace("\\", ""))
+        plain = if (try plain.find(here)) is .Ok(at) { plain[at + here.len()..].clone() } else { plain }
+        if look.about.find({ one => one.is_named(plain) }) is .Some(one) {
+            return .Some((one.rule.text.clone(), false))
+        }
+        if steps.is_empty() || !(piece.contains("/") || piece.contains(".") || piece.contains("\\")) {
+            continue
+        }
+        for at in bases {
+            if look.is_denied(at, piece) {
+                return .Some((gambit.paths.locate(at, piece).full, false))
+            }
+        }
+    }
+    for step in steps {
+        let (whole, targets) = (step.takes_all(), step.targets())
+        if !one_of(step.program, READERS) && !WHOLE.to_vec().any({ known => known.0 == step.program }) {
+            continue
+        }
+        for target in targets {
+            if look.is_denied(step.base, target) {
+                return .Some((gambit.paths.locate(step.base, target).full, false))
+            }
+        }
+        if whole && one_of(step.program, SEARCHERS) && !targets.any({ target => target.contains("$$") || !gambit.paths.split_pattern(target).1.is_empty() || gambit.files.exists(gambit.paths.locate(step.base, target).real) || is_folder(gambit.paths.locate(step.base, target).real) }) {
+            targets.push(".")
+        }
+        for target in targets {
+            if look.find_below(step, target) is .Some(file) {
+                return .Some((file, true))
+            }
+        }
+    }
+    .None
 }
