@@ -98,12 +98,14 @@ pub fn read_compact_at(text: str) -> Result<CompactAt, str> {
     .Ok(.Tokens { count: tokens })
 }
 
-/// What `config.json` says for all models and for single ones, and what in it cannot be used.
+/// What `config.json` says about summaries and windows, for all models and for single ones, and what in it cannot be used.
 @derive(std.Eq, std.Show)
 pub struct CompactRules {
     pub all: Option<CompactAt> = .None,
     /// By the id that `/model` shows.
     pub models: Vec<(str, CompactAt)> = [],
+    /// See `CompactRules.window`.
+    pub windows: Vec<(str, u64)> = [],
     pub problems: Vec<str> = [],
 }
 
@@ -126,7 +128,7 @@ fn read_rule(value: std.json.Value, place: str, mut problems: Vec<str>) -> Optio
     }
 }
 
-/// Reads the rules from the text of `config.json`: `compactAt`, and `compactAt` in the entries of `models`. What
+/// Reads the rules from the text of `config.json`: `compactAt`, and `compactAt` and `contextWindow` in the entries of `models`. What
 /// is wrong there is noted and costs nothing else. `.None` when the text is no settings.
 pub fn compact_rules_in(text: str) -> Option<CompactRules> {
     let settings = std.json.Value.parse(text) ?? return .None
@@ -142,6 +144,9 @@ pub fn compact_rules_in(text: str) -> Option<CompactRules> {
             if values.get(i).get_view("compactAt") is .Some(value) && read_rule(value, "`models.${keys.get(i)}.compactAt`", mut rules.problems) is .Some(rule) {
                 rules.models.push((keys.get(i).clone(), rule))
             }
+            if values.get(i).get_view("contextWindow") is .Some(value) && read_window(value, "`models.${keys.get(i)}.contextWindow`", mut rules.problems) is .Some(size) {
+                rules.windows.push((keys.get(i).clone(), size))
+            }
         }
     }
     .Some(rules)
@@ -153,10 +158,13 @@ pub fn compact_rules(gambit_dir: str) -> Option<CompactRules> needs { std.sys.Fs
 /// What counts for a model.
 pub fn CompactRules.of(rules: CompactRules, model: str) -> CompactAt { rules.own(model) ?? (rules.all ?? usual_compact_at()) }
 
+/// Whether an entry of `models` is for `model`, which can have the wish for the fastest host at its end.
+fn is_for(id: str, model: str) -> bool { id == model || (model.strip_suffix(":nitro") ?? model) == id }
+
 /// What was set for this model alone.
 pub fn CompactRules.own(rules: CompactRules, model: str) -> Option<CompactAt> {
     for (id, rule) in rules.models {
-        if id == model {
+        if is_for(id, model) {
             return .Some(rule)
         }
     }
@@ -170,7 +178,8 @@ pub fn CompactRules.explain(rules: CompactRules, model: str, window: u64) -> str
     let share = if rule is .Share(_) { "${rule.text()} of the window" } else { rule.text() }
     let source = if rules.own(model).is_some() { "`models.${model}.compactAt` in config.json" } else if rules.all.is_some() { "`compactAt` in config.json" } else { "the usual value" }
     let wanted = rule.wanted(window)
-    let bound = if wanted > limit { ", which is more than fits into this window with an answer" } else if wanted < limit { ", which is raised because less would mean summarizing all the time" } else { "" }
+    // In a small window the usual share and the most that fits are the same, but for the rounding.
+    let bound = if wanted > limit { ", which is more than fits into this window with an answer" } else if wanted + 1 < limit { ", which is raised because less would mean summarizing all the time" } else { "" }
     let wrong = rules.problems.map { problem => " ${problem}" }
     "Older messages are summarized from ${short_tokens(limit)} tokens on: ${share} (${source})${bound}.${std.text.join(wrong, "")}"
 }

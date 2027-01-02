@@ -1,0 +1,24 @@
+namespace gambit.config
+
+test "a window can be set for a model, and a wrong one is told and costs nothing else" {
+    let text = "{\"compactAt\":\"70%\",\"models\":{\"custom:a\":{\"contextWindow\":32768,\"compactAt\":\"60%\"},\"custom:b\":{\"contextWindow\":\"32k\"},\"c\":{\"contextWindow\":\"1,000,000\"},\"d\":{\"contextWindow\":null},\"e\":7,\"f\":{\"contextWindow\":12000.0}}}"
+    let .Some(rules) = compact_rules_in(text) else { assert false; return }
+    assert rules.windows == [("custom:a", 32_768), ("custom:b", 32_000), ("c", 1_000_000), ("f", LEAST_WINDOW)] && rules.problems.is_empty()
+    assert rules.window("custom:a") == 32_768 && rules.window("custom:a:nitro") == 32_768 && rules.window("custom") == 0 && rules.window("d") == 0
+    assert rules.of("custom:a:nitro") == .Share { percent: 60.0 }
+    for wrong in ["0", "-5", "\"abc\"", "[1]", "true", "{}", "\"50%\"", "9000", "11999", "1e99"] {
+        let .Some(rules) = compact_rules_in("{\"compactAt\":\"70%\",\"models\":{\"m\":{\"contextWindow\":${wrong},\"compactAt\":\"60%\"},\"n\":{\"contextWindow\":40000}}}") else { assert false; return }
+        assert rules.window("m") == 0 && rules.of("m") == .Share { percent: 60.0 } && rules.window("n") == 40_000 && rules.of("n") == .Share { percent: 70.0 }
+        assert rules.problems.len() == 1 && rules.problems[0].starts_with("`models.m.contextWindow` in config.json is not used: ")
+    }
+}
+
+test "what was set comes before what a list says, up to what the model can take" {
+    let rules = CompactRules { windows: [("m", 64_000)] }
+    assert rules.window_of("m", 0, 0) == 64_000 && rules.window_of("m", 32_768, 0) == 64_000 && rules.window_of("m", 200_000, 0) == 64_000
+    assert rules.window_of("m", 32_768, 40_000) == 40_000 && rules.window_of("m", 32_768, 131_072) == 64_000
+    assert rules.window_of("other", 32_768, 40_000) == 32_768 && rules.window_of("other", 0, 0) == 0
+    // What the user is told to write works.
+    let .Some(read) = compact_rules_in("{ ${window_line("custom:my \"x\"")} }") else { assert false; return }
+    assert read.window("custom:my \"x\"") == 32_768
+}
