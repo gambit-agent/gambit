@@ -25,7 +25,7 @@ pub struct TurnStart {
 
 /// A prompt with the files it mentions.
 pub fn start_prompt(ready: Ready, text: str) -> TurnStart needs { std.sys.Fs } {
-    let expansion = gambit.mentions.expand(ready.agent.workspace.root, text)
+    let expansion = gambit.mentions.expand(ready.agent.workspace.root, text, ready.agent.workspace.vault)
     TurnStart { prompt: expansion.content, files: expansion.files }
 }
 
@@ -58,11 +58,16 @@ pub fn run_command(ready: Ready, session: gambit.session.Session, command: str, 
     std.sys.Clock,
     std.sys.Random,
 } fails { gambit.session.SessionError } {
+    // Also before: what the user types can have a key from a new file in it.
+    ready.agent.workspace.vault.search(true)
     session.add_user("!${command}")?
     let arguments = std.json.encode(gambit.tools.BashArgs { command: command.clone() })
     // The user typed this one themselves, so it is not confined by the sandbox of the model's commands.
     let unsandboxed = gambit.tools.Workspace { sandbox: .None, ..ready.agent.workspace.clone() }
     let result = provide { gambit.tools.Drafts.Alone } { gambit.tools.execute(unsandboxed, "bash", arguments, { _, _ => true }, stopped) }
+    // The model reads this later, and the conversation keeps it. The command can have brought new files.
+    ready.agent.workspace.vault.search(true)
+    result.text = ready.agent.workspace.vault.hide(std.mem.take(mut result.text))
     session.add_event(gambit.agent.Event.Said { text: result.text.clone() })?
     result
 }
@@ -74,7 +79,8 @@ pub fn remember(ready: Ready, session: gambit.session.Session, note: str) -> str
     std.sys.Random,
 } fails { gambit.memory.MemoryError, gambit.session.SessionError } {
     session.add_user("# ${note}")?
-    let memory = ready.briefing.memory.add_note(note)?
+    // It goes into every later conversation, as what the model saves does.
+    let memory = ready.briefing.memory.add_note(ready.agent.workspace.vault.hide(note.clone()))?
     let said = "Saved memory: ${memory.name} (applies in every project; /memory lists what is saved)"
     session.add_notice(said)?
     said

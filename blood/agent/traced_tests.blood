@@ -67,3 +67,32 @@ test "of a side conversation only the numbers are recorded" {
         assert recorded.requests[1].contains("\"error.type\":") && !recorded.requests[0].contains("private") && !recorded.requests[1].contains("private")
     }
 }
+
+test "a key of the project is not in what is recorded, however often it stands in quotes" {
+    provide { crypto.Unaudited, std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.TlsNone } {
+        let dir = std.r#test.TempDir.with_prefix("trace")?
+        let folder = gambit.trace.folder_of(dir.path(), "s")
+        let traces = std.sync.Mutex.new(gambit.trace.Ledger.new())
+        let (key, odd) = ("shop-9x8y-1a2b3c", "ma\"de\\up-1x2y3z")
+        let vault = gambit.secrets.Vault.open([("SHOP_TOKEN", key.clone()), ("ODD_PASSWORD", odd.clone())], [])
+        let arguments = "{\"command\":${std.json.encode("echo ${odd} ${key}")}}"
+        let body = "{\"messages\":[{\"role\":\"assistant\",\"content\":${std.json.encode("it is ${key}")},\"tool_calls\":[{\"id\":\"1\",\"function\":{\"name\":\"bash\",\"arguments\":${std.json.encode(arguments)}}}]}]}"
+        let _ = with_live_board({ board =>
+            board.note_traces(true)
+            let access = gambit.providers.Access { base_url: "http://127.0.0.1:1", vault }
+            let request = gambit.providers.ChatRequest { model: "ollama:m", messages: [], trace: .Some(gambit.providers.Trace { folder: folder.clone(), conversation: "s", purpose: "agent", agent: "a", title: "Use ${key}" }) }
+            let span = ""
+            board.write_trace(traces, access, request, 1, false, mut span, .Sent { url: "http://127.0.0.1:1", body: body.clone(), wire: "ollama", resends: 0 })
+            let call = gambit.providers.ToolCall { id: "1", kind: "function", function: gambit.providers.FunctionCall { name: "bash", arguments: arguments.clone() } }
+            let turn = gambit.providers.Turn { message: gambit.providers.assistant_message(.Some("I saw ${key}"), [call]), usage: gambit.providers.Usage {}, finish_reason: .None, model: .None, reasoning: "hm ${odd}" }
+            board.write_trace(traces, access, request, 1, false, mut span, .Over { turn, error: .Some(.Http { detail: "bad ${key}" }), status: 401, first_byte: 1, first_word: 1, is_stopped: false })
+        })
+        let _ = std.sync.Mutex.into_inner(move traces)
+        let recorded = gambit.trace.read(folder) ?? gambit.trace.Recorded {}
+        std.r#test.TempDir.close(move dir)?
+        assert recorded.requests.len() == 2 && recorded.parts.len() == 1
+        for line in [recorded.requests[0].clone(), recorded.requests[1].clone(), recorded.parts[0].clone()] {
+            assert line.contains("[hidden: SHOP_TOKEN]") && !line.contains("9x8y") && !line.contains("1x2y3z") && std.json.Value.parse(line)?.is_object()
+        }
+    }
+}

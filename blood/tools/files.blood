@@ -58,6 +58,13 @@ fn is_in_repository(ws: Workspace, at: gambit.paths.Located) -> bool needs { std
 /// What a result calls it: from the workspace when it is inside, and otherwise in full.
 fn target_of(ws: Workspace, at: gambit.paths.Located) -> Target { Target { display: gambit.paths.display(ws.root, at.full), path: at.full.clone(), real: at.real.clone() } }
 
+/// Has the vault look after a file that is opened, by the name in the call and by its real one: a link to a
+/// `.env` holds keys as well.
+fn learn_of(ws: Workspace, target: Target) needs { std.sys.Fs } {
+    ws.vault.learn(target.path)
+    ws.vault.learn(target.real)
+}
+
 /// Lets the repository around the workspace only be read, not changed.
 pub fn Workspace.only_reads_repository(mut ws: Workspace) {
     let top = std.mem.take(mut ws.repository)
@@ -302,9 +309,10 @@ fn read_path(ws: Workspace, args: ReadArgs, visible: |str, str| -> bool) -> str 
     let first = std.num.max(args.offset ?? 1, 1) - 1
     let size = std.num.max(args.limit ?? DEFAULT_READ_LIMIT, 1)
     let until = if size < std.u64.MAX - first { first + size } else { std.u64.MAX }
+    learn_of(ws, target)
     let FilePage { rows, total } = match Drafts.recall(target.real) {
-        .Some(text) => page_of(text, first, until),
-        .None => try { read_page(target.path, first, until)? } catch {
+        .Some(text) => page_of(ws.vault.hide_lines(text.clone()), first, until),
+        .None => try { read_page(target.path, first, until, ws.vault)? } catch {
             std.sys.IoError { kind, .. } => fail unread(target, kind),
             std.Malformed { .. } => fail not_text(target),
         },
@@ -374,16 +382,73 @@ fn save(ws: Workspace, target: Target, before: Option<str>, text: str) needs { D
     }
 }
 
+/// `text` of the model for the file `target`, in which `current` stands, with the keys in the place of
+/// their marks. Fails when the file does not have exactly one key for a mark: then the mark would take the
+/// place of a key, or a key would get into a file that had none. Call it while the file is claimed: what
+/// counts is the key that is there now, whatever the model has read.
+fn with_keys(ws: Workspace, target: Target, text: str, current: str) -> str needs { std.sys.Fs } fails { ToolError } {
+    learn_of(ws, target)
+    match ws.vault.restore(text, current) {
+        .Ok(whole) => whole,
+        .Err(mark) => fail ToolError { message: "The text has ${mark}, which stands for a key you cannot see, and ${target.display} does not have exactly one key of that name. Nothing was changed. Change only other lines with edit, or copy the file with cp. Programs can read the key from its variable or its file. ${OTHER_NAME}" },
+    }
+}
+
+/// What to do for someone who writes about marks.
+const OTHER_NAME: str = "If you mean such a text itself and no key, write exactly ${gambit.secrets.EXAMPLE}."
+
+/// Looks at a file as it will be, before it is written. Fails when something that is no mark of this file
+/// would stand where it has a key.
+fn must_keep_keys(ws: Workspace, target: Target, before: str, after: str) fails { ToolError } {
+    if ws.vault.misplaced(before, after) is .Some(mark) {
+        fail ToolError { message: "The text has ${mark}, and ${target.display} would lose what may be a key. Nothing was changed. Write a mark exactly as you were shown it, whatever the name beside it is, or change only other lines with edit. ${OTHER_NAME}" }
+    }
+}
+
+/// Fails when a file has been changed since `before` was read. Only for a text with a key that was put
+/// back: it must not take the place of one that somebody has entered in this moment.
+fn must_be_same(target: Target, given: bool, before: str) needs { std.sys.Fs } fails { ToolError } {
+    if given && (gambit.files.read(target.path) ?? "") != before {
+        fail ToolError { message: "${target.display} was changed by somebody else just now. Nothing was written. Read it again." }
+    }
+}
+
+/// Said to the model and the user when a file has a key no longer. That can be what was wanted, but in a
+/// long change it is easily missed.
+fn lost_note(ws: Workspace, target: Target, before: str, after: str) -> str {
+    let lost = ws.vault.lost(before, after)
+    if lost.is_empty() { "" } else { " ${target.display} no longer has the key of ${std.text.join(lost, ", ")}." }
+}
+
+/// The same for the changes of an `edit` call.
+fn edit_with_keys(ws: Workspace, target: Target, args: EditArgs, current: str) -> EditArgs needs { std.sys.Fs } fails { ToolError } {
+    let edits: Vec<EditPart> = []
+    for part in args.edits ?? [] {
+        edits.push(EditPart { oldString: with_keys(ws, target, part.oldString, current)?, newString: with_keys(ws, target, part.newString, current)? })
+    }
+    EditArgs {
+        path: args.path.clone(),
+        oldString: if args.oldString is .Some(text) { .Some(with_keys(ws, target, text, current)?) } else { .None },
+        newString: if args.newString is .Some(text) { .Some(with_keys(ws, target, text, current)?) } else { .None },
+        replaceAll: args.replaceAll,
+        edits: if args.edits.is_some() { .Some(edits) } else { .None },
+    }
+}
+
 fn write_file(ws: Workspace, args: WriteArgs) -> str needs { Drafts, std.sys.Fs } fails { ToolError } {
     let target = changeable(ws, args.path)?
     let claimed: Vec<str> = [target.real.clone()]
     Drafts.claim(claimed)
     defer Drafts.release(claimed)
     let before = current_text(target)?
-    save(ws, target, before, args.content)?
+    let old_text = before ?? ""
+    let content = with_keys(ws, target, args.content, old_text)?
+    must_keep_keys(ws, target, old_text, content)?
+    must_be_same(target, content != args.content, old_text)?
+    save(ws, target, before, content)?
     match before {
-        .Some(old) => with_change("Wrote ${args.content.len()} bytes to ${target.display}.", target, old, args.content),
-        .None => "Wrote ${args.content.len()} bytes to new file ${target.display}.",
+        .Some(old) => with_change(ws, "Wrote ${content.len()} bytes to ${target.display}.${lost_note(ws, target, old, content)}", target, old, content),
+        .None => "Wrote ${content.len()} bytes to new file ${target.display}.",
     }
 }
 
@@ -452,8 +517,11 @@ fn edit_file(ws: Workspace, args: EditArgs) -> str needs { Drafts, std.sys.Fs } 
     Drafts.claim(claimed)
     defer Drafts.release(claimed)
     let content = latest_text(target)?
-    let updated = edited_text(target, content, args)?
+    let asked = edit_with_keys(ws, target, args, content)?
+    let updated = edited_text(target, content, asked)?
+    must_keep_keys(ws, target, content, updated)?
+    must_be_same(target, !args.says_same(asked), content)?
     save(ws, target, .Some(content.clone()), updated)?
     let count = args.parts().len()
-    with_change(if count == 1 { "Edited ${target.display}." } else { "Made ${count} edits in ${target.display}." }, target, content, updated)
+    with_change(ws, "${if count == 1 { "Edited ${target.display}." } else { "Made ${count} edits in ${target.display}." }}${lost_note(ws, target, content, updated)}", target, content, updated)
 }

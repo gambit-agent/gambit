@@ -502,6 +502,13 @@ fn told_about(hooks: Hooks, about: Occasion, facts: gambit.tools.CallFacts, fold
     told.finish().encode()
 }
 
+/// What hooks and plugins are told, with marks. A number stays one, also when it is a password of digits: as a text
+/// it would come back as one, and the call could not run.
+fn Hooks.told_hidden(hooks: Hooks, about: Occasion, facts: gambit.tools.CallFacts, folder: str, result: Option<str>) -> str needs { std.sys.Fs } {
+    hooks.vault.look()
+    hooks.vault.hide_json(told_about(hooks, about, facts, folder, result))
+}
+
 /// Runs the hooks for something, one after the other.
 pub fn Hooks.run(hooks: Hooks, judge: Option<gambit.permissions.Judge>, about: Occasion, stopped: || -> bool) -> Outcome needs { Asker, std.sys.Fs, std.sys.Process } {
     let outcomes: Vec<Outcome> = []
@@ -521,7 +528,7 @@ pub fn Hooks.run(hooks: Hooks, judge: Option<gambit.permissions.Judge>, about: O
             continue
         }
         if input.is_empty() {
-            input = told_about(hooks, about, facts, folder, result)
+            input = hooks.told_hidden(about, facts, folder, result)
         }
         let said = run_one(hooks, hook, input, folder, stopped)
         if said.result.is_some() {
@@ -538,7 +545,7 @@ pub fn Hooks.run(hooks: Hooks, judge: Option<gambit.permissions.Judge>, about: O
                 continue
             }
             if input.is_empty() {
-                input = told_about(hooks, about, facts, folder, result)
+                input = hooks.told_hidden(about, facts, folder, result)
             }
             let said = tell_plugin(hooks, plugin, i, about.event, input, folder, stopped)
             if said.result.is_some() {
@@ -549,6 +556,14 @@ pub fn Hooks.run(hooks: Hooks, judge: Option<gambit.permissions.Judge>, about: O
         }
     }
     let outcome = combine(outcomes)
+    if !outcomes.is_empty() {
+        // A hook can have made a key only now, and a token for a server stands in no file. The server gets it,
+        // and nobody else.
+        hooks.vault.look()
+        let server = about.subject.replace(" ", "-")
+        hooks.vault.add(outcome.env, true)
+        hooks.vault.add(outcome.headers.map { one => ("${server} ${one.0}", one.1.clone()) }, true)
+    }
     if outcome.arguments is .Some(changed) && types_text(facts) {
         // It can have pieces that were typed already, so nothing but the text itself is changed here.
         if field(std.json.Value.parse(changed) ?? std.json.Value.Null, "command") is .Some(other) && other.as_str() is .Some(text) && text != typed_command(facts) {
@@ -558,8 +573,24 @@ pub fn Hooks.run(hooks: Hooks, judge: Option<gambit.permissions.Judge>, about: O
     if outcome.arguments is .Some(changed) {
         let given = std.json.Value.parse(changed) ?? std.json.Value.Null
         let inner = tool_input(if types_text(facts) { without_field(given, "command") } else { given }, inner_arguments(facts, about.arguments))
-        outcome.arguments = .Some(outer_arguments(facts, about.arguments, inner))
+        // It was told of marks. Where it gives one back as it was, the call has the key itself again.
+        outcome.arguments = .Some(hooks.vault.put_back(outer_arguments(facts, about.arguments, inner), about.arguments))
     }
+    outcome.without_keys(hooks.vault)
+}
+
+/// What hooks say without keys: the user, an editor and the model read it, and a hook that complains of a
+/// command often repeats it. Not the arguments, which the call needs as they are, nor what is for a server.
+fn Outcome.without_keys(move outcome: Outcome, vault: gambit.secrets.Vault) -> Outcome {
+    if outcome.blocked is .Some(why) {
+        outcome.blocked = .Some(vault.hide_latest(why.clone()))
+    }
+    if outcome.result is .Some(text) {
+        outcome.result = .Some(vault.hide_latest(text.clone()))
+    }
+    outcome.reason = vault.hide_latest(std.mem.take(mut outcome.reason))
+    outcome.context = outcome.context.map { text => vault.hide_latest(text.clone()) }
+    outcome.warnings = outcome.warnings.map { text => vault.hide_latest(text.clone()) }
     outcome
 }
 

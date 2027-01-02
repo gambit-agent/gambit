@@ -1,28 +1,35 @@
 /// What a file change would do, shown before the user approves it.
 namespace gambit.tools
 
-/// The change as a unified diff, or `.None` when the call changes no file or cannot work.
+/// The change as a unified diff, or `.None` when the call changes no file or cannot work. Keys are hidden
+/// in it: an editor keeps what it is shown.
 pub fn preview(ws: Workspace, name: str, arguments: str) -> Option<str> needs { std.sys.Fs } {
     let tool = canonical_id(name)
-    try {
+    let change: Option<str> = try {
         match tool {
             "patchFile" => .Some(parse_args<PatchArgs>(arguments)?.patch),
             "write" => {
                 let args = parse_args<WriteArgs>(arguments)?
                 let target = editable(ws, args.path)?
-                .Some(change_text(target, text_on_disk(target)?, args.content))
+                let before = text_on_disk(target)?
+                let after = with_keys(ws, target, args.content, before ?? "")?
+                must_keep_keys(ws, target, before ?? "", after)?
+                .Some(change_text(target, before, after))
             }
             "edit" => {
                 let args = parse_args<EditArgs>(arguments)?
                 let target = editable(ws, args.path)?
                 let before = read_text(target)?
-                .Some(change_text(target, .Some(before.clone()), edited_text(target, before, args)?))
+                let after = edited_text(target, before, edit_with_keys(ws, target, args, before)?)?
+                must_keep_keys(ws, target, before, after)?
+                .Some(change_text(target, .Some(before.clone()), after))
             }
             _ => .None,
         }
     } catch {
         ToolError { .. } => .None
     }
+    if change is .Some(text) { .Some(ws.vault.hide(text)) } else { .None }
 }
 
 /// A change as git writes it. `before` is `.None` for a new file.
@@ -32,8 +39,9 @@ fn change_text(target: Target, before: Option<str>, after: str) -> str {
     if body.is_empty() { "" } else { "diff --git a/${target.display} b/${target.display}\n${body}" }
 }
 
-/// A result that shows what changed, in the form saved conversations use.
-fn with_change(message: str, target: Target, before: str, after: str) -> str {
-    let change = change_text(target, .Some(before.clone()), after)
+/// A result that shows what changed, in the form saved conversations use. Without keys: cut off later, half
+/// of one could be left.
+fn with_change(ws: Workspace, message: str, target: Target, before: str, after: str) -> str needs { std.sys.Fs } {
+    let change = ws.vault.hide(change_text(target, .Some(before.clone()), after))
     if change.is_empty() { message.clone() } else { "${message}\n\nDiff:\n```diff\n${clip(change.trim_end(), MAX_RESULT_CHARS)}\n```" }
 }
