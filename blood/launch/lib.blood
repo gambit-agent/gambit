@@ -71,6 +71,45 @@ fn open_repository(mut workspace: gambit.tools.Workspace, data_dir: str) needs {
     }
 }
 
+/// Where keys are that Gambit uses or that belong to the project. Also in a folder that is not trusted: what
+/// is found is only hidden.
+fn places_of_keys(data_dir: str, home: str, root: str, variables: Vec<(str, str)>) -> Vec<gambit.secrets.Place> needs { std.sys.Fs } {
+    let out: Vec<gambit.secrets.Place> = [gambit.secrets.Place { path: root.clone(), kind: .Folder }]
+    let top = gambit.paths.project_root(root)
+    if !gambit.paths.same(top, root) {
+        out.push(gambit.secrets.Place { path: top, kind: .Folder })
+    }
+    for name in ["config.json", "mcp-servers.json", "mcp-oauth.json", "mcp-oauth-pending.json"] {
+        out.push(gambit.secrets.Place { path: gambit.paths.join(data_dir, name), kind: .Json })
+    }
+    let usual: Vec<(str, str, gambit.secrets.Kind, str)> = [("CODEX_AUTH_FILE", ".codex/auth.json", .Json, "codex"), ("AWS_SHARED_CREDENTIALS_FILE", ".aws/credentials", .Aws, ""), ("AWS_CONFIG_FILE", ".aws/config", .Aws, "")]
+    for (variable, file, kind, owner) in usual {
+        let path = place_in(variables, variable, if home.is_empty() { "" } else { gambit.paths.join(home, file) })
+        if !path.is_empty() {
+            out.push(gambit.secrets.Place { path, kind, owner: owner.clone() })
+        }
+    }
+    out
+}
+
+/// All keys there are for a workspace.
+pub fn vault_for(settings: gambit.config.CliConfig, root: str) -> gambit.secrets.Vault needs { std.sys.Fs, std.sys.Env } {
+    // Those of the configuration can be from a `.env` of another folder than the workspace.
+    let variables = std.sys.Env.vars()
+    variables.append_move(settings.provider_keys.clone())
+    gambit.secrets.Vault.open(variables, places_of_keys(settings.gambit_dir, gambit.paths.home_dir() ?? "", root, settings.provider_keys))
+}
+
+/// What a variable says, or the usual place.
+fn place_in(variables: Vec<(str, str)>, name: str, usual: str) -> str {
+    for (known, value) in variables {
+        if known == name {
+            return value.clone()
+        }
+    }
+    usual.clone()
+}
+
 /// Tokens that the tools of all servers together may take in every request. Beyond that they are only named. With
 /// a start of 4,000, more than a quarter of it for what most conversations never use is too much.
 const USUAL_DIRECT_TOOLS: u64 = 1_000
@@ -141,6 +180,7 @@ pub fn prepare_in(folder: str, model: Option<str>, show_reasoning: bool) -> Read
     }
     let judge = gambit.permissions.Judge.new(settings.gambit_dir, root)
     documents.follows_links = judge.store.trusted
+    let vault = vault_for(settings, root)
     let workspace = gambit.tools.Workspace {
         root: root.clone(),
         bash: if found.programs.bash == "bash" { gambit.paths.bash_program() } else { found.programs.bash.clone() },
@@ -149,11 +189,13 @@ pub fn prepare_in(folder: str, model: Option<str>, show_reasoning: bool) -> Read
         shelves,
         commands: gambit.commands.shelves(root, settings.gambit_dir, judge.store.trusted),
         sandbox,
+        home: gambit.paths.home_dir() ?? "",
+        vault,
     }
     if judge.store.trusted {
         open_repository(mut workspace, settings.gambit_dir)
     }
-    let hooks = gambit.hooks.load(settings.gambit_dir, root, workspace.bash, judge.store.trusted)
+    let hooks = gambit.hooks.load(settings.gambit_dir, root, workspace.bash, judge.store.trusted, vault)
     let git = gambit.sandbox.Git { program: found.programs.git.clone(), variables: std.sys.Env.vars() }
     let briefing = gambit.prompt.Briefing.new(root, VERSION, memory, documents)
     briefing.next_steps = settings.next_steps
@@ -168,7 +210,7 @@ pub fn prepare_in(folder: str, model: Option<str>, show_reasoning: bool) -> Read
             workspace,
             model: (settings.model ?? "").clone(),
             model_host: settings.model_host.clone(),
-            keys: gambit.accounts.Keys { data_dir: settings.gambit_dir.clone(), home: gambit.paths.home_dir() ?? "", variables: settings.provider_keys.clone() },
+            keys: gambit.accounts.Keys { data_dir: settings.gambit_dir.clone(), home: gambit.paths.home_dir() ?? "", variables: settings.provider_keys.clone(), vault },
             show_reasoning: settings.show_reasoning,
             reasoning_effort: settings.reasoning_effort.clone(),
             compaction_model: settings.compaction_model.clone(),
@@ -296,7 +338,7 @@ pub fn Ready.open_board(ready: Ready, board: gambit.agent.Board, session: gambit
     // Another conversation knows nothing of what this one was told.
     board.outer.lsp.forget("")
     board.tally.with { mut tally => tally.open(gambit.usage.Book { data_dir: ready.data_dir.clone(), session: session.id.clone() }) }
-    board.restore(ready.agent, gambit.agent.saved_tasks(ready.data_dir, session.id))
+    board.restore(ready.agent, gambit.agent.saved_tasks(ready.data_dir, session.id, ready.agent.workspace.vault))
 }
 
 /// Which conversation to work in.
@@ -314,15 +356,16 @@ pub fn open_session(ready: Ready, start: Start) -> (gambit.session.Session, Vec<
     std.sys.Random,
 } fails { gambit.session.SessionError } {
     let root = ready.agent.workspace.root
+    let vault = ready.agent.workspace.vault
     let id: Option<str> = match start {
         .New => .None,
         .Id(id) => .Some(id.clone()),
         .Latest => gambit.session.latest(ready.data_dir, root),
     }
     match id {
-        .None => (gambit.session.start(ready.data_dir, root)?, []),
+        .None => (gambit.session.start(ready.data_dir, root, vault)?, []),
         .Some(id) => {
-            gambit.session.open(ready.data_dir, root, id)?
+            gambit.session.open(ready.data_dir, root, id, vault)?
         }
     }
 }

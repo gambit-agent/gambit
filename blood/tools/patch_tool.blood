@@ -12,6 +12,19 @@ fn current_text(target: Target) -> Option<str> needs { Drafts, std.sys.Fs } fail
     if gambit.files.exists(target.path) { .Some(latest_text(target)?) } else { .None }
 }
 
+/// The text of a file after a patch, with the keys in the place of their marks; see `with_keys`.
+fn patched(ws: Workspace, target: Target, base: str, patch: str) -> str needs { std.sys.Fs } fails { ToolError } {
+    let whole = with_keys(ws, target, patch, base)?
+    // Each line of a patch says what becomes of it, so a key with several lines cannot stand in one.
+    if std.bytes.count_byte(whole, '\n') != std.bytes.count_byte(patch, '\n') {
+        fail ToolError { message: "The patch has a mark that stands for a key of several lines. Nothing was changed. Leave its lines out of the patch, or use edit." }
+    }
+    let after = patch_text(base, whole)?
+    must_keep_keys(ws, target, base, after)?
+    must_be_same(target, whole != patch, base)?
+    after
+}
+
 /// The files a patch changes, as it names them. Permission rules look at these.
 pub fn patch_targets(args: PatchArgs) -> Vec<str> {
     let out: Vec<str> = []
@@ -47,7 +60,7 @@ fn plan(ws: Workspace, file: FilePatch, mut changes: Vec<Change>) -> str needs {
                 fail ToolError { message: "Cannot create ${target.display}: file already exists." }
             }
             let line = "Created ${target.display} via patch."
-            changes.push(Change { target, before: .None, after: .Some(patch_text("", file.text)?) })
+            changes.push(Change { target, before: .None, after: .Some(patched(ws, target, "", file.text)?) })
             line
         }
         (.Some(old), .Some(new)) => {
@@ -56,9 +69,9 @@ fn plan(ws: Workspace, file: FilePatch, mut changes: Vec<Change>) -> str needs {
             let .Some(before) = current_text(from)? else {
                 fail ToolError { message: "Base file not found: ${from.display}" }
             }
-            let after = patch_text(before, file.text)?
+            let after = patched(ws, from, before, file.text)?
             if from.path == to.path {
-                let line = "Updated ${to.display} via patch."
+                let line = "Updated ${to.display} via patch.${lost_note(ws, to, before, after)}"
                 changes.push(Change { target: to, before: .Some(before), after: .Some(after) })
                 return line
             }
@@ -66,7 +79,7 @@ fn plan(ws: Workspace, file: FilePatch, mut changes: Vec<Change>) -> str needs {
             if gambit.files.exists(to.path) && !gambit.paths.same(from.path, to.path) {
                 fail ToolError { message: "Cannot move ${from.display} to ${to.display}: file already exists." }
             }
-            let line = "Moved ${from.display} -> ${to.display} via patch."
+            let line = "Moved ${from.display} -> ${to.display} via patch.${lost_note(ws, to, before, after)}"
             changes.push(Change { target: from, before: .Some(before), after: .None })
             changes.push(Change { target: to, before: .None, after: .Some(after) })
             line
@@ -130,8 +143,9 @@ fn apply_patch(ws: Workspace, args: PatchArgs) -> str needs { Drafts, std.sys.Fs
         }
         let before = current_text(target)?
         let verb = if before.is_some() { "Updated" } else { "Created" }
-        save(ws, target, before, patch_text(before ?? "", args.patch)?)?
-        return "${verb} ${target.display} via patch."
+        let after = patched(ws, target, before ?? "", args.patch)?
+        save(ws, target, before, after)?
+        return "${verb} ${target.display} via patch.${lost_note(ws, target, before ?? "", after)}"
     }
     if only is .Some(target) {
         if files.len() > 1 {

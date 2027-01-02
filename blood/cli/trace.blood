@@ -63,12 +63,12 @@ fn save_page(path: str, text: str) needs { std.sys.Fs } fails { gambit.launch.La
 }
 
 /// Which conversation to show, with its title.
-fn find_conversation(data_dir: str, root: str, wanted: Option<str>) -> gambit.session.Summary needs { std.sys.Fs } fails { gambit.launch.LaunchError } {
+fn find_conversation(data_dir: str, root: str, wanted: Option<str>, vault: gambit.secrets.Vault) -> gambit.session.Summary needs { std.sys.Fs } fails { gambit.launch.LaunchError } {
     let id = match wanted {
         .Some(text) => text.trim().lower(),
         .None => gambit.session.latest(data_dir, root) ?? fail gambit.launch.LaunchError { message: "There is no conversation in this project yet." },
     }
-    gambit.session.summary(data_dir, id) ?? fail gambit.launch.LaunchError { message: "Conversation \"${id}\" was not found. gambit trace --list shows those of this project." }
+    gambit.session.summary(data_dir, id, vault) ?? fail gambit.launch.LaunchError { message: "Conversation \"${id}\" was not found. gambit trace --list shows those of this project." }
 }
 
 /// What the page of a conversation shows, and how many of its requests are missing in it.
@@ -112,7 +112,7 @@ fn counted_in(data_dir: str, id: str) -> Vec<gambit.trace.Counted> needs { std.s
 
 /// The title of a conversation without keys. They are taken out first: half a key would not be known as one.
 fn title_without_keys(data_dir: str, one: gambit.session.Summary, hidden: gambit.trace.Hidden) -> str needs { std.sys.Fs } {
-    let whole = gambit.session.clean_title(hidden.clean(gambit.session.uncut_title(data_dir, one.id)))
+    let whole = gambit.session.clean_title(hidden.clean(gambit.session.uncut_title(data_dir, one.id, hidden.vault)))
     if whole.is_empty() { hidden.clean(one.title) } else { whole }
 }
 
@@ -136,7 +136,7 @@ fn local_minute(text: str) -> str needs { std.sys.Clock } {
 
 /// The last conversations of a project as lines of text.
 fn list_conversations(data_dir: str, root: str, hidden: gambit.trace.Hidden) -> str needs { std.sys.Fs, std.sys.Clock } {
-    let all = gambit.session.list(data_dir, root, false)
+    let all = gambit.session.list(data_dir, root, false, hidden.vault)
     if all.is_empty() {
         return "There is no conversation in this project yet."
     }
@@ -185,7 +185,7 @@ fn hidden_of(keys: gambit.accounts.Keys) -> gambit.trace.Hidden needs { std.sys.
     for address in keys.addresses() {
         secrets.append_move(gambit.trace.keys_in_url(address))
     }
-    gambit.trace.Hidden { secrets }
+    gambit.trace.Hidden { secrets, vault: keys.vault }
 }
 
 fn show_trace(options: TraceOptions) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { gambit.launch.LaunchError } {
@@ -194,7 +194,9 @@ fn show_trace(options: TraceOptions) -> u8 needs { std.sys.Stdio, std.sys.Fs, st
         error => fail gambit.launch.LaunchError { message: "failed to load configuration: ${std.text.show(error)}" }
     }
     let (data_dir, root) = (settings.gambit_dir.clone(), settings.workspace_root.clone())
-    let keys = gambit.accounts.Keys { data_dir: data_dir.clone(), home: gambit.paths.home_dir() ?? "", variables: settings.provider_keys.clone() }
+    let keys = gambit.accounts.Keys { data_dir: data_dir.clone(), home: gambit.paths.home_dir() ?? "", variables: settings.provider_keys.clone(), vault: gambit.launch.vault_for(settings, root) }
+    keys.vault.search()
+    keys.vault.look()
     let hidden = hidden_of(keys)
     let made = std.sys.Clock.wall().ns / 1_000_000
     if options.list {
@@ -208,7 +210,7 @@ fn show_trace(options: TraceOptions) -> u8 needs { std.sys.Stdio, std.sys.Fs, st
             let counted = counted_in(data_dir, place.id)
             if !counted.is_empty() {
                 let is_recorded = gambit.trace.recorded_at(gambit.trace.folder_of(data_dir, place.id)).is_some()
-                found.push(gambit.trace.Overview { id: place.id.clone(), title: gambit.session.clean_title(hidden.clean(gambit.session.uncut_title(data_dir, place.id))), project: place.project.clone(), is_recorded, requests: counted })
+                found.push(gambit.trace.Overview { id: place.id.clone(), title: gambit.session.clean_title(hidden.clean(gambit.session.uncut_title(data_dir, place.id, hidden.vault))), project: place.project.clone(), is_recorded, requests: counted })
             }
         }
         if found.is_empty() {
@@ -218,7 +220,7 @@ fn show_trace(options: TraceOptions) -> u8 needs { std.sys.Stdio, std.sys.Fs, st
         finish_page(options, own_path(options, here, gambit.paths.join(data_dir, "trace.html")), gambit.trace.overview_page(about, found, hidden))?
         return 0
     }
-    let found = find_conversation(data_dir, root, options.conversation)?
+    let found = find_conversation(data_dir, root, options.conversation, keys.vault)?
     let (recorded, source, missing) = material(data_dir, found.id, options.saved, hidden)?
     let (fitting, left_out): (gambit.trace.Recorded, u64) = if options.whole { (recorded.clone(), 0) } else { recorded.fitted(gambit.trace.PAGE_LIMIT) }
     let about = gambit.trace.About {
