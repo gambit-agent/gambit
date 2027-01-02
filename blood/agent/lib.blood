@@ -383,6 +383,30 @@ fn has_free_commands(cfg: AgentConfig, bounds: Vec<Vec<gambit.tools.Active>>) ->
     if cfg.judge is .Some(judge) { judge.frees_commands(bounds) } else { false }
 }
 
+/// Whether a mark in a call of this tool could end up somewhere in the place of the key: programs, servers
+/// and plugins do with a text what they like. The file tools put the key back or refuse by themselves, and
+/// what an agent, a script or the web gets to read does no harm.
+fn takes_no_marks(tool: str) -> bool {
+    let name = gambit.tools.canonical_id(tool)
+    name == "bash" || name == "writeStdin" || name == "schedule" || name == "writeMemory" || name.starts_with("mcp__") || name.contains("-mcp-") || name.starts_with(gambit.plugins.TOOL_PREFIX)
+}
+
+/// The mark in a call that must not have one, or `.None`. A line that is typed in pieces counts whole.
+fn mark_in_call(cfg: AgentConfig, board: Option<Board>, call: gambit.providers.ToolCall) -> Option<str> {
+    if !takes_no_marks(call.function.name) {
+        return .None
+    }
+    // As the tool gets it: in JSON a letter can be written in other ways.
+    let given = if (try std.json.Value.parse(call.function.arguments)) is .Ok(value) { value.encode() } else { call.function.arguments.clone() }
+    if board is .Some(shared) {
+        for line in shared.typed_stdin(gambit.tools.call_facts(call.function.name, call.function.arguments)).typed {
+            given.push("\n${line}")
+        }
+    }
+    let marks = cfg.workspace.vault.marks_in(given)
+    if marks.is_empty() { .None } else { .Some(marks[0].clone()) }
+}
+
 /// Runs the hooks before a call and asks whether it may run. Otherwise answers with what the model
 /// is told. `active` are the limits of the skills in use.
 fn clear_call(cfg: AgentConfig, board: Option<Board>, active: Vec<gambit.tools.Active>, asked: gambit.providers.ToolCall) -> Result<ClearedCall, (gambit.tools.ToolResult, ToolStatus)> needs {
@@ -409,6 +433,9 @@ fn clear_call(cfg: AgentConfig, board: Option<Board>, active: Vec<gambit.tools.A
     if before.arguments is .Some(changed) {
         call.function.arguments = changed.clone()
         about.arguments = changed.clone()
+    }
+    if mark_in_call(cfg, board, call) is .Some(mark) {
+        return .Err((plain_result("This call was not run: it has ${mark}, which stands for a key you cannot see. Use the variable or the file the key is in, and never the mark. To change a file that holds the key, use edit, write or patchFile.", false), .Failed))
     }
     let bounds = cfg.bounds.clone()
     if !active.is_empty() {
