@@ -467,8 +467,14 @@ fn clear_call(cfg: AgentConfig, board: Option<Board>, active: Vec<gambit.tools.A
 
 /// Runs the hooks after a call, and adds what they and those before had to say. Also tells whether
 /// they put something else in the place of the result. `room` is what a command may put into the
-/// conversation, and 0 for a script, which gets all of it.
+/// conversation, and 0 for a script, which gets all of it. Nobody gets a key that is in the result,
+/// neither the hooks nor whoever asked, and none that a hook adds.
 fn close_call(cfg: AgentConfig, ready: ClearedCall, move result: gambit.tools.ToolResult, room: u64 = 0) -> (gambit.tools.ToolResult, ToolStatus, bool) needs { Frontend, Outside, std.sys.Fs, std.sys.Process, std.sys.Random } {
+    let vault = cfg.workspace.vault
+    result.text = vault.hide(std.mem.take(mut result.text))
+    if result.answer is .Some(list) {
+        result.answer = .Some(vault.hide_latest(list.clone()))
+    }
     if !result.ok && Frontend.stopped() {
         return (result, .Cancelled, false)
     }
@@ -477,7 +483,7 @@ fn close_call(cfg: AgentConfig, ready: ClearedCall, move result: gambit.tools.To
     about.data.push((if result.ok { "tool_response" } else { "error" }, gambit.hooks.text_value(result.text)))
     let after = run_hooks(cfg, about)
     if after.result is .Some(changed) {
-        result.text = changed.clone()
+        result.text = vault.hide(changed.clone())
         // They may show just what the hook took out.
         result.pictures = []
     }
@@ -488,7 +494,7 @@ fn close_call(cfg: AgentConfig, ready: ClearedCall, move result: gambit.tools.To
     let notes = ready.notes.clone()
     notes.append_move(after.context.clone())
     if !notes.is_empty() {
-        result.text = "${result.text}\n\n${gambit.hooks.context_text(notes)}"
+        result.text = "${result.text}\n\n${vault.hide(gambit.hooks.context_text(notes))}"
     }
     // Last, because a hook may have formatted the file.
     if result.ok && gambit.permissions.is_file_change(gambit.tools.canonical_id(ready.call.function.name)) {
@@ -1121,7 +1127,7 @@ pub fn run_prompt(
                     usage = gambit.providers.usage_add(usage, paid)
                     spend(cfg, board, purpose, plan.model, paid, 0, host)
                 }
-                error = .Some(problem.text())
+                error = .Some(cfg.workspace.vault.hide(problem.text()))
                 failure = .Provider(problem.clone())
                 break
             }
@@ -1272,7 +1278,12 @@ pub fn run_prompt(
             let pictures = std.mem.take(mut result.pictures)
             let shown = pictures.clone()
             messages.push(gambit.providers.Message { pictures, ..gambit.providers.tool_message(call.id.clone(), output.clone()) })
+            // An agent is nobody's to look at. What it gets of a key is a mark as well.
+            let hidden = if cfg.me.is_empty() && !cfg.side { cfg.workspace.vault.news_in(cfg.session, output) } else { [] }
             Frontend.show(Event.ToolEnd { call: real.clone(), preamble: preamble.clone(), output, status, pictures: shown })
+            for name in hidden {
+                Frontend.show(Event.Notice { text: "Your ${name} was in what a tool returned. The model got [hidden: ${name}] instead." })
+            }
             // Only the first call of a step has the step's text as its reason.
             preamble = .None
         }
@@ -1308,7 +1319,7 @@ pub fn run_prompt(
             // Errors may come later than the change they are about.
             if late_looks < MAX_LATE_LOOKS && Outside.errors(true) is .Some(found) {
                 late_looks += 1
-                messages.push(hear(Letter.Problems { text: found }))
+                messages.push(hear(Letter.Problems { text: cfg.workspace.vault.hide(found.clone()) }))
                 continue
             }
             // Something arrived during the last step.
@@ -1355,7 +1366,7 @@ pub fn run_prompt(
             continue
         }
         if Outside.errors(false) is .Some(found) {
-            messages.push(hear(Letter.Problems { text: found }))
+            messages.push(hear(Letter.Problems { text: cfg.workspace.vault.hide(found.clone()) }))
         }
     }
     if is_told {
