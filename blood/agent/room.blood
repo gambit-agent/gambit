@@ -25,7 +25,6 @@ pub struct Saving {
 }
 
 /// Watches how full the window is during a turn.
-@derive(Copy)
 struct Room {
     /// Tokens the model takes in; 0 until known.
     window: u64,
@@ -41,6 +40,13 @@ struct Room {
     /// Requests the model turned down as too long: in a row, and in the turn.
     refused: u64 = 0,
     refused_in_all: u64 = 0,
+    /// Requests in a row that failed because the server was full, which others can have caused.
+    crowded: u64 = 0,
+    /// What the model is held to take for the rest of this turn, or 0. For what is too unsure to be
+    /// told to others.
+    tight: u64 = 0,
+    /// The user knows that the conversation was made shorter for that.
+    has_told: bool = false,
 }
 
 fn window_of(model: str) -> u64 needs { Model } {
@@ -136,31 +142,9 @@ fn summarize(
             Frontend.show(Event.Compacting)
             let wishes: Vec<str> = [request.focus.trim().clone()]
             wishes.append_move(before.context.clone())
-            let model = (cfg.compaction_model ?? cfg.model).clone()
-            let plan = plan_request(AgentConfig { model, model_host: if cfg.compaction_model.is_none() { cfg.model_host.clone() } else { .None }, reasoning_effort: .None, ..cfg.clone() }, "summary", 0, spent.cost, { => gambit.compaction.count_tokens(messages) })
-            // Whoever does not want the request does not want a poorer summary either.
-            held_back = plan.refused.clone()
-            if held_back.is_some() { .None } else {
-                // Another model may take in less than the one of the conversation.
-                let size = if plan.model == cfg.model { window } else { cfg.window_for(plan.model) }
-                let asked = std.perf.now_ns()
-                let wanted = gambit.compaction.note_request(gambit.compaction.NoteRequest { focus: std.text.join(wishes, "\n\n").trim().clone(), ..request.clone() }, plan.model, size)
-                let answer = try Model.step(gambit.providers.ChatRequest { effort: plan.effort.clone(), ..wanted }, false)
-                tell_answer(cfg, "summary", plan.model, answer, std.perf.now_ns() - asked)
-                match answer {
-                    .Ok(turn) => {
-                        spent = gambit.providers.usage_add(spent, turn.counted())
-                        spend(cfg, board, .Summary, plan.model, turn.counted(), 0, turn.host)
-                        turn.message.content.clone()
-                    }
-                    .Err(.Billed { usage: paid, host, .. }) => {
-                        spent = gambit.providers.usage_add(spent, paid)
-                        spend(cfg, board, .Summary, plan.model, paid, 0, host)
-                        .None
-                    }
-                    .Err(_) => .None,
-                }
-            }
+            let note = ask_note(cfg, board, window, messages, gambit.compaction.NoteRequest { focus: std.text.join(wishes, "\n\n").trim().clone(), ..request.clone() }, mut spent)
+            held_back = note.held_back.clone()
+            note.text.clone()
         }
     })
     usage = spent

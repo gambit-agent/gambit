@@ -402,8 +402,7 @@ fn is_unconnected(error: http.ClientError) -> bool { error is .Request { kind: .
 
 /// Whether the same request may go better in a moment.
 fn is_passing(error: ChatError) -> bool {
-    // llama.cpp says it with 500, which is otherwise worth another try.
-    if error.is_too_long() {
+    if error.is_too_long() && !error.may_be_of_others() {
         return false
     }
     match error {
@@ -428,6 +427,10 @@ fn charged(error: ChatError, draft: Draft) -> ChatError {
     }
     error.billed(draft.usage, Usage {}, draft.host)
 }
+
+/// One to three times as long, another length for each conversation. Agents whose requests filled a
+/// server together would fill it again if they came back together.
+fn spread(delay_ns: u64, conversation: str) -> u64 { delay_ns + delay_ns / 50 * (std.hash.fnv1a(conversation) % 101) }
 
 /// Waits, unless the user stops it.
 fn wait(delay_ns: u64, stopped: || -> bool) needs { std.sys.Clock } {
@@ -474,7 +477,7 @@ pub fn stream_chat(access: Access, request: ChatRequest, on_event: |Event| -> bo
         match driver.step(std.sys.Clock.now(), 0, hint) {
             .Continue { delay_ns, .. } => {
                 let _ = on_event(Event.Again)
-                wait(delay_ns, stopped)
+                wait(if error.may_be_of_others() { spread(delay_ns, request.conversation) } else { delay_ns }, stopped)
             }
             .Done => fail error,
         }

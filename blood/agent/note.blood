@@ -1,0 +1,63 @@
+/// Having a model write the note of a compaction.
+namespace gambit.agent
+
+/// Why there is no note, or what it says.
+struct Note {
+    text: Option<str> = .None,
+    /// Why a hook did not want it.
+    held_back: Option<str> = .None,
+}
+
+/// Asks for the note. `window` is that of the conversation's own model. When a model turns the request
+/// down as too long, it is asked once more with less to read: without a note, little is left of a
+/// conversation.
+fn ask_note(
+    cfg: AgentConfig,
+    board: Option<Board>,
+    window: u64,
+    messages: Vec<gambit.providers.Message>,
+    wanted: gambit.compaction.NoteRequest,
+    mut spent: gambit.providers.Usage,
+) -> Note needs { Frontend, Model, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let model = (cfg.compaction_model ?? cfg.model).clone()
+    let about = AgentConfig { model, model_host: if cfg.compaction_model.is_none() { cfg.model_host.clone() } else { .None }, reasoning_effort: .None, ..cfg.clone() }
+    let less: Option<u64> = .None
+    loop {
+        let plan = plan_request(about, "summary", 0, spent.cost, { => gambit.compaction.count_tokens(messages) })
+        // Whoever does not want the request does not want a poorer summary either.
+        if plan.refused is .Some(why) {
+            return Note { held_back: .Some(why.clone()) }
+        }
+        // Another model may take in less than the one of the conversation.
+        let known = if plan.model == cfg.model { window } else { cfg.window_for(plan.model) }
+        let size = if less is .Some(most) { std.num.min(most, known) } else { known }
+        let request = gambit.providers.ChatRequest { effort: plan.effort.clone(), ..gambit.compaction.note_request(wanted, plan.model, size) }
+        let sent = (request.system.len() + 3) / 4 + gambit.compaction.count_tokens(request.messages)
+        let asked = std.perf.now_ns()
+        let answer = try Model.step(request, false)
+        tell_answer(cfg, "summary", plan.model, answer, std.perf.now_ns() - asked)
+        match answer {
+            .Ok(turn) => {
+                spent = gambit.providers.usage_add(spent, turn.counted())
+                spend(cfg, board, .Summary, plan.model, turn.counted(), 0, turn.host)
+                cfg.keys.took(plan.model, turn.usage.prompt_tokens, sent)
+                return Note { text: turn.message.content.clone() }
+            }
+            .Err(problem) => {
+                if problem is .Billed { usage: paid, host, .. } {
+                    spent = gambit.providers.usage_add(spent, paid)
+                    spend(cfg, board, .Summary, plan.model, paid, 0, host)
+                }
+                if !problem.is_too_long() || problem.may_be_of_others() {
+                    return Note {}
+                }
+                let guess = cfg.keys.counted_like(plan.model, sent) * 3 / 4
+                cfg.keys.narrow_window(plan.model, guess)
+                if less.is_some() || Frontend.stopped() || !has_money(cfg, board, spent.cost) {
+                    return Note {}
+                }
+                less = .Some(guess)
+            }
+        }
+    }
+}

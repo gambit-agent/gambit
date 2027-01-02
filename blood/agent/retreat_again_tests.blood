@@ -1,0 +1,206 @@
+namespace gambit.agent
+
+const TAKEN_IN: str = "request (36021 tokens) exceeds the available context size (32768 tokens), try increasing it"
+const FULL_SERVER: str = "Context size has been exceeded."
+
+/// What a scripted model was asked: the requests of the turn, and those for a note.
+@derive(std.Default)
+priv struct Script {
+    steps: Vec<gambit.providers.ChatRequest> = [],
+    notes: Vec<gambit.providers.ChatRequest> = [],
+}
+
+priv fn refusal_of(said: str) -> gambit.providers.ChatError { gambit.providers.ChatError.Status { status: if said == FULL_SERVER { 500 } else { 400 }, detail: said.clone(), wait_ms: .None } }
+
+priv fn size_of(request: gambit.providers.ChatRequest) -> u64 { gambit.compaction.count_tokens(request.messages) + request.system.len() / 4 }
+
+/// Turns down the first `times` requests of every conversation with `said`, and notes longer than
+/// `note_room` tokens. Counts half as much again as Gambit.
+layer Model.First(heard: view std.sync.Mutex<Script>, said: str, times: u64, known: u64, note_room: u64): Model {
+    fn step(request: gambit.providers.ChatRequest, shown: bool) -> gambit.providers.Turn fails { gambit.providers.ChatError } {
+        if !shown {
+            heard.with { mut all => all.notes.push(request.clone()) }
+            if size_of(request) > note_room {
+                fail refusal_of(TAKEN_IN)
+            }
+            return gambit.providers.Turn { message: gambit.providers.assistant_message(.Some("note"), []), usage: gambit.providers.Usage {}, finish_reason: .None, model: .None, reasoning: "" }
+        }
+        let before = heard.with { mut all =>
+            let count = all.steps.filter({ one => one.conversation == request.conversation }).len()
+            all.steps.push(request.clone())
+            count
+        }
+        if before < times {
+            fail refusal_of(said)
+        }
+        let size = size_of(request) * 3 / 2
+        gambit.providers.Turn { message: gambit.providers.assistant_message(.Some("done"), []), usage: gambit.providers.Usage { prompt_tokens: size, total_tokens: size }, finish_reason: .None, model: .None, reasoning: "" }
+    }
+    fn window(id: str) -> u64 { if id == "custom:noter" { 0 } else { known } }
+}
+
+/// `pairs` questions and answers, each of about 1,000 tokens.
+priv fn talk(pairs: u64) -> Vec<gambit.providers.Message> {
+    let out: Vec<gambit.providers.Message> = []
+    for i in 0..pairs {
+        out.push(gambit.providers.user_message("question ${i} ${"q".repeat(2_000)}"))
+        out.push(gambit.providers.assistant_message(.Some("answer ${i} ${"a".repeat(2_000)}"), []))
+    }
+    out
+}
+
+priv fn speaker(session: str) -> AgentConfig { AgentConfig { keys: gambit.accounts.Keys { data_dir: "/g" }, session: session.clone(), max_steps: 9, ..config("custom:m") } }
+
+/// Runs a conversation of about 19,000 tokens, whose first request fails.
+priv fn goes_on(heard: std.sync.Mutex<Script>, keys: gambit.accounts.Keys, session: str) -> bool needs { std.sys.Random } {
+    provide { Outside.Nothing, std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, Frontend.Thrifty, Model.First(heard, FULL_SERVER, 1, 65_536, 999_999) } {
+        let done = run_prompt(AgentConfig { keys: keys.clone(), ..speaker(session) }, .None, talk(19), "go")
+        done.error.is_none() && done.text == "done" && done.steps == 1 && done.messages.len() == 40
+    }
+}
+
+test "several agents on a server that is full for all of them go on, and learn nothing from it" {
+    let heard = std.sync.Mutex.new(Script {})
+    let keys = gambit.accounts.Keys { data_dir: "/g" }
+    provide { std.tasks.PoolTasks, std.sys.Random.Live } {
+        let ids: Vec<u64> = [0, 1, 2, 3]
+        let ends = std.tasks.par_map(ids, { id =>
+            goes_on(heard, keys, "s${id}")
+        })
+        assert ends == [true, true, true, true]
+    }
+    let all = std.sync.Mutex.into_inner(move heard)
+    assert all.notes.is_empty() && all.steps.len() == 8
+    assert keys.proven_window("custom:m", 65_536) == 65_536 && keys.proven_window("custom:m", 0) == 0
+}
+
+test "a server that stays full ends the turn of a short conversation, and makes a long one shorter" {
+    // The window the server says, how long the conversation is, and whether making it shorter can help.
+    for (known, pairs, helps) in [(65_536u64, 19u64, false), (65_536u64, 48u64, true), (0u64, 9u64, false), (0u64, 30u64, true)] {
+        let heard = std.sync.Mutex.new(Script {})
+        let cfg = speaker("s")
+        provide { Outside.Nothing, std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Capture, Frontend.Room, Model.First(heard, FULL_SERVER, if helps { 2 } else { 99 }, known, 999_999) } {
+            let done = run_prompt(cfg, .None, talk(pairs), "go")
+            assert done.error.is_none() == helps && (done.messages.len() < pairs * 2) == helps
+        }
+        let all = std.sync.Mutex.into_inner(move heard)
+        // The same request first, and only then a shorter one.
+        assert all.steps.len() == (if helps { 3 } else { 2 }) && all.steps[0].messages == all.steps[1].messages
+        assert all.notes.len() == (if helps { 1 } else { 0 })
+        // Others are told nothing.
+        assert cfg.keys.proven_window("custom:m", 0) == 0
+    }
+}
+
+test "the window that was learned grows again with what the model takes" {
+    let heard = std.sync.Mutex.new(Script {})
+    let cfg = speaker("s")
+    provide { Outside.Nothing, std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Capture, Frontend.Room, Model.First(heard, TAKEN_IN, 1, 200_000, 999_999) } {
+        // About 139,000 tokens for Gambit, and half as much again for the provider.
+        assert run_prompt(cfg, .None, talk(138), "go").error.is_none()
+        let learned = cfg.keys.proven_window("custom:m", 200_000)
+        assert learned > 140_000 && learned < 200_000
+        assert run_prompt(AgentConfig { window: 400_000, ..cfg.clone() }, .None, talk(75), "go").error.is_none()
+        cfg.keys.took("custom:m", 180_000, 120_000)
+        assert cfg.keys.proven_window("custom:m", 200_000) == 180_000
+    }
+    let _ = std.sync.Mutex.into_inner(move heard)
+}
+
+test "a model for notes that takes little gets less to read, and only once too much" {
+    let heard = std.sync.Mutex.new(Script {})
+    let cfg = AgentConfig { compaction_model: .Some("custom:noter"), ..speaker("s") }
+    provide { Outside.Nothing, std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Capture, Frontend.Room, Model.First(heard, "", 0, 60_000, 24_000) } {
+        for _ in 0..3u64 {
+            let done = run_prompt(cfg, .None, talk(60), "go")
+            assert done.error.is_none() && done.messages.any { message => (message.content ?? "").contains("<summary>\nnote\n</summary>") }
+        }
+    }
+    let notes = std.sync.Mutex.into_inner(move heard).notes
+    assert notes.len() == 4 && size_of(notes[0]) > 24_000 && size_of(notes[1]) <= 24_000 && size_of(notes[3]) <= 24_000
+}
+
+priv fn count_of(number: std.sync.Atomic<u64>) -> u64 { number.load(.Acquire) }
+
+/// Stops the turn as soon as a note is asked for.
+layer Frontend.Escaping(pressed: view std.sync.Atomic<u64>): Frontend {
+    fn show(event: Event) {
+        if event is .Compacting {
+            let _ = bump(pressed)
+        }
+    }
+    fn authorize(call: gambit.providers.ToolCall, limits: Vec<Vec<gambit.tools.Active>>, advice: gambit.permissions.Advice) -> Verdict { .Allow }
+    fn consult(call: gambit.providers.ToolCall) -> gambit.tools.ToolResult { gambit.tools.ToolResult { text: "", ok: true } }
+    fn read_guard(tool: str) -> gambit.permissions.ReadGuard { gambit.permissions.ReadGuard.open() }
+    fn stopped() -> bool { count_of(pressed) > 0 }
+}
+
+test "Esc while a conversation is made shorter ends the turn and leaves it whole" {
+    let heard = std.sync.Mutex.new(Script {})
+    let pressed = std.sync.Atomic.new(0u64)
+    let cfg = speaker("s")
+    provide { Outside.Nothing, std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live, Frontend.Escaping(pressed), Model.First(heard, TAKEN_IN, 9, 0, 999_999) } {
+        let history = talk(30)
+        let done = run_prompt(cfg, .None, history.clone(), "go")
+        assert done.interrupted && done.error.is_none() && done.messages.slice(0, 60) == history && done.messages.len() == 61
+    }
+    assert std.sync.Mutex.into_inner(move heard).steps.len() == 1 && cfg.keys.proven_window("custom:m", 0) == 0
+}
+
+test "signed thinking, and calls with their results, stay whole when a conversation is made shorter" {
+    let history = talk(30)
+    for i in 0..6u64 {
+        let call = gambit.providers.ToolCall { id: "c${i}", kind: "function", function: gambit.providers.FunctionCall { name: "read", arguments: "{\"path\":\"a.txt\"}" } }
+        history.push(gambit.providers.Message { original: .Some(gambit.providers.Original { model: "custom:m", items: "[\"signed ${i}\"]" }), ..gambit.providers.assistant_message(.Some("step ${i}"), [call]) })
+        history.push(gambit.providers.tool_message("c${i}", "result ${i} ${"r".repeat(8_000)}"))
+    }
+    let heard = std.sync.Mutex.new(Script {})
+    provide { Outside.Nothing, std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Capture, Frontend.Room, Model.First(heard, TAKEN_IN, 1, 0, 999_999) } {
+        assert run_prompt(speaker("s"), .None, history.clone(), "").error.is_none()
+    }
+    let steps = std.sync.Mutex.into_inner(move heard).steps
+    let sent = steps[1].messages.clone()
+    assert steps.len() == 2 && sent.len() < history.len()
+    let (results, signed): (u64, u64) = (0, 0)
+    for i in 0..sent.len() {
+        if sent[i].role == "tool" {
+            results += 1
+            assert i > 0 && sent[i - 1].tool_calls.any { call => sent[i].tool_call_id == Option.Some(call.id.clone()) }
+        }
+        if !sent[i].tool_calls.is_empty() {
+            assert i + 1 < sent.len() && sent[i + 1].tool_call_id == .Some(sent[i].tool_calls[0].id.clone())
+        }
+        if sent[i].original.is_some() {
+            signed += 1
+            // A signature is good only for the very words it was made for.
+            assert history.contains(sent[i])
+        }
+    }
+    assert results > 0 && signed == results
+}
+
+test "a message too long for the model is cut, and the user is told so" {
+    let heard = std.sync.Mutex.new(Script {})
+    let warnings: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new([])
+    provide { Outside.Nothing, std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live, Frontend.Warned(warnings), Model.First(heard, TAKEN_IN, 1, 0, 999_999) } {
+        let history = talk(4)
+        history.push(gambit.providers.user_message("Sort this: ${"n".repeat(200_000)}"))
+        history.push(gambit.providers.assistant_message(.Some("I begin. ${"b".repeat(60_000)}"), []))
+        assert run_prompt(speaker("s"), .None, history, "").error.is_none()
+    }
+    assert std.sync.Mutex.into_inner(move warnings) == ["Your message is too long for custom:m, so its middle was left out."]
+    let _ = std.sync.Mutex.into_inner(move heard)
+}
+
+priv fn times_said(request: gambit.providers.ChatRequest, text: str) -> u64 { request.messages.filter({ message => (message.content ?? "").contains(text) }).len() }
+
+test "a request that is made again counts once: for what hooks add, and for an answer that is due" {
+    let heard = std.sync.Mutex.new(Script {})
+    provide { Outside.Nothing, std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Capture, Frontend.Room, Model.First(heard, FULL_SERVER, 1, 65_536, 999_999) } {
+        let .Ok(plugin) = gambit.plugins.read("p", "p.lua", "plugin.on('PreModel', function(event) return 'Be brief.' end)") else { assert false; return }
+        let cfg = AgentConfig { hooks: gambit.hooks.Hooks { plugins: [plugin], data_dir: "/d" }, answer: .Some(answer_def<gambit.review.ReviewerArgs>()), answer_by: 1, ..speaker("s") }
+        let _ = run_prompt(cfg, .None, talk(3), "go")
+    }
+    let steps = std.sync.Mutex.into_inner(move heard).steps
+    assert steps.len() >= 2 && times_said(steps[1], "Be brief.") == 1 && times_said(steps[1], "There is nothing left for more") == 1
+}

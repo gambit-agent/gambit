@@ -898,6 +898,7 @@ pub fn run_prompt(
     let tools_have_view = tools.any { tool => tool.function.name == "viewImage" }
     let view_tool: Option<gambit.providers.ToolDef> = .None
     let view_checked = false
+    let is_again = false
     while !Frontend.stopped() {
         if steps - first_step >= cfg.max_steps {
             cut_off = true
@@ -916,6 +917,9 @@ pub fn run_prompt(
             break
         }
         steps += 1
+        // The same step once more, after its request was turned down as too long. What belongs to a step
+        // is there already.
+        let is_retry = std.mem.replace(mut is_again, false)
         let has_mail = read_mail(cfg, board, mut messages)
         // The model has answered, and is only asked whether it needs work it would lose. Something new
         // to read makes it a step like any other.
@@ -928,7 +932,7 @@ pub fn run_prompt(
             failure = .Blocked
             break
         }
-        if !plan.note.is_empty() && plan.refused.is_none() {
+        if !plan.note.is_empty() && plan.refused.is_none() && !is_retry {
             if is_told {
                 told_note = letter_text(Letter.Hook { text: plan.note.clone() })
                 messages.push(gambit.providers.user_message(told_note.clone()))
@@ -947,7 +951,7 @@ pub fn run_prompt(
         // Not for the question about running commands: a summary could use up the money or the time, and
         // cost the run the answer it has. If the request is too long, that answer stays.
         if is_made && !is_aside {
-            messages = room.fit(cfg, board, plan.model, cfg.keys.proven_window(plan.model, step_window), std.mem.take(mut messages), estimated, steps, context_tokens, mut usage)
+            messages = room.fit(cfg, board, plan.model, room.held_window(cfg, plan.model, step_window), std.mem.take(mut messages), estimated, steps, context_tokens, mut usage)
         }
         if Frontend.stopped() {
             break
@@ -1010,14 +1014,16 @@ pub fn run_prompt(
             }
         }
         if cfg.answer is .Some(wanted) && hurried.is_some() {
-            hurried_steps += 1
+            if !is_retry {
+                hurried_steps += 1
+            }
             if hurried_steps > STEPS_TO_ANSWER {
                 // What it would use up from here on is meant for others.
                 error = .Some("it gave no answer when it had to")
                 failure = .Other
                 break
             }
-            if hurried_steps == 1 {
+            if hurried_steps == 1 && !is_retry {
                 messages.push(gambit.providers.user_message(HURRY.clone()))
             }
             // Not at once: with other tools, all that the provider has cached would cost again. Unless
@@ -1093,11 +1099,14 @@ pub fn run_prompt(
                     spend(cfg, board, purpose, plan.model, paid, 0, host)
                 }
                 if problem.is_too_long() && !is_told && !Frontend.stopped() && has_money(cfg, board, usage.cost) {
-                    let is_shorter = room.retreat(cfg, board, plan.model, step_window, mut messages, steps, context_tokens, mut usage)
-                    if is_shorter || Frontend.stopped() {
-                        // The same step again. What was counted is of the longer conversation.
-                        steps -= 1
+                    let next = room.retreat(cfg, board, plan.model, problem, step_window, mut messages, steps, context_tokens, mut usage)
+                    if next == Retreat.Shorter {
+                        // What was counted is of the longer conversation.
                         context_tokens = 0
+                    }
+                    if next != Retreat.No || Frontend.stopped() {
+                        steps -= 1
+                        is_again = true
                         continue
                     }
                 }
@@ -1109,7 +1118,11 @@ pub fn run_prompt(
         if board is .Some(shared) {
             shared.note_cache(cfg, true)
         }
-        room.refused = 0
+        // A request that was stopped may not have been read.
+        if is_made && !Frontend.stopped() {
+            let sent = if room.last == .Some(steps) { room.overhead + gambit.compaction.count_tokens(messages) } else { estimated }
+            room.accepted(cfg, plan.model, turn.usage.prompt_tokens, sent)
+        }
         let paid = turn.counted()
         usage = gambit.providers.usage_add(usage, paid)
         last_cost = paid.cost

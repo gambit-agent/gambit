@@ -33,13 +33,24 @@ test "a request that was too long is known by the words of each provider" {
         (400u16, "Please reduce the length of the messages or completion."),
         (400u16, "Prompt contains 40021 tokens and 0 draft tokens, too large for model with 32768 maximum context length"),
         (400u16, "Prompt exceeds max length"),
+        (400u16, "Prompt too long"),
+        (400u16, "The number of tokens to keep from the initial prompt is greater than the context length. Try to load the model with a larger context length, or provide a shorter input"),
         (400u16, "Trying to keep the first 5000 tokens when context the overflows. However, the model is loaded with context length of only 4096 tokens, which is not enough."),
+        // Kimi, Poolside, MiniMax, Ollama
+        (400u16, "Invalid request: Your request exceeded model token limit: 262144 (requested: 269030)"),
+        (400u16, "Input length 265330 exceeds the maximum allowed input length of 262144 tokens."),
+        (400u16, "invalid params, context window exceeds limit"),
+        (400u16, "prompt too long; exceeded max context length by 21 tokens"),
     ] {
         assert refused(status, detail)
     }
     let during = ChatError.BadStream { detail: "Your input exceeds the context window of this model. Please adjust your input and try again." }
     assert during.is_too_long() && during.billed(Usage { prompt_tokens: 9 }, Usage {}, .None).is_too_long() && !is_passing(during)
-    assert !is_passing(ChatError.Status { status: 500, detail: "Context size has been exceeded.", wait_ms: .None })
+    assert !during.may_be_of_others()
+    // All requests of a llama.cpp server that is full end with this, so it is worth another try.
+    for shared in [ChatError.Status { status: 500, detail: "Context size has been exceeded.", wait_ms: .None }, ChatError.BadStream { detail: "Custom provider: Context size has been exceeded." }] {
+        assert shared.is_too_long() && shared.may_be_of_others() && is_passing(shared)
+    }
 }
 
 test "what only sounds like a request that is too long is none" {
@@ -50,6 +61,9 @@ test "what only sounds like a request that is too long is none" {
         (429u16, "This request would exceed your organization's rate limit of 30,000 input tokens per minute. Please reduce the prompt length or the maximum tokens requested."),
         (429u16, "Bedrock: Too many tokens, please wait before trying again."),
         (400u16, "Too many tokens per day, please wait before trying again."),
+        (429u16, "Your account org-x request reached organization TPM rate limit, current: 540021, limit: 500000"),
+        (400u16, "Your request exceeded model token limit per minute: 30000 (requested: 40021)"),
+        (400u16, "You exceeded your current token quota, please check your account balance"),
         // An answer longer than the model can give
         (400u16, "max_tokens: 128000 > 64000, which is the maximum allowed number of output tokens for claude-sonnet-4-5"),
         (400u16, "max_tokens is too large: 200000. This model supports at most 16384 completion tokens, whereas you provided 200000."),
@@ -62,6 +76,7 @@ test "what only sounds like a request that is too long is none" {
         (408u16, "The request took too long."), (504u16, "The model took too long to respond."), (500u16, "The model took too long to respond."),
         (400u16, "The long context beta is not yet available for this subscription."),
         (400u16, "This context window is not available for your account."),
+        (400u16, "max_tokens (40000) is greater than the context length"),
         (413u16, "Request exceeds the maximum size"), (400u16, "x"), (401u16, "prompt is too long"),
     ] {
         assert !refused(status, detail)
@@ -69,4 +84,14 @@ test "what only sounds like a request that is too long is none" {
     let text = "prompt is too long"
     assert !ChatError.Http { detail: text.clone() }.is_too_long() && !ChatError.Refused { detail: text.clone() }.is_too_long()
     assert !ChatError.Refused { detail: text }.billed(Usage { prompt_tokens: 9 }, Usage {}, .None).is_too_long()
+}
+
+test "agents that filled a server together come back at different times" {
+    let waits: Vec<u64> = ["s", "s-a1", "s-a2", "s-a3", "s-a4"].map { id => spread(2_000_000_000, id) }
+    for i in 0..waits.len() {
+        assert waits[i] >= 2_000_000_000 && waits[i] <= 6_000_000_000
+        for j in 0..i {
+            assert waits[i] != waits[j]
+        }
+    }
 }
