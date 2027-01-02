@@ -42,7 +42,8 @@ fn mode_now(cfg: AgentConfig, board: Option<Board>) -> str {
 }
 
 const MODES: [gambit.permissions.Mode; 4] = [.Normal, .Plan, .AcceptEdits, .AutoAccept]
-const MODE_IS_NOW: str = "[Gambit status notice, not written by the user]\nThe permission mode is now "
+const MODE_NOW: str = "The permission mode is now "
+const MODE_IS_NOW: str = "[Gambit status notice, not written by the user]\n${MODE_NOW}"
 const MODE_THEN: str = "\nPermission mode: "
 
 /// The mode that the model was told last, by its name for hooks. Read from the messages: what was said there
@@ -54,9 +55,14 @@ fn told_mode(messages: Vec<gambit.providers.Message>) -> str {
             continue
         }
         let text = message.content ?? ""
+        let kept = gambit.compaction.still_valid(message)
         // What the user pastes cannot stand behind the context of the message.
         let said: str = if text.starts_with(MODE_IS_NOW) {
             text[MODE_IS_NOW.len()..].clone()
+        } else if (try kept.find("\n${MODE_NOW}")) is .Ok(at) {
+            kept[at + 1 + MODE_NOW.len()..].clone()
+        } else if kept.starts_with(MODE_NOW) {
+            kept[MODE_NOW.len()..].clone()
         } else if text.trim_end().ends_with("</turn_context>") && (try text.rfind("\n<turn_context>\n")) is .Ok(at) && (try text.find_from(MODE_THEN, at)) is .Ok(place) {
             text[place + MODE_THEN.len()..].clone()
         } else {
@@ -83,13 +89,15 @@ fn hear_mode(cfg: AgentConfig, board: Option<Board>, messages: Vec<gambit.provid
         // A summary may have been all that was left of it.
         told = if messages.any({ message => gambit.compaction.is_summary(message) }) && cfg.me.is_empty() { "" } else { first.clone() }
     }
-    if now == told {
-        return .None
-    }
+    if now == told { .None } else if mode_text(cfg, now) is .Some(text) { .Some("${MODE_IS_NOW}${text}") } else { .None }
+}
+
+/// A mode, by its name for hooks, with all the model has to know of it.
+fn mode_text(cfg: AgentConfig, now: str) -> Option<str> {
     for mode in MODES {
         if hook_mode(mode) == now {
             let plan = if mode is .Plan && !cfg.workspace.plan.is_empty() { " Plan file: ${cfg.workspace.plan}" } else { "" }
-            return .Some("${MODE_IS_NOW}${mode_name(mode)}: ${mode_meaning(mode, cfg.unattended.is_some())}.${plan}")
+            return .Some("${mode_name(mode)}: ${mode_meaning(mode, cfg.unattended.is_some())}.${plan}")
         }
     }
     .None
