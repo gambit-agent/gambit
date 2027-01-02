@@ -4,8 +4,7 @@ test "a window can be set for a model, and a wrong one is told and costs nothing
     let text = "{\"compactAt\":\"70%\",\"models\":{\"custom:a\":{\"contextWindow\":32768,\"compactAt\":\"60%\"},\"custom:b\":{\"contextWindow\":\"32k\"},\"c\":{\"contextWindow\":\"1,000,000\"},\"d\":{\"contextWindow\":null},\"e\":7,\"f\":{\"contextWindow\":12000.0}}}"
     let .Some(rules) = compact_rules_in(text) else { assert false; return }
     assert rules.windows == [("custom:a", 32_768), ("custom:b", 32_000), ("c", 1_000_000), ("f", LEAST_WINDOW)] && rules.problems.is_empty()
-    assert rules.window("custom:a") == 32_768 && rules.window("custom:a:nitro") == 32_768 && rules.window("custom") == 0 && rules.window("d") == 0
-    assert rules.of("custom:a:nitro") == .Share { percent: 60.0 }
+    assert rules.window("custom:a") == 32_768 && rules.window("custom") == 0 && rules.window("d") == 0
     for wrong in ["0", "-5", "\"abc\"", "[1]", "true", "{}", "\"50%\"", "9000", "11999", "1e99"] {
         let .Some(rules) = compact_rules_in("{\"compactAt\":\"70%\",\"models\":{\"m\":{\"contextWindow\":${wrong},\"compactAt\":\"60%\"},\"n\":{\"contextWindow\":40000}}}") else { assert false; return }
         assert rules.window("m") == 0 && rules.of("m") == .Share { percent: 60.0 } && rules.window("n") == 40_000 && rules.of("n") == .Share { percent: 70.0 }
@@ -21,4 +20,15 @@ test "what was set comes before what a list says, up to what the model can take"
     // What the user is told to write works.
     let .Some(read) = compact_rules_in("{ ${window_line("custom:my \"x\"")} }") else { assert false; return }
     assert read.window("custom:my \"x\"") == 32_768
+}
+
+test "an entry counts for every way to write its model, and the exact one comes first" {
+    let text = "{\"models\":{\"a/b\":{\"contextWindow\":40000,\"compactAt\":\"60%\"},\"a/b:nitro\":{\"contextWindow\":50000,\"compactAt\":\"70%\"},\"ollama:m\":{\"contextWindow\":20000},\"ollama:n:latest\":{\"contextWindow\":30000},\"custom:x\":{\"contextWindow\":60000}}}"
+    let rules = compact_rules_in(text) ?? CompactRules {}
+    assert rules.window("a/b") == 40_000 && rules.window("a/b:floor") == 40_000 && rules.window_entry("a/b:nitro") == .Some(("a/b:nitro", 50_000)) && rules.window("a/b:free") == 0
+    assert rules.of("a/b:nitro") == .Share { percent: 70.0 } && rules.explain("a/b:nitro", 200_000).contains("`models.a/b:nitro.compactAt`") && rules.explain("a/b:floor", 200_000).contains("`models.a/b.compactAt`")
+    assert rules.window("ollama:m:latest") == 20_000 && rules.window("ollama:n") == 30_000 && rules.window("ollama:m:7b") == 0
+    // A name of its own, whatever it ends with.
+    assert rules.window("custom:x:nitro") == 0 && rules.window("custom:X") == 0
+    assert rules.ids() == ["a/b", "a/b:nitro", "ollama:m", "ollama:n:latest", "custom:x"]
 }
