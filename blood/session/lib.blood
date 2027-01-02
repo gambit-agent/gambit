@@ -222,9 +222,36 @@ pub fn Session.records(session: Session) -> Vec<Record> needs { std.sys.Fs } fai
     if !(std.sys.Fs.exists(session.transcript_path()) ?? true) {
         return []
     }
-    read_records(gambit.paths.join(folder(session), "transcript.jsonl")) catch {
+    let records = read_records(gambit.paths.join(folder(session), "transcript.jsonl")) catch {
         error => fail failure("Could not read conversation ${session.id}", error)
     }
+    if records.any({ record => record.role == "tool" && lacks_step(record) }) {
+        find_steps(mut records, session.request_times())
+    }
+    records
+}
+
+fn lacks_step(record: Record) -> bool { if record.metadata is .Some(data) { data.toolStep.is_none() && !(data.toolInScript ?? false) } else { false } }
+
+/// When the conversation itself asked a model. A fork begins with what its origin asked.
+fn Session.request_times(session: Session) -> Vec<str> needs { std.sys.Fs } {
+    if session.id.is_empty() || session.data_dir.is_empty() {
+        return []
+    }
+    let ids: Vec<str> = [session.id.clone()]
+    let text = gambit.files.read(gambit.paths.join(folder(session), "meta.json")) ?? ""
+    if (try std.json.decode<Meta>(text)) is .Ok(meta) && meta.forkedFrom is .Some(origin) {
+        ids.push(origin.clone())
+    }
+    let out: Vec<str> = []
+    for id in ids {
+        for entry in (gambit.usage.Book { data_dir: session.data_dir.clone(), session: id.clone() }).entries() {
+            if entry.source == "conversation" && entry.taskId.is_none() && entry.at is .Some(time) {
+                out.push(time.clone())
+            }
+        }
+    }
+    out
 }
 
 /// Ends a line that was only half written, or what is said next would be lost with it. Once, when a

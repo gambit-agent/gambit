@@ -1,0 +1,95 @@
+namespace gambit.session
+
+/// Answers as models do: steps without a word, blank text before calls, spaces in arguments, the detour of
+/// `useTool`, several calls at once, and thinking that its provider wants back.
+layer Model.Lifelike(step: view std.sync.Mutex<u64>): gambit.agent.Model {
+    fn step(request: gambit.providers.ChatRequest, shown: bool) -> gambit.providers.Turn fails { gambit.providers.ChatError } {
+        let number = step.with { mut now =>
+            now += 1
+            now
+        }
+        let (text, calls): (Option<str>, Vec<(str, str)>) = match number {
+            1 => (.None, [("read", "{\"path\": \"a.txt\"}")]),
+            2 => (.None, [("read", "{ \"path\" : \"a.txt\", \"limit\": 1.0 }")]),
+            3 => (.Some("looking on"), [("glob", "{\"pattern\":\"*.txt\"}"), ("read", "{\"path\":\"none.txt\"}")]),
+            4 => (.Some("\n\n"), [("read", "{\"path\":\"caf\\u00e9\\/a\"}")]),
+            5 => (.None, [("useTool", "{\"name\": \"list-mcp-servers\", \"arguments\": {}}"), ("grep", "not json")]),
+            6 => (.None, [("useTool", "{\"name\": \"nothing\"}")]),
+            _ => (.Some(" Done.\n"), []),
+        }
+        let made: Vec<gambit.providers.ToolCall> = []
+        for (name, arguments) in calls {
+            made.push(gambit.providers.ToolCall { id: "c${number}-${made.len()}", kind: "function", function: gambit.providers.FunctionCall { name: name.clone(), arguments: arguments.clone() } })
+        }
+        let original: Option<gambit.providers.Original> = if number == 2 || number == 5 { .Some(gambit.providers.Original { model: "m", items: "[{\"type\":\"thinking\",\"n\":${number}}]" }) } else { .None }
+        gambit.providers.Turn { message: gambit.providers.Message { original, ..gambit.providers.assistant_message(text, made) }, usage: gambit.providers.Usage {}, finish_reason: .None, model: .None, reasoning: if number == 2 { "hm" } else { "" } }
+    }
+    fn window(id: str) -> u64 { 0 }
+}
+
+/// Saves what happens, as every front end does.
+layer Frontend.Saves(session: view Session): gambit.agent.Frontend needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    fn show(event: gambit.agent.Event) { session.add_event(event) ?? () }
+    fn authorize(call: gambit.providers.ToolCall, limits: Vec<Vec<gambit.tools.Active>>, advice: gambit.permissions.Advice) -> gambit.agent.Verdict { .Allow }
+    fn consult(call: gambit.providers.ToolCall) -> gambit.tools.ToolResult { gambit.tools.ToolResult { text: "", ok: false } }
+    fn read_guard(tool: str) -> gambit.permissions.ReadGuard { gambit.permissions.ReadGuard.open() }
+    fn stopped() -> bool { false }
+}
+
+/// The tools for servers wait behind `findTools`.
+layer Outside.Servers: gambit.agent.Outside {
+    fn tools() -> Vec<gambit.providers.ToolDef> { gambit.mcp.management_defs() }
+    fn run(call: gambit.providers.ToolCall) -> Option<gambit.tools.ToolResult> { .Some(gambit.tools.ToolResult { text: "none", ok: true }) }
+    fn changed(path: str) {}
+    fn errors(is_last: bool) -> Option<str> { .None }
+}
+
+test "a conversation that is opened again is sent to the letter as it was" {
+    let step = std.sync.Mutex.new(0u64)
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live, Outside.Servers, Model.Lifelike(step) } {
+        std.sys.write_text("/w/a.txt", "hello") ?? ()
+        let session = Session { id: "s", data_dir: "/data", project: "/w" }
+        let _ = session.add_prompt("go", "Time: now", []) ?? ""
+        let outcome = provide { Frontend.Saves(session) } { gambit.agent.run_prompt(gambit.agent.AgentConfig { workspace: gambit.tools.Workspace { root: "/w" }, model: "m", max_steps: 20 }, .None, [], with_context("go", "Time: now")) }
+        // Each step is a message of its own, with its results behind it.
+        assert outcome.messages.filter({ message => message.role == "assistant" }).len() == 7 && outcome.messages[1].tool_calls.len() == 1
+        assert to_messages(session.records() ?? []) == outcome.messages
+        // So it is for a copy, and for an agent, which is read from its files.
+        let copy: Option<(Session, u64)> = try session.fork()
+        assert if copy is .Some((other, _)) { to_messages(other.records() ?? []).slice(0, outcome.messages.len()) == outcome.messages } else { false }
+    }
+    let _ = std.sync.Mutex.into_inner(move step)
+}
+
+/// How many calls each message of the model has.
+priv fn sizes(messages: Vec<gambit.providers.Message>) -> Vec<u64> { messages.filter({ message => message.role == "assistant" }).map { message => message.tool_calls.len() } }
+
+priv fn read_call(id: str) -> Record { Record { role: "tool", id: "x", metadata: .Some(Metadata { toolCallId: .Some(id.clone()), toolName: .Some("read"), toolResult: .Some(std.json.Value.Str { value: "y" }) }) } }
+
+priv fn old_call(id: str, at: str) -> str { "{\"kind\":\"message\",\"id\":\"r${id}\",\"role\":\"tool\",\"content\":\"read: done\",\"timestamp\":\"2026-12-26T12:00:${at}Z\",\"metadata\":{\"toolCallId\":\"${id}\",\"toolName\":\"read\",\"toolArgs\":{\"path\":\"a\"},\"toolResult\":\"x\",\"toolStatus\":\"completed\"}}\n" }
+
+test "a conversation from before steps were saved gets them from the times of its requests" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Live } {
+        let session = Session { id: "s", data_dir: "/data", project: "/w" }
+        let prompt = "{\"kind\":\"message\",\"id\":\"p\",\"role\":\"user\",\"content\":\"go\",\"timestamp\":\"2026-12-26T12:00:00Z\"}\n"
+        // Two calls in the first step, one in each of the next two.
+        gambit.files.save(session.transcript_path(), "${prompt}${old_call("a", "02.5")}${old_call("b", "03")}${old_call("c", "07.25")}${old_call("d", "09")}")?
+        // Without the book nobody knows, and they stay one message, which is valid as well.
+        assert sizes(to_messages(session.records()?)) == [4]
+        let book = ""
+        for (source, at) in [("conversation", "02"), ("suggestion", "02.9"), ("conversation", "07"), ("conversation", "08.5"), ("conversation", "10")] {
+            book.push("{\"at\":\"2026-12-26T12:00:${at}Z\",\"source\":\"${source}\",\"modelId\":\"m\",\"input\":1,\"cacheRead\":0,\"cacheWrite\":0,\"output\":1,\"costUsd\":0,\"basis\":\"billed\"}\n")
+        }
+        gambit.files.save(gambit.usage.Book { data_dir: "/data", session: "s" }.path(), book)?
+        let messages = to_messages(session.records()?)
+        assert sizes(messages) == [2, 1, 1] && messages.len() == 8 && messages[3].role == "tool" && messages[4].role == "assistant"
+        // A copy knows from its origin.
+        let (copy, _) = session.fork()?
+        assert sizes(to_messages(copy.records()?)) == [2, 1, 1]
+    }
+}
+
+test "the same id twice is never in one message" {
+    let messages = to_messages([read_call("call_0"), read_call("call_1"), read_call("call_0")])
+    assert messages.len() == 5 && messages[0].tool_calls.len() == 2 && messages[3].tool_calls.len() == 1
+}
