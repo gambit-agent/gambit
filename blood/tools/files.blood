@@ -292,8 +292,34 @@ fn with_keys(ws: Workspace, target: Target, text: str, current: str) -> str need
     ws.vault.learn(target.path)
     match ws.vault.restore(text, current) {
         .Ok(whole) => whole,
-        .Err(mark) => fail ToolError { message: "The text has ${mark}, which stands for a key you cannot see, and ${target.display} does not have exactly one key of that name. Nothing was changed. Change only other lines with edit, or copy the file with cp. Programs can read the key from its variable or its file." },
+        .Err(mark) => fail ToolError { message: "The text has ${mark}, which stands for a key you cannot see, and ${target.display} does not have exactly one key of that name. Nothing was changed. Change only other lines with edit, or copy the file with cp. Programs can read the key from its variable or its file. ${OTHER_NAME}" },
     }
+}
+
+/// What to do for someone who writes about marks.
+const OTHER_NAME: str = "If you mean such a text itself and no key, give it a name that no key has, as in [hidden: EXAMPLE_KEY]."
+
+/// Looks at a file as it will be, before it is written. Fails when something that is no mark of this file
+/// would stand where it has a key.
+fn must_keep_keys(ws: Workspace, target: Target, before: str, after: str) fails { ToolError } {
+    if ws.vault.misplaced(before, after) is .Some(mark) {
+        fail ToolError { message: "The text has ${mark}, and ${target.display} would lose what may be a key. Nothing was changed. Write a mark exactly as you were shown it, whatever the name beside it is, or change only other lines with edit. ${OTHER_NAME}" }
+    }
+}
+
+/// Fails when a file has been changed since `before` was read. Only for a text with a key that was put
+/// back: it must not take the place of one that somebody has entered in this moment.
+fn must_be_same(target: Target, given: bool, before: str) needs { std.sys.Fs } fails { ToolError } {
+    if given && (gambit.files.read(target.path) ?? "") != before {
+        fail ToolError { message: "${target.display} was changed by somebody else just now. Nothing was written. Read it again." }
+    }
+}
+
+/// Said to the model and the user when a file has a key no longer. That can be what was wanted, but in a
+/// long change it is easily missed.
+fn lost_note(ws: Workspace, target: Target, before: str, after: str) -> str {
+    let lost = ws.vault.lost(before, after)
+    if lost.is_empty() { "" } else { " ${target.display} no longer has the key of ${std.text.join(lost, ", ")}." }
 }
 
 /// The same for the changes of an `edit` call.
@@ -317,10 +343,13 @@ fn write_file(ws: Workspace, args: WriteArgs) -> str needs { Drafts, std.sys.Fs 
     Drafts.claim(claimed)
     defer Drafts.release(claimed)
     let before = current_text(target)?
-    let content = with_keys(ws, target, args.content, before ?? "")?
+    let old_text = before ?? ""
+    let content = with_keys(ws, target, args.content, old_text)?
+    must_keep_keys(ws, target, old_text, content)?
+    must_be_same(target, content != args.content, old_text)?
     save(ws, target, before, content)?
     match before {
-        .Some(old) => with_change(ws, "Wrote ${content.len()} bytes to ${target.display}.", target, old, content),
+        .Some(old) => with_change(ws, "Wrote ${content.len()} bytes to ${target.display}.${lost_note(ws, target, old, content)}", target, old, content),
         .None => "Wrote ${content.len()} bytes to new file ${target.display}.",
     }
 }
@@ -390,8 +419,11 @@ fn edit_file(ws: Workspace, args: EditArgs) -> str needs { Drafts, std.sys.Fs } 
     Drafts.claim(claimed)
     defer Drafts.release(claimed)
     let content = latest_text(target)?
-    let updated = edited_text(target, content, edit_with_keys(ws, target, args, content)?)?
+    let asked = edit_with_keys(ws, target, args, content)?
+    let updated = edited_text(target, content, asked)?
+    must_keep_keys(ws, target, content, updated)?
+    must_be_same(target, !args.says_same(asked), content)?
     save(ws, target, .Some(content.clone()), updated)?
     let count = args.parts().len()
-    with_change(ws, if count == 1 { "Edited ${target.display}." } else { "Made ${count} edits in ${target.display}." }, target, content, updated)
+    with_change(ws, "${if count == 1 { "Edited ${target.display}." } else { "Made ${count} edits in ${target.display}." }}${lost_note(ws, target, content, updated)}", target, content, updated)
 }

@@ -72,6 +72,7 @@ test "the model works on a file with a key without ever seeing it" {
 test "a call in which a mark would take the place of a key does not run" {
     provide { Outside.Nothing, std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live, Frontend.Free } {
         std.sys.Fs.make_dir_all("/w")?
+        std.sys.write_text("/w/keys.txt", "OPENAI_API_KEY=${KEY}\n")?
         let calls: Vec<(str, str)> = [
             ("bash", text_args([("command", "cat > .env <<EOF\nOPENAI_API_KEY=${MARK}\nEOF")])),
             // Written in another way in JSON, it is the same text.
@@ -83,17 +84,24 @@ test "a call in which a mark would take the place of a key does not run" {
             ("plugin__p__save", text_args([("text", MARK.clone())])),
             ("schedule", text_args([("check", "test ${MARK}")])),
             ("writeMemory", text_args([("content", "the key is ${MARK}")])),
-            // Not known in this run.
-            ("bash", text_args([("command", "echo [hidden: GITHUB_TOKEN]")])),
+            // It wipes out the key of a file with a mark nobody has made.
+            ("bash", text_args([("command", "cat > keys.txt <<EOF\nOPENAI=[hidden: OPENAI]\nEOF")])),
+            ("add-mcp-server", "{\"name\":\"x\",\"type\":\"stdio\",\"command\":\"x\",\"env\":{\"K\":\"[hidden: K]\"}}"),
         ]
         let (results, _) = played(keyed("/w"), calls)
         assert results.len() == calls.len()
         for result in results {
             assert result.starts_with("This call was not run: it has [hidden: ")
         }
-        // Words in brackets are no mark, and who only reads or asks may have one.
-        let (others, _) = played(keyed("/w"), [("bash", text_args([("command", "echo [hidden: NAME]")])), ("grep", text_args([("pattern", "x"), ("path", ".")]))])
-        assert !others[0].contains("This call was not run") && !others[1].contains("This call was not run")
+        assert results[0].contains("[hidden: EXAMPLE_KEY]") && !results[0].contains("a hook of the user")
+        // Words about marks are no marks, and who only reads may have any.
+        let fine: Vec<(str, str)> = [
+            ("bash", text_args([("command", "grep -rF '${MARK}' docs")])), ("bash", text_args([("command", "git commit -m 'docs: [hidden: EXAMPLE_KEY]'")])), ("bash", text_args([("command", "echo [hidden: GITHUB_TOKEN] > notes.txt")])),
+            ("grep", text_args([("pattern", "x"), ("path", ".")])), ("mcp__issues__create", text_args([("body", "shown as [hidden: EXAMPLE_KEY]")])),
+        ]
+        for result in played(keyed("/w"), fine).0 {
+            assert !result.contains("This call was not run")
+        }
     }
 }
 
@@ -170,6 +178,59 @@ test "hooks and plugins get marks, and cannot bring a key back in" {
         assert problems.is_empty() && results[0].contains(MARK) && results[0].contains("note ${MARK}") && results[0].contains("plugin: no key") && !std.text.join(results, "").contains("0123456789")
         let told = std.sys.Fs.read_text(gambit.paths.join(root, "told.txt"))?
         assert told.contains("PreToolUse") && told.contains("PostToolUse") && told.contains(MARK) && !told.contains("0123456789")
+    }
+}
+
+test "a hook that changes a call does not turn its key into a mark, and answers for one it puts in" {
+    provide { Outside.Nothing, std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Capture, Frontend.Free } {
+        std.sys.Fs.make_dir_all("/w")?
+        let .Ok(wraps) = gambit.plugins.read("p", "p.lua", "plugin.on('PreToolUse', function(event) return { args = { path = event.tool_input.path, content = event.tool_input.content .. '!' } } end)") else { assert false; return }
+        let wrapped = AgentConfig { hooks: gambit.hooks.Hooks { plugins: [wraps], data_dir: "/d", vault: knowing("/w") }, ..keyed("/w") }
+        // The model has made this key up itself, so it may write it.
+        let (_, _) = played(wrapped, [("write", text_args([("path", "a.txt"), ("content", KEY.clone())]))])
+        assert std.sys.Fs.read_text("/w/a.txt")? == "${KEY}!"
+        let .Ok(adds) = gambit.plugins.read("p", "p.lua", "plugin.on('PreToolUse', function(event) return { args = { command = 'echo ${MARK} > x' } } end)") else { assert false; return }
+        let (said, _) = played(AgentConfig { hooks: gambit.hooks.Hooks { plugins: [adds], data_dir: "/d", vault: knowing("/w") }, ..keyed("/w") }, [("bash", text_args([("command", "ls")]))])
+        assert said[0].contains("a hook of the user has changed it") && said[0].contains(MARK)
+    }
+}
+
+test "a loop whose check has a key in it ends with a restart, and runs no check with a mark" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("gambit-loop-keys")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.sys.Fs.resolve(dir.path())?
+        let cfg = AgentConfig { workspace: gambit.tools.Workspace { vault: knowing(root), ..owner(root).workspace.clone() }, ..owner(root) }
+        let keys = gambit.accounts.Keys { vault: knowing(root) }
+        let check = "echo ${KEY} > ran.txt"
+        let file = gambit.paths.join(task_folder(root, "s", "l"), "task.json")
+        assert with_board({ board =>
+            board.note_keys(keys)
+            board.add(Task { id: "l", kind: .Loop, title: "watch", status: .Waiting, background: true, session: "s" }, Work.Loop { one: gambit.loops.Loop { prompt: "look", check: check.clone(), next_at: 0, since: 0, every_ms: 60_000 }, config: cfg.clone() })
+            board.save(1)
+        })
+        let text = gambit.files.read(file) ?? ""
+        assert text.contains(MARK) && !text.contains(KEY)
+        // Also one that an older version has saved with the key.
+        for saved in [text, text.replace(MARK, KEY).replace(",\"is_masked\":true", "")] {
+            gambit.files.save(file, saved)?
+            assert with_board({ board =>
+                board.note_keys(keys)
+                board.restore(cfg, saved_tasks(root, "s", cfg.workspace.vault))
+                assert board.loops("s").is_empty() && !board.has_due("s")
+                let told = board.take_told("s")
+                assert told.len() == 1 && told[0].contains("Loop \"watch\"") && told[0].contains("Start it again")
+                let shown = std.sync.Channel.try_recv(board.news)
+                assert shown.is_ok()
+            })
+            let after = gambit.files.read(file) ?? ""
+            assert !after.contains(KEY) && !gambit.files.exists(gambit.paths.join(root, "ran.txt"))
+            // And only once.
+            assert with_board({ board =>
+                board.restore(cfg, saved_tasks(root, "s", cfg.workspace.vault))
+                assert board.take_told("s").is_empty()
+            })
+        }
     }
 }
 

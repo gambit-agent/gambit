@@ -259,9 +259,9 @@ fn plain_command(ws: Workspace, command: Command) -> std.sys.Command {
     cmd
 }
 
-/// Has the vault look after the `.env` files that a command names. Nobody else knows of those in folders
-/// below: `cat api/.env` and `cd api && . .env` would show keys that are in no other place.
-fn learn_from(ws: Workspace, command: Command) needs { std.sys.Fs } {
+/// The files a command names, as far as that can be seen without running it. A folder it goes to counts.
+fn files_named(command: Command) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
     let folders: Vec<str> = [command.folder.clone()]
     let before = ""
     let text = command.text.clone()
@@ -271,16 +271,47 @@ fn learn_from(ws: Workspace, command: Command) needs { std.sys.Fs } {
     for word in text.split_whitespace() {
         if before == "cd" {
             folders.push(gambit.paths.resolve(folders[folders.len() - 1], word))
-        } else if gambit.secrets.is_env_file(std.path.file_name(word) ?? "") {
+        } else if !word.starts_with("-") {
             for folder in folders {
                 let path = gambit.paths.resolve(folder, word)
-                if gambit.files.exists(path) {
-                    ws.vault.learn(path)
+                // Not a pipe or a device: nobody knows when those end.
+                let is_file = if (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))) is .Ok(stat) { stat.kind is .File && stat.len <= MAX_LOOKED_AT } else { false }
+                if is_file && !out.contains(path) {
+                    out.push(path)
                 }
             }
         }
         before = word.clone()
     }
+    out
+}
+
+/// A larger file is not looked through for keys before a command runs.
+const MAX_LOOKED_AT: u64 = 1_000_000
+
+/// Has the vault look after the `.env` files that a command names. Nobody else knows of those in folders
+/// below: `cat api/.env` and `cd api && . .env` would show keys that are in no other place.
+fn learn_from(ws: Workspace, command: Command) needs { std.sys.Fs } {
+    if !command.text.contains("env") && !command.text.contains(".vars") {
+        return
+    }
+    for path in files_named(command) {
+        // Of a name that is none of such a file it takes no note.
+        ws.vault.learn(path)
+    }
+}
+
+/// Whether a command names a file with a key in it. Then a text in it that looks like a mark is about to
+/// take the place of that key, whatever its name.
+pub fn names_a_key(ws: Workspace, arguments: str) -> bool needs { std.sys.Fs } {
+    let args = parse_args<BashArgs>(arguments) ?? return false
+    let command = command_of(ws, args) ?? return false
+    let files = files_named(command)
+    for path in files {
+        ws.vault.learn(path)
+    }
+    ws.vault.look()
+    files.any { path => ws.vault.finds(gambit.files.read(path) ?? "") }
 }
 
 /// With what holds the sandbox until `gambit.sandbox.finish`.

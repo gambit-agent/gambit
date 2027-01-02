@@ -48,6 +48,9 @@ pub struct SavedTask {
     output: str = "",
     agent: Option<SavedAgent> = .None,
     repeats: Option<gambit.loops.Loop> = .None,
+    /// The check of the loop has a key in it, and here there is a mark instead. It cannot run like that.
+    @std.Json(omit_empty)
+    is_masked: Option<bool> = .None,
     review: Option<gambit.review.Plan> = .None,
     pub flow: Option<SavedFlow> = .None,
 }
@@ -151,7 +154,11 @@ fn Board.save(board: Board, number: u64) needs { std.sys.Fs } {
         return
     }
     let vault = board.vault()
-    let text = vault.hide("${std.json.encode(saved)}\n")
+    vault.look()
+    if saved.repeats is .Some(one) && vault.finds(one.check) {
+        saved.is_masked = .Some(true)
+    }
+    let text = vault.hide_latest("${std.json.encode(saved)}\n")
     let mark = std.hash.fnv1a(std.bytes.of_str(text))
     // An agent is saved before it waits for a place and again before it begins, mostly as the same.
     if mark == written {
@@ -173,9 +180,15 @@ fn Board.save(board: Board, number: u64) needs { std.sys.Fs } {
 /// The task kept in a folder. A damaged one must not keep the conversation from being opened.
 fn saved_task(folder: str, vault: gambit.secrets.Vault) -> Option<SavedTask> needs { std.sys.Fs } {
     // One of an older version can have keys in it.
-    let text = vault.hide_latest(gambit.files.read(gambit.paths.join(folder, "task.json")) ?? return .None)
+    let raw = gambit.files.read(gambit.paths.join(folder, "task.json")) ?? return .None
+    let text = vault.hide_latest(raw.clone())
     match try std.json.decode<SavedTask>(text) {
-        .Ok(saved) => .Some(saved),
+        .Ok(saved) => {
+            if text != raw && (try std.json.decode<SavedTask>(raw)) is .Ok(SavedTask { repeats: .Some(one), .. }) && vault.finds(one.check) {
+                saved.is_masked = .Some(true)
+            }
+            .Some(saved)
+        }
         .Err(_) => .None,
     }
 }
@@ -216,6 +229,10 @@ pub fn Board.restore(board: Board, base: AgentConfig, saved: Vec<SavedTask>) nee
     board.state.with { mut state => state.cut_off_team = found.clone() }
     for one in saved {
         if one.repeats is .Some(kept) {
+            if (one.is_masked ?? false) && !one.task.status.is_over() && !base.ends_with_turn && board.task(one.task.id).is_none() {
+                board.drop_masked_loop(one, kept, base)
+                continue
+            }
             // Loops have not stopped, they waited. They need a Gambit that stays open.
             if !one.task.status.is_over() && !base.ends_with_turn && board.task(one.task.id).is_none() {
                 board.add(Task { status: .Waiting, ..one.task.clone() }, Work.Loop { one: gambit.loops.Loop { phase: .Waiting, ..kept.clone() }, config: base.clone() })
@@ -276,6 +293,23 @@ pub fn Board.restore(board: Board, base: AgentConfig, saved: Vec<SavedTask>) nee
         }
     }
     board.changed.ring()
+}
+
+/// Puts a loop on the board as ended whose check had a key in it. The key was not written down, and a check
+/// with a mark in its place would ask for something else, or change a file. It is never due in the moment
+/// until it has ended.
+fn Board.drop_masked_loop(board: Board, one: SavedTask, kept: gambit.loops.Loop, base: AgentConfig) needs { std.sys.Fs } {
+    board.add(Task { status: .Waiting, ..one.task.clone() }, Work.Loop { one: gambit.loops.Loop { check: "", next_at: std.i64.MAX, phase: .Waiting, ..kept.clone() }, config: base.clone() })
+    let (number, note): (u64, Option<str>) = board.state.with { mut state =>
+        let i = find_entry(state, one.task.id) ?? return (0, .None)
+        let number = state.entries[i].number
+        let after = gambit.loops.After.Ended { summary: "Its check has a key in it", failed: true, note: "Its check has a key in it, which Gambit does not save, so it cannot go on after a restart. Start it again with the key taken from a variable or a file." }
+        (number, end_loop(mut state, number, after, std.perf.now_ns()))
+    }
+    board.tell_about_loop(note)
+    if number != 0 {
+        board.save(number)
+    }
 }
 
 /// What was at work when Gambit was closed, a line each, for the model. Told only once.

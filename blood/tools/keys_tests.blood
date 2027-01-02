@@ -85,6 +85,76 @@ test "no key gets into another file, and no mark" {
     }
 }
 
+test "a mark with another name or other spaces does not wipe the key out, whichever tool writes it" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed } {
+        let ws = folder()
+        let text = "A=1\nOPENAI_API_KEY=${KEY}\n"
+        put_file("/w/.env", text)
+        for wrong in ["OPENAI=[hidden: OPENAI]", "OPENAI_API_KEY=[hidden:OPENAI_API_KEY]", "OPENAI_API_KEY=[hidden: OPENAI_API_KEY ]"] {
+            let said = run(ws, false, "write", [("path", ".env"), ("content", "A=1\n${wrong}\n")])
+            assert said.contains("would lose what may be a key") && said.contains("exactly as you were shown it") && !said.contains(KEY)
+            let _ = run(ws, false, "edit", [("path", ".env"), ("oldString", "OPENAI_API_KEY=${MARK}"), ("newString", wrong.clone())])
+            let _ = run(ws, false, "patchFile", [("patch", "--- a/.env\n+++ b/.env\n@@ -2,1 +2,1 @@\n-OPENAI_API_KEY=${MARK}\n+${wrong}\n")])
+            assert preview(ws, "write", args_of([("path", ".env"), ("content", "A=1\n${wrong}\n")])).is_none()
+        }
+        assert file("/w/.env") == text
+        // Without a mark it is what the model wants, and everybody is told.
+        let shown = preview(ws, "write", args_of([("path", ".env"), ("content", "A=1\n")])) ?? ""
+        assert shown.contains("-OPENAI_API_KEY=${MARK}")
+        assert run(ws, true, "write", [("path", ".env"), ("content", "A=1\n")]).contains(".env no longer has the key of ${MARK}.")
+    }
+}
+
+test "text about marks can be written, and the model hears how" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed } {
+        let ws = folder([("OPENAI_API_KEY", KEY.clone())])
+        let said = run(ws, false, "write", [("path", "guide.md"), ("content", "such as ${MARK}\n")])
+        assert said.contains("[hidden: EXAMPLE_KEY]")
+        let _ = run(ws, true, "write", [("path", "guide.md"), ("content", "such as [hidden: EXAMPLE_KEY]\n")])
+        let _ = run(ws, true, "edit", [("path", "guide.md"), ("oldString", "such as"), ("newString", "such as [hidden: DB_PASSWORD] and")])
+        assert file("/w/guide.md") == "such as [hidden: DB_PASSWORD] and [hidden: EXAMPLE_KEY]\n"
+    }
+}
+
+test "a mark does not go over a key that is known no longer, even when the file has it as text" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed } {
+        let ws = folder()
+        let text = "# was ${MARK}\nkey: ${KEY}\n"
+        put_file("/w/run.yml", text)
+        let _ = run(ws, false, "write", [("path", "run.yml"), ("content", "# was ${MARK}\nkey: ${MARK}\n")])
+        let _ = run(ws, false, "edit", [("path", "run.yml"), ("oldString", KEY.clone()), ("newString", MARK.clone())])
+        assert file("/w/run.yml") == text
+    }
+}
+
+/// Has read the file before somebody else changed it.
+layer Drafts.Late(move text: str): Drafts {
+    fn claim(paths: Vec<str>) {}
+    fn release(paths: Vec<str>) {}
+    fn recall(path: str) -> Option<str> { .Some(text.clone()) }
+    fn keep(path: str, text: str) {}
+}
+
+test "a key that somebody enters during the write is not replaced by the old one" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed } {
+        let ws = folder()
+        let old = "A=1\nOPENAI_API_KEY=${KEY}\n"
+        put_file("/w/.env", old)
+        ws.vault.look()
+        let new = "A=1\nOPENAI_API_KEY=sk-FAKE-the-new-one-987\n"
+        put_file("/w/.env", new)
+        for (name, arguments) in [
+            ("write", args_of([("path", ".env"), ("content", "A=2\nOPENAI_API_KEY=${MARK}\n")])), ("edit", args_of([("path", ".env"), ("oldString", "A=1\nOPENAI_API_KEY=${MARK}"), ("newString", "A=2\nOPENAI_API_KEY=${MARK}")])),
+            ("patchFile", args_of([("patch", "--- a/.env\n+++ b/.env\n@@ -1,2 +1,2 @@\n-A=1\n+A=2\n OPENAI_API_KEY=${MARK}\n")])),
+        ] {
+            let stale = old.clone()
+            let result = provide { Drafts.Late(move stale) } { execute(ws, name, arguments, { _, _ => true }, { => false }) }
+            assert !result.ok && result.text.contains("changed by somebody else just now")
+        }
+        assert file("/w/.env") == new
+    }
+}
+
 test "a file that moves takes its key with it" {
     provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed } {
         let ws = folder()
