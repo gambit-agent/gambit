@@ -15,6 +15,7 @@ All entries may be left out. Unknown ones are kept when Gambit writes the file.
 | `spendingLimit` | none | US dollars a conversation may cost before Gambit asks, unless it has a limit of its own |
 | `agentModels` | `{}` | Models for kinds of agents, see below |
 | `compactionModel` | none | Model that summarizes long conversations, instead of the one in use |
+| `compactAt` | 85% of the window | Tokens from which on older messages are summarized, such as `200000` or `"200k"`; at least 30,000, and never later than at 85% of the model's window |
 | `autoReview` | `false` | Have a model judge risky calls before the user is asked. `/auto-review on` sets it |
 | `autoReviewModel` | none | Model for that, instead of the one in use |
 | `sandbox` | `false` | Confine the model's commands: `true`, or `{"enabled": true, "network": false, "writable": ["../other"]}`. Not on Windows: there is none, and commands would be refused |

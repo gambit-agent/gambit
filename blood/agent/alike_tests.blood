@@ -1,0 +1,142 @@
+namespace gambit.agent
+
+/// What a model was sent: in the turn, and for notes.
+@derive(std.Default)
+priv struct Sent {
+    steps: Vec<gambit.providers.ChatRequest> = [],
+    notes: Vec<gambit.providers.ChatRequest> = [],
+}
+
+/// Reads a file in each of `files` steps. `cached` is how many percent of a request it says it had in its
+/// cache, and `note` what it answers to whoever asks for one at the end of the conversation.
+layer Model.Cached(sent: view std.sync.Mutex<Sent>, files: u64, cached: u64, note: gambit.providers.Message): Model {
+    fn step(request: gambit.providers.ChatRequest, shown: bool) -> gambit.providers.Turn fails { gambit.providers.ChatError } {
+        let size = gambit.compaction.count_tokens(request.messages) + (request.system.len() + std.json.encode(request.tools).len()) / 4
+        let usage = gambit.providers.Usage { prompt_tokens: size, total_tokens: size, cache_read: size * cached / 100 }
+        if !shown {
+            sent.with { mut all => all.notes.push(request.clone()) }
+            let message = if request.tools.is_empty() { gambit.providers.assistant_message(.Some("from an excerpt"), []) } else { note.clone() }
+            return gambit.providers.Turn { message, usage, finish_reason: .None, model: .None, reasoning: "" }
+        }
+        let step = sent.with { mut all =>
+            all.steps.push(request.clone())
+            all.steps.len()
+        }
+        let calls: Vec<gambit.providers.ToolCall> = if step > files { [] } else { [gambit.providers.ToolCall { id: "c${step}", kind: "function", function: gambit.providers.FunctionCall { name: "read", arguments: "{\"path\":\"a.txt\"}" } }] }
+        gambit.providers.Turn { message: gambit.providers.assistant_message(.Some(if calls.is_empty() { "done" } else { "reading" }), calls), usage, finish_reason: .None, model: .None, reasoning: "" }
+    }
+    fn window(id: str) -> u64 { 1_000_000 }
+}
+
+priv fn written(text: str) -> gambit.providers.Message { gambit.providers.assistant_message(.Some(text.clone()), []) }
+
+priv fn early(session: str) -> AgentConfig needs { std.sys.Fs } {
+    gambit.files.save("/w/a.txt", "${"word ".repeat(19)}word\n".repeat(240)) ?? ()
+    AgentConfig { keys: gambit.accounts.Keys { data_dir: "/g" }, session: session.clone(), max_steps: 99, system_prompt: "You are Gambit.", compact_at: 40_000, reasoning_effort: .Some("high"), model_host: .Some("h"), ..config("openrouter:a/b") }
+}
+
+/// Runs a turn and gives what was sent.
+priv fn sent_for(cfg: AgentConfig, files: u64, cached: u64, note: gambit.providers.Message) -> Sent needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let sent = std.sync.Mutex.new(Sent {})
+    provide { Outside.Nothing, Frontend.Thrifty, Model.Cached(sent, files, cached, note) } {
+        let done = run_prompt(cfg, .None, [], "Read it. CONSTRAINT: change nothing")
+        assert done.error.is_none() && done.text.ends_with("done")
+    }
+    std.sync.Mutex.into_inner(move sent)
+}
+
+/// Whether `later` begins with all that `first` had.
+priv fn begins_like(later: gambit.providers.ChatRequest, first: gambit.providers.ChatRequest) -> bool {
+    later.messages.len() > first.messages.len() && later.messages.slice(0, first.messages.len()) == first.messages && later.system == first.system && later.tools == first.tools
+        && later.model == first.model && later.effort == first.effort && later.host == first.host && later.conversation == first.conversation && later.max_tokens == first.max_tokens && later.window == first.window
+}
+
+test "a summary begins exactly like the request before it, and ends with what is asked" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Capture } {
+        let all = sent_for(early("s"), 16, 90, written("from the inside"))
+        assert all.notes.len() >= 2
+        for note in all.notes {
+            assert all.steps.any({ step => begins_like(note, step) }) && !note.tools.is_empty()
+            assert (note.messages[note.messages.len() - 1].content ?? "").contains("handover note and nothing else")
+            // No more than one answer and its result were added to what is in the cache.
+            let longest: u64 = 0
+            for step in all.steps {
+                if begins_like(note, step) { longest = std.num.max(longest, step.messages.len()) }
+            }
+            assert note.messages.len() - longest == 3
+        }
+        assert (all.steps[all.steps.len() - 1].messages[0].content ?? "").contains("from the inside")
+    }
+}
+
+test "without a cache, with another model for it, or with another window, an excerpt is summarized" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Capture } {
+        let cfg = early("s")
+        for (base, cached) in [(cfg.clone(), 0u64), (AgentConfig { compaction_model: .Some("openrouter:c/d"), ..cfg.clone() }, 90u64), (AgentConfig { window: 50_000, ..cfg.clone() }, 90u64)] {
+            let all = sent_for(base, 12, cached, written("from the inside"))
+            assert !all.notes.is_empty() && !all.notes.any { note => !note.tools.is_empty() }
+        }
+        // The same model by name is the same model.
+        let same = sent_for(AgentConfig { compaction_model: .Some("openrouter:a/b"), ..cfg }, 12, 90, written("from the inside"))
+        assert !same.notes.any { note => note.tools.is_empty() }
+    }
+}
+
+test "a model that goes on with the work instead of writing a note is asked with an excerpt" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Capture } {
+        let call = gambit.providers.ToolCall { id: "x", kind: "function", function: gambit.providers.FunctionCall { name: "write", arguments: "{\"path\":\"b.txt\",\"content\":\"x\"}" } }
+        for note in [gambit.providers.assistant_message(.Some("I go on."), [call]), written(" ")] {
+            let all = sent_for(early("s"), 8, 90, note)
+            assert all.notes.len() == 2 && !all.notes[0].tools.is_empty() && all.notes[1].tools.is_empty() && all.notes[1].messages.len() == 1
+            assert (all.steps[all.steps.len() - 1].messages[0].content ?? "").contains("from an excerpt")
+            assert !(std.sys.Fs.exists("/w/b.txt") ?? true)
+        }
+    }
+}
+
+test "how a request began is good for five minutes, one conversation and one model" {
+    let request = gambit.providers.ChatRequest { model: "m", system: "S", messages: [gambit.providers.user_message("a")], conversation: "s", host: .Some("h"), effort: .Some("low") }
+    let last = Beginning.of(mut request, false, gambit.providers.Usage { prompt_tokens: 10, cache_read: 9 }, 1_000)
+    let plan = RequestPlan { model: "m", effort: .Some("high"), host: .Some("h") }
+    for (now, size, goes) in [(1_000i64, 50_000u64, true), (1_000 + CACHE_SURE_NS, 50_000u64, true), (1_001 + CACHE_SURE_NS, 50_000u64, false), (1_000i64, 90_000u64, false), (0i64, 50_000u64, false)] {
+        assert last.ask(plan, 100_000, size, [gambit.providers.user_message("a")], "N", now).is_some() == goes
+    }
+    for other in [RequestPlan { model: "n", effort: .None, host: .Some("h") }, RequestPlan { model: "m", effort: .None, host: .None }] {
+        assert last.ask(other, 100_000, 10, [], "N", 1_000).is_none()
+    }
+}
+
+test "the limit is what the user wants, and never above what the window holds" {
+    assert compact_limit(1_000_000, 0) == 850_000 && compact_limit(1_000_000, 180_000) == 180_000 && compact_limit(128_000, 180_000) == 108_800 && compact_limit(32_768, 0) == 27_852
+    // One that was learned counts as well.
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Capture } {
+        let cfg = early("s")
+        cfg.keys.narrow_window("openrouter:a/b", 40_000, 50_000)
+        let all = sent_for(AgentConfig { compact_at: 0, ..cfg }, 14, 0, written("x"))
+        for step in all.steps {
+            assert gambit.compaction.count_tokens(step.messages) < 40_000
+        }
+        assert all.notes.len() > 1
+    }
+}
+
+test "/compact after a turn reads the conversation from the cache, and only that one" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live } {
+        let ran = with_board({ board =>
+            let sent = std.sync.Mutex.new(Sent {})
+            provide { Outside.Nothing, Frontend.Thrifty, Model.Cached(sent, 3, 90, written("from the inside")) } {
+                let cfg = early("s")
+                let done = run_prompt(cfg, .Some(board), [], "Read it.")
+                let compacted = compact_now(cfg, .Some(board), done.messages.clone(), "")
+                assert compacted.done && (compacted.messages[0].content ?? "").contains("from the inside")
+                let other = compact_now(AgentConfig { session: "t", ..cfg.clone() }, .Some(board), done.messages.clone(), "")
+                assert other.done && (other.messages[0].content ?? "").contains("from an excerpt")
+                // An agent of the same conversation has another beginning.
+                assert board.beginning(cfg).is_some() && board.beginning(AgentConfig { me: "a1", ..cfg.clone() }).is_none() && board.beginning(AgentConfig { side: true, ..cfg }).is_none()
+            }
+            let all = std.sync.Mutex.into_inner(move sent)
+            assert all.notes.len() == 2 && begins_like(all.notes[0], all.steps[all.steps.len() - 1]) && !all.notes[0].system.is_empty()
+        })
+        assert ran
+    }
+}
