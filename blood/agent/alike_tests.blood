@@ -191,6 +191,39 @@ test "a note that was cut off is none, whatever the provider calls that" {
     }
 }
 
+/// Reads a file in each step, and turns down every request for a note with a word that has a key in it.
+layer Model.Repeating(steps: view std.sync.Mutex<Vec<u64>>): Model {
+    fn step(request: gambit.providers.ChatRequest, shown: bool) -> gambit.providers.Turn fails { gambit.providers.ChatError } {
+        // Only the one that begins like the conversation has its tools.
+        if !shown {
+            fail gambit.providers.ChatError.Status { status: 402, detail: if request.tools.is_empty() { "an excerpt" } else { "no credits for shop-9x8y-1a2b3c" }, wait_ms: .None }
+        }
+        let size = gambit.compaction.count_tokens(request.messages)
+        let count = steps.with { mut all =>
+            all.push(size)
+            all.len()
+        }
+        let calls: Vec<gambit.providers.ToolCall> = if count > 12 { [] } else { [gambit.providers.ToolCall { id: "c${count}", kind: "function", function: gambit.providers.FunctionCall { name: "read", arguments: "{\"path\":\"a.txt\"}" } }] }
+        gambit.providers.Turn { message: gambit.providers.assistant_message(.Some("done"), calls), usage: gambit.providers.Usage { prompt_tokens: size, total_tokens: size, cache_read: size * 9 / 10 }, finish_reason: .None, model: .None, reasoning: "" }
+    }
+    fn window(id: str) -> u64 { 1_000_000 }
+}
+
+test "a provider that repeats a key when it refuses a note does not bring it to the user" {
+    let warnings: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new([])
+    let steps: std.sync.Mutex<Vec<u64>> = std.sync.Mutex.new([])
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live } {
+        let cfg = early("s")
+        cfg.workspace.vault = gambit.secrets.Vault.open([("SHOP_TOKEN", "shop-9x8y-1a2b3c")], [])
+        provide { Outside.Nothing, Frontend.Warned(warnings), Model.Repeating(steps) } {
+            let _ = run_prompt(cfg, .None, [], "Read it")
+        }
+    }
+    let _ = std.sync.Mutex.into_inner(move steps)
+    let told = std.text.join(std.sync.Mutex.into_inner(move warnings), " ")
+    assert told.contains("no credits for [hidden: SHOP_TOKEN]") && !told.contains("9x8y")
+}
+
 test "after a summary nothing is taken for cached, and a cached request for one counts as taken" {
     let sent = std.sync.Mutex.new(Sent {})
     provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Capture, Outside.Nothing, Frontend.Thrifty, Model.Cached(sent, 4, 90, written(INSIDE_NOTE)) } {

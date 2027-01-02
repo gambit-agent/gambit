@@ -1,0 +1,41 @@
+namespace gambit.paths
+
+struct Seen {
+    stats: std.Map<str, Result<std.sys.Stat, std.sys.IoKind>> = std.Map.new(),
+    places: std.Map<str, Result<str, std.sys.IoKind>> = std.Map.new(),
+}
+
+/// The disk, looked at once for each path. For one decision, in which many rules ask for the same folders, and
+/// for no longer: what changes in the meantime is not seen.
+pub layer std.sys.Fs.Once(): std.sys.Fs needs { std.sys.Fs } {
+    let seen: std.sync.Shared<std.sync.Mutex<Seen>> = std.sync.Shared.new_mutex(Seen {})
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } {
+        let known = std.sync.Shared.with_mutex(seen, { mut all => (try all.stats.get(path)).ok() })
+        let found = known ?? match try std.sys.Fs.stat(path) {
+            .Ok(stat) => .Ok(stat),
+            .Err(error) => .Err(error.kind),
+        }
+        if known.is_none() {
+            std.sync.Shared.with_mutex(seen, { mut all => all.stats.insert(path.clone(), found.clone()) })
+        }
+        match found {
+            .Ok(stat) => stat,
+            .Err(kind) => fail std.sys.IoError { kind, path: path.clone() },
+        }
+    }
+    fn resolve(path: str) -> str fails { std.sys.IoError } {
+        let known = std.sync.Shared.with_mutex(seen, { mut all => (try all.places.get(path)).ok() })
+        let found = known ?? match try std.sys.Fs.resolve(path) {
+            .Ok(place) => .Ok(place),
+            .Err(error) => .Err(error.kind),
+        }
+        if known.is_none() {
+            std.sync.Shared.with_mutex(seen, { mut all => all.places.insert(path.clone(), found.clone()) })
+        }
+        match found {
+            .Ok(place) => place,
+            .Err(kind) => fail std.sys.IoError { kind, path: path.clone() },
+        }
+    }
+    ..
+}
