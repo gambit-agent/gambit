@@ -349,7 +349,7 @@ priv fn read_and_answer() -> Vec<str> {
     }
 }
 
-test "a run says how many requests it made and how much came from the cache" {
+test "a run says how many steps it took and how much came from the cache" {
     provide { std.sys.Host, std.os.Libc, pty.PtySys, std.sys.ProcSys, std.tasks.PoolTasks, http.DnsLookup, crypto.Unaudited, tls.Unaudited, http.tls.Live, http.Client.Reactor(gambit.providers.client_config()), gambit.session.AgentFiles } {
         let answers = read_and_answer()
         answers.append_move(read_and_answer())
@@ -386,24 +386,22 @@ test "every request of a run begins like the one before it, and has nothing for 
     provide { std.sys.Host, std.os.Libc, pty.PtySys, std.sys.ProcSys, std.tasks.PoolTasks, http.DnsLookup, crypto.Unaudited, tls.Unaudited, http.tls.Live, http.Client.Reactor(gambit.providers.client_config()), gambit.session.AgentFiles } {
         let answers = read_and_answer()
         answers.append_move(read_and_answer())
-        answers.append_move(read_and_answer())
         let asked = record([
             ["-p", "look", "--model", "m", "--output-format", "json"],
             ["-p", "again", "-c", "--model", "m", "--output-format", "json"],
-            ["-p", "look", "--model", "m", "--output-format", "stream-json", "--verbose"],
         ], answers)?.questions
-        assert asked.len() == 6
+        assert asked.len() == 4
         // What the provider has cached is used again, also by a later run of the conversation.
         let sent: Vec<str> = []
-        for question in asked.slice(0, 4) {
+        for question in asked {
             let messages = (question.get_view("messages") ?? question).encode()
             let all = "${(question.get_view("tools") ?? question).encode()}${messages[0..messages.len() - 1]}"
             assert sent.is_empty() || all.starts_with(sent[sent.len() - 1])
             sent.push(all)
         }
         let (system, tools) = (system_in(asked[0]), tools_in(asked[0]))
-        assert system.contains("- `bash` — ") && !system.contains("updateTodos") && !system.contains("## Tool preambles") && !system.contains("You work asynchronously")
-        assert tools.contains("bash") && tools.contains("runAgents") && tools.contains("writeMemory") && !tools.contains("updateTodos")
+        assert system.contains("- `bash` — ") && !system.contains("## Tool preambles") && !system.contains("You work asynchronously")
+        assert tools.contains("bash") && tools.contains("runAgents") && tools.contains("writeMemory")
         for line in system.lines() {
             // Each tool it is told about is there.
             if line.starts_with("- `") && line.contains(" — ") {
@@ -411,8 +409,38 @@ test "every request of a run begins like the one before it, and has nothing for 
             }
         }
         // It is sent with every step, so it must not grow unnoticed.
-        assert text_in(asked[0], "tools").len() + system.len() < 36_500
-        // A program that gets the calls can show the list.
-        assert tools_in(asked[4]).contains("updateTodos") && system_in(asked[4]).contains("**Todo list**")
+        assert text_in(asked[0], "tools").len() + system.len() < 38_000
+    }
+}
+
+/// An answer with this message in it.
+priv fn said(message: str) -> str {
+    "data: {\"id\":\"1\",\"choices\":[{\"index\":0,\"delta\":${message},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":1,\"total_tokens\":11}}\n\ndata: [DONE]\n\n"
+}
+
+test "a todo list goes on after a summary, in a run nobody sees it in, with the tool for it" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, std.sys.ProcSys, std.tasks.PoolTasks, http.DnsLookup, crypto.Unaudited, tls.Unaudited, http.tls.Live, http.Client.Reactor(gambit.providers.client_config()), gambit.session.AgentFiles } {
+        let asked = record([
+            ["-p", "begin", "--model", "m", "--output-format", "json"],
+            ["-p", "plan it", "-c", "--model", "m", "--output-format", "stream-json", "--verbose"],
+            ["-p", "/compact", "-c", "--model", "m", "--output-format", "json"],
+            ["-p", "go on", "-c", "--model", "m", "--output-format", "json"],
+        ], [said("{\"content\":\"${"a".repeat(40_000)}\"}"), said(called(1, "updateTodos", "{\"todos\":[{\"content\":\"write the tests\",\"status\":\"in_progress\"}]}")), said("{\"content\":\"planned\"}"), said("{\"content\":\"Summary.\"}"), said("{\"content\":\"done\"}")])?.questions
+        assert asked.len() == 5
+        let last = asked[4]
+        // The list is in the summary, by the name of its tool.
+        assert text_in(last, "messages").contains("as last set with updateTodos") && text_in(last, "messages").contains("[~] write the tests")
+        assert tools_in(last).contains("updateTodos") && system_in(last).contains("- `updateTodos` — ")
+    }
+}
+
+test "an agent of a run says why it makes a call, and the run itself does not" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, std.sys.ProcSys, std.tasks.PoolTasks, http.DnsLookup, crypto.Unaudited, tls.Unaudited, http.tls.Live, http.Client.Reactor(gambit.providers.client_config()), gambit.session.AgentFiles } {
+        let asked = record([["-p", "ask someone", "--model", "m", "--output-format", "json"]], [
+            said(called(1, "spawnAgent", "{\"description\":\"look\",\"prompt\":\"look\"}")), said("{\"content\":\"found\"}"), said("{\"content\":\"done\"}"),
+        ])?.questions
+        let told: Vec<bool> = asked.map { question => system_in(question).contains("## Tool preambles") }
+        assert told == [false, true, false]
+        assert !system_in(asked[1]).contains("You work asynchronously")
     }
 }
