@@ -31,16 +31,19 @@ test "a folder called ~ in the workspace is meant first" {
     }
 }
 
-test "the paths of a patch are plain, and its lines stay" {
-    provide { std.sys.MemFs } {
-        let patch = "*** Begin Patch\n--- ~/a.md\t2026\n+++ b/~/a.md\n@@ -1,2 +1,1 @@\n--- ~/gone\n ~/kept\n--- /dev/null\n+++ ~/new.md\n@@ -0,0 +1 @@\n+x\n*** End Patch"
-        let plain = plain_arguments(AT_HOME, "patchFile", std.json.encode(PatchText { patch }))
-        let args = parse_args<PatchArgs>(plain)?
-        assert patch_targets(args) == ["/home/me/a.md", "/home/me/new.md"]
-        assert args.patch.contains("@@ -1,2 +1,1 @@\n--- ~/gone\n ~/kept\n--- /dev/null\n+++ /home/me/new.md")
+test "a patch is taken as it is, or refused with the path to write" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed } {
+        gambit.files.save("/w/a.md", "a\n")?
+        let patch = "*** Begin Patch\r\n--- a/a.md\t2026\r\n+++ b/a.md\r\n@@ -1 +1 @@\r\n-a\r\n+~/b\r\n*** End Patch\n"
+        for (from, to) in [("a/a.md", "~/a.md"), ("b/a.md", "b/~/a.md"), ("b/a.md", "~/new.md")] {
+            let arguments = std.json.encode(PatchText { patch: patch.replace(from, to) })
+            assert plain_arguments(AT_HOME, "patchFile", arguments) == arguments
+            let said = run_plain_call(AT_HOME, "patchFile", arguments).text
+            assert said.starts_with("A patch cannot name ~/") && said.contains("Write /home/me/") && std.sys.Fs.read_text("/w/a.md")? == "a\n"
+        }
+        assert run_plain_call(AT_HOME, "patchFile", std.json.encode(PatchText { patch })).ok && std.sys.Fs.read_text("/w/a.md")? == "~/b\n"
+        // Beside a patch without headers, the path is one like any other.
         assert plain_arguments(AT_HOME, "patchFile", "{\"path\":\"~/a.md\",\"patch\":\"@@ -1 +1 @@\\n-a\\n+b\"}").starts_with("{\"path\":\"/home/me/a.md\"")
-        let usual = "{\"patch\":\"--- a/x\\r\\n+++ b/x\\r\\n@@ -1 +1 @@\\n-a\\n+b\\n\"}"
-        assert plain_arguments(AT_HOME, "patchFile", usual) == usual
     }
 }
 
@@ -115,15 +118,6 @@ test "on Windows a path of Git Bash is one of its disk" {
         for name in ["read", "write"] {
             assert run_plain_call(ws, name, arguments_of("/c/out/a.md")).text.starts_with("Access denied: C:/out/a.md")
         }
-    }
-}
-
-test "only the path in the header of a patch changes" {
-    provide { std.sys.MemFs } {
-        let patch = "*** Begin Patch\r\n--- a/~/a.md\t2026-12-31 10:00\r\n+++ ~/a.md\r\n@@ -1 +1 @@\r\n-~/a\r\n+b\r\n*** End Patch\r\n\n"
-        let plain = parse_args<PatchArgs>(plain_arguments(AT_HOME, "patchFile", std.json.encode(PatchText { patch: patch.clone() })))?.patch
-        assert plain == patch.replace("--- a/~/a.md", "--- /home/me/a.md").replace("+++ ~/a.md", "+++ /home/me/a.md")
-        assert patch_targets(PatchArgs { patch: plain }) == ["/home/me/a.md"]
     }
 }
 
