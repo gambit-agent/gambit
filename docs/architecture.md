@@ -131,6 +131,9 @@ conversation, searches in many files, edits, scripts, images, many agents, a pro
    message and not put into the system prompt, where it would cost the provider's cache.
    For the same reason the system prompt and the list of tools are settled with the first request and
    kept. A new server, skill, memory or goal is told at the end (`blood/agent/start.blood`).
+   What they have follows from the window of the model, and so does the length of results
+   (`blood/agent/compose.blood`). A server of the user's own is asked for its window before that. The start is
+   made anew when the window has become too small for it, or is no longer small.
 2. `gambit.agent.run_turn` asks the model, runs the tools it calls, and goes on until it answers
    without calling any, or 200 steps are over. Between two steps it reads new messages of the user and
    reports of agents, checks the spending limit, and summarizes older messages when the window is 85%

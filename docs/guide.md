@@ -248,7 +248,21 @@ For a rule everyone on a repository should follow, use `AGENTS.md` instead.
 
 ![What fills the window: instructions, project docs, tools, messages, replies and tool results](images/context.png)
 
-`/context` shows what fills the context window: instructions, project docs, memory, tools, your messages and attached files, replies and tool results. Below that are the largest single items and tool definitions, and what would free up room. Sizes are estimates; after a request, the provider's own count is shown as well. It also says how large the window is and who says so, and from when on older messages are summarized. All of it is sent with every request, so a smaller context also costs less.
+`/context` shows what fills the context window: instructions, project docs, memory, tools, your messages and attached files, replies and tool results. Below that are the largest single items and tool definitions, and what would free up room. Sizes are estimates; after a request, the provider's own count is shown as well. It also says how large the window is and who says so, from when on older messages are summarized, and what a [small window](#small-windows) has no room for. All of it is sent with every request, so a smaller context also costs less.
+
+## Small windows
+
+Models on your own computer often have a small window. With less than 40,000 tokens, a conversation begins with less, so that there is room for the work:
+
+- **Tools:** only those that read, write, edit and search files and run commands. The model loads others when it needs them, also skills and the tools of MCP servers.
+- **Large groups of tools**, such as those for agents, are not offered to the model. A command such as `/team` still loads them, and Gambit says how much of the window they take. A group that would take more than 15% of the window cannot be loaded. The command then goes on without it, and Gambit says so.
+- **Instructions:** only the most important rules. Of a long `AGENTS.md` and of many memories, the model gets the beginning and the headings or names of the rest, and is told where to read all of it. So put what matters most first.
+
+With 40,000 to 128,000 tokens, a conversation begins as usual. Only when that takes more than a fifth of the window is something shortened or left out, such as a long `AGENTS.md`.
+
+With less than 128,000 tokens, results are shorter, too: one takes at most about a tenth of the window, and all of one step about a quarter. A search says how many hits there are, and the model can read the rest from a file.
+
+`/context` lists what was left out. When there is no room to work at all, Gambit sends nothing and says how large the window has to be. [Settings](configuration.md#settings) has how to set the window by hand.
 
 ## Long conversations
 
@@ -369,11 +383,11 @@ The agent can load pages with `webFetch` and search with `webSearch`. Both ask f
 
 When the model asks for several things in one step, commands, web pages, web searches, tools of MCP servers and agents run at the same time. Changes of files, commands that change git and questions to you come one after the other.
 
-Tools read and change files only inside the workspace, except that `viewImage` can [open images elsewhere](permissions.md#images-outside-of-the-folder) and `read` opens the [saved output](#long-output-of-commands) of commands, installed [skills](skills.md) and saved memories. A path can begin with `~/`, and on Windows with `/c/`; [some others](permissions.md#paths-on-windows) are refused there. They never change what is in `.git`. When you start Gambit in a folder of a repository you trust, they [reach the rest of it](permissions.md#folders-inside-a-repository), too. A conversation begins with the tools for files, commands, web pages, todos and questions. The others, such as those for agents, memory, Plan mode and MCP servers, are loaded when they are needed; see [Tools on demand](mcp.md#tools-on-demand).
+Tools read and change files only inside the workspace, except that `viewImage` can [open images elsewhere](permissions.md#images-outside-of-the-folder) and `read` opens the [saved output](#long-output-of-commands) of commands, installed [skills](skills.md) and saved memories. A path can begin with `~/`, and on Windows with `/c/`; [some others](permissions.md#paths-on-windows) are refused there. They never change what is in `.git`. When you start Gambit in a folder of a repository you trust, they [reach the rest of it](permissions.md#folders-inside-a-repository), too. A conversation begins with the tools for files, commands, web pages, todos and questions. The others, such as those for agents, memory, Plan mode and MCP servers, are loaded when they are needed; see [Tools on demand](mcp.md#tools-on-demand). In a [small window](#small-windows) it begins with fewer.
 
 ## Long output of commands
 
-The model gets up to 30,000 bytes of what a command prints, and about 100,000 for all commands of one step: the beginning and the end, with repeated blocks shown once. The rest is in a file that the result names, and `read` opens it in parts. It also works after `--continue`, but not in a fork of the conversation.
+The model gets up to 30,000 bytes of what a command prints, and about 100,000 for all commands of one step: the beginning and the end, with repeated blocks shown once. With a window of less than 128,000 tokens it can be [less](#small-windows). The rest is in a file that the result names, and `read` opens it in parts. It also works after `--continue`, but not in a fork of the conversation.
 
 These files are in the `output` folder of the conversation, up to 64 MB for a command, and are deleted with it. Keys that Gambit knows are [hidden](permissions.md#hidden-keys) in them, but they can contain other secrets that a command has printed.
 

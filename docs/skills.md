@@ -4,7 +4,7 @@ A skill is a set of instructions that the model loads when a task needs them, su
 
 Agent Skills follow the [agentskills.io](https://agentskills.io) specification: each skill is a directory containing a `SKILL.md` file with YAML frontmatter (`name`, `description`) plus any supporting `scripts/`, `references/`, or `assets/`. Gambit uses progressive disclosure to keep the context window small:
 
-1. **Catalog (~100 tokens per skill)** — discovered skills are listed with name, scope and description in the description of the `activateSkill` tool, where scope is `project`, `user` or `builtin`. The model sees the list up front. When there are only the built-in ones, they are loaded [on demand](mcp.md#tools-on-demand).
+1. **Catalog (~100 tokens per skill)** — discovered skills are listed with name, scope and description in the description of the `activateSkill` tool, where scope is `project`, `user` or `builtin`. The model sees the list up front. When there are only the built-in ones, they are loaded [on demand](mcp.md#tools-on-demand), and in a [small window](guide.md#small-windows) all are.
 2. **Instructions** — calling `activateSkill({ name })` returns the full `SKILL.md` body wrapped in `<skill_content>` tags, plus the skill's directory path and a `<skill_resources>` listing of bundled files.
 3. **Resources** — files inside the skill directory (scripts, references, assets) are loaded on demand via the existing `read` tool.
 

@@ -97,6 +97,9 @@ tens of thousands of tokens that way. So the model gets some tools only by name:
   `GAMBIT_MAX_DIRECT_MCP_TOKENS` changes that limit. With `0` they are always
   loaded on demand, and with a very high number never.
 
+With a window of less than 40,000 tokens, more of them wait, and all `mcp__` tools do,
+whatever that limit says; see [Small windows](guide.md#small-windows).
+
 Moving tools out of the request only happens when the on-demand set is worth at
 least 500 tokens, since the two loader tools would otherwise save nothing. What
 you ask for by name is there from the start: tools in `--allowed-tools` or in the

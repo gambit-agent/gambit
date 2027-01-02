@@ -76,14 +76,15 @@ layer Model.Lister: Model {
         gambit.providers.Turn { message, usage: gambit.providers.Usage {}, finish_reason: .None, model: .None, reasoning: "" }
     }
     fn window(id: str) -> u64 { 0 }
+    fn served(id: str, again: bool) -> u64 { 0 }
 }
 
 /// Does the work of the two agents.
-priv fn do_both(board: Board) needs { std.sys.Clock } {
+priv fn do_both(board: Board, n: str = "1") needs { std.sys.Clock } {
     while board.tasks("s").len() < 2 {
         std.sys.Clock.sleep(std.time.Duration { ns: 1_000_000 })
     }
-    board.finish(1, .Completed, "{\"n\":\"1\"}", "", 2)
+    board.finish(1, .Completed, "{\"n\":\"${n}\"}", "", 2)
     board.finish(2, .Completed, "{\"n\":\"2\"}", "", 2)
 }
 
@@ -118,6 +119,23 @@ test "the user gets the list at once, and the model only goes on when there is m
             let saved = std.sync.Mutex.into_inner(move heard)
             assert ran && saved.contains(MORE) == (count == 6)
         }
+    }
+}
+
+test "in a small window the user gets the whole list, and the model what there is room for" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Outside.Nothing, Model.Lister, Frontend.Thrifty } {
+        let ran = with_board({ board =>
+            let long = "7".repeat(9_000)
+            let outcome = scope {
+                let agents = fork { do_both(board, long) }
+                let outcome = run_prompt(AgentConfig { window: 16_000, ..lead() }, .Some(board), [], "list")
+                std.tasks.Task.join_ok(move agents)
+                outcome
+            }
+            let kept = outcome.messages.filter({ message => (message.content ?? "").contains("777") }).map { message => (message.content ?? "").len() }
+            assert outcome.text == "a=${long}\nb=2" && kept.len() == 1 && kept[0] <= 6_400
+        })
+        assert ran
     }
 }
 
@@ -291,6 +309,7 @@ layer Model.Hasty(seen: view std.sync.Mutex<Vec<str>>, waits: bool, fails: bool,
         gambit.providers.Turn { message: gambit.providers.assistant_message(.Some(said.clone()), calls), usage: gambit.providers.Usage { total_tokens: if full { 39_000 } else { 0 } }, finish_reason: .None, model: .None, reasoning: "" }
     }
     fn window(id: str) -> u64 { if full { 40_000 } else { 0 } }
+    fn served(id: str, again: bool) -> u64 { if full { 40_000 } else { 0 } }
 }
 
 /// Runs a prompt while `build` runs, which moved to the background by itself or not. Answers with

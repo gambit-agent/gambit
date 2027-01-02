@@ -300,7 +300,10 @@ The sidebar shows todos, changes, running work and cost. It needs 112 columns.
 
 - When the window is 85% full, older messages are summarized. `/settings compactAt 180k` or `70%` does it earlier. The user's requests and answers, active skills, files changed and read last, the plan, todos and running work are kept. `compactionModel` in `config.json` lets another model write the summary.
 - When a model turns a request down as too long, Gambit summarizes and asks again, up to three times in a row, and remembers the smaller window until it is closed. When no summary can be written now, the conversation stays as it is.
-- `/context` shows estimates, what the provider counted for the last request, where the size of the window comes from, and from when on messages are summarized. `contextWindow` under `models` in `config.json` sets the window of a model.
+- `/context` shows estimates, what the provider counted for the last request, where the size of the window comes from, and from when on messages are summarized. `contextWindow` under `models` in `config.json` sets the window of a model, at least 4,000 tokens.
+- With a window of less than 40,000 tokens, a conversation begins with `read`, `write`, `edit`, `grep`, `bash`, `findTools` and `useTool`, the most important rules, and a shortened `AGENTS.md` and memories when they are long. Other tools, skills and MCP tools are loaded with `findTools`. Groups that take more than 2% of the window are not offered, but load by name or with their command, such as `/team`; above 15% they cannot be loaded. `/context` lists what was left out.
+- With 40,000 to 128,000 tokens, something is shortened or left out only when the start takes more than a fifth of the window. Below 128,000, one result takes at most about a tenth of the window, and all of a step about a quarter.
+- When there is no room to work at all, Gambit sends nothing and says how large the window has to be. The user starts the server with a larger one or chooses another model.
 - OpenRouter tells the real cost. OpenAI, Anthropic, Bedrock and a custom provider are worked out from list prices (a custom server may also report its own cost). Requests without a known price add nothing to the total, so no limit stops them. ChatGPT, Codex, Z.AI, LM Studio and Ollama count as nothing.
 - At the spending limit Gambit asks whether to raise it, lift it or stop. A `-p` run stops.
 
@@ -377,13 +380,13 @@ Gambit remembers things between sessions as Markdown files in `~/.gambit/memory/
 Gambit uses the tools of MCP servers, over stdio and HTTP. The older HTTP with SSE is not supported, and Gambit is no server itself.
 
 - Servers are in `~/.gambit/mcp-servers.json`. The easiest way is to ask Gambit to add one. `/mcp` shows them and how they stand.
-- Their tools are called `mcp__<server>__<tool>`. When they are large together, only their names are sent and the model loads what it needs with `findTools` and `useTool`. `GAMBIT_MAX_DIRECT_MCP_TOKENS` sets how large (1,000 tokens).
+- Their tools are called `mcp__<server>__<tool>`. When they are large together, only their names are sent and the model loads what it needs with `findTools` and `useTool`. `GAMBIT_MAX_DIRECT_MCP_TOKENS` sets how large (1,000 tokens). With a window of less than 40,000 tokens it is always so.
 - `default`, `worker` and own agents without a list of tools can use them; `explorer` and `reviewer` cannot.
 - Calls go through the same permissions as all others.
 
 ## Project docs and the system prompt
 
-- `AGENTS.md` is read in every folder from the top of the repository down to where Gambit runs, up to 64,000 bytes (`PROJECT_DOC_MAX_BYTES`). `PROJECT_DOC_FALLBACK_FILENAMES` names other files to take where there is none.
+- `AGENTS.md` is read in every folder from the top of the repository down to where Gambit runs, up to 64,000 bytes (`PROJECT_DOC_MAX_BYTES`). `PROJECT_DOC_FALLBACK_FILENAMES` names other files to take where there is none. In a small window a long one is shortened to its beginning and headings, and the model is told to read the file.
 - `system.prompt.md` in the folder where Gambit runs adds to the built-in instructions, or replaces them when its header says `mode: replace`.
 "##,
         "gambit/references/permissions-and-hooks.md" => r#"# Permissions, trust and hooks
@@ -507,7 +510,7 @@ Exit code 0 goes on, 2 says no and gives the reason on stderr, anything else is 
 | `schedule` | Get a prompt later, or again and again. Only in the terminal UI |
 | `findTools`, `useTool` | Load and call tools that are only listed by name |
 
-Tools change files only inside the workspace, and nothing in `.git`. A path can begin with `~/`, and on Windows with `/c/`, but not in the header of a patch: write the full path there. `read`, `glob` and `grep` also open installed skills, those of the user that are links to another folder included. On Windows, file tools refuse paths on another computer (unless the workspace or home folder is there), devices such as `CON`, and names that end in a dot or a space or have a `:`. Started in a folder of a trusted repository, the file tools also reach the rest of it; only Auto-accept changes files there without asking, and with the sandbox or `--allowed-tools` it is only read. A result is cut after 60,000 characters, that of a command as described under "Long output of commands". A conversation begins with the tools for files, commands, pages, todos and questions. Those for agents, teams, workflows, loops, scripts, memory, Plan mode and managing MCP servers, and large sets of server tools, are only named: the model loads them with `findTools` when they are needed. A slash command such as `/team`, `@agent` and `--allowed-tools` bring theirs at once. A call goes through hooks, `allowed-tools`, rules and the permission mode, in agents as well.
+Tools change files only inside the workspace, and nothing in `.git`. A path can begin with `~/`, and on Windows with `/c/`, but not in the header of a patch: write the full path there. `read`, `glob` and `grep` also open installed skills, those of the user that are links to another folder included. On Windows, file tools refuse paths on another computer (unless the workspace or home folder is there), devices such as `CON`, and names that end in a dot or a space or have a `:`. Started in a folder of a trusted repository, the file tools also reach the rest of it; only Auto-accept changes files there without asking, and with the sandbox or `--allowed-tools` it is only read. A result is cut after 60,000 characters, or earlier with a window of less than 128,000 tokens, that of a command as described under "Long output of commands". A conversation begins with the tools for files, commands, pages, todos and questions, and with a window of less than 40,000 tokens only with those for files and commands (see `cli-and-tui.md`). Those for agents, teams, workflows, loops, scripts, memory, Plan mode and managing MCP servers, and large sets of server tools, are only named: the model loads them with `findTools` when they are needed. A slash command such as `/team`, `@agent` and `--allowed-tools` bring theirs at once. A call goes through hooks, `allowed-tools`, rules and the permission mode, in agents as well.
 
 ## Language servers
 
@@ -612,7 +615,7 @@ return checked
 
 ## Long output of commands
 
-The model gets up to 30,000 bytes of what a command prints, and about 100,000 for all commands of one step: the beginning and the end, with repeated blocks shown once. The rest is in a file that the result names, and `read` opens it in parts. It also works after `--continue`, but not in a fork of the conversation.
+The model gets up to 30,000 bytes of what a command prints, and about 100,000 for all commands of one step: the beginning and the end, with repeated blocks shown once. With a window of less than 128,000 tokens it can be less. The rest is in a file that the result names, and `read` opens it in parts. It also works after `--continue`, but not in a fork of the conversation.
 
 These files are in the `output` folder of the conversation, up to 64 MB for a command, and are deleted with it. Known keys are hidden in them, but they can contain other secrets that a command has printed.
 
@@ -821,8 +824,8 @@ All entries may be left out. Unknown ones are kept when Gambit writes the file.
 | `spendingLimit` | none | US dollars a conversation may cost before Gambit asks, unless it has a limit of its own |
 | `agentModels` | `{}` | Models for kinds of agents, see below |
 | `compactionModel` | none | Model that summarizes long conversations, instead of the one in use |
-| `compactAt` | `"85%"` | From when on older messages are summarized: tokens, such as `180000` or `"180k"`, or a share of the window, such as `"70%"`. At least 50,000 tokens or 10%, at most 95%; 16,000 tokens stay free, in small windows 15%. `"off"` is the usual value. For one model: `"models": { "<id as in /model>": { "compactAt": "100k" } }` |
-| `models` | none | The window of a model, by its id as in `/model`: `"models": { "custom:local-coder": { "contextWindow": 32768 } }`, at least 12,000 tokens. It comes before what the server says, except when the model turns down a longer request, and with Ollama counts up to what the model can take. `/context` says which window counts. `compactAt` can be in the same entry |
+| `compactAt` | `"85%"` | From when on older messages are summarized: tokens, such as `180000` or `"180k"`, or a share of the window, such as `"70%"`. At least 50,000 tokens or 10%, at most 95%; 16,000 tokens stay free, in small windows 15%, and below 10,000 tokens up to 1,500. `"off"` is the usual value. For one model: `"models": { "<id as in /model>": { "compactAt": "100k" } }` |
+| `models` | none | The window of a model, by its id as in `/model`: `"models": { "custom:local-coder": { "contextWindow": 32768 } }`, at least 4,000 tokens. Below 40,000 a conversation begins with the tools for files and commands only, and `AGENTS.md` and memories are shortened when they are long; `/context` says what was left out. Below 128,000 one result takes at most a tenth of the window. It comes before what the server says, except when the model turns down a longer request, and with Ollama counts up to what the model can take. `/context` says which window counts. `compactAt` can be in the same entry |
 | `autoReview` | `false` | Have a model judge risky calls before the user is asked. `/auto-review on` sets it |
 | `autoReviewModel` | none | Model for that, instead of the one in use |
 | `sandbox` | `false` | Confine the model's commands: `true`, or `{"enabled": true, "network": false, "writable": ["../other"]}`. Not on Windows: there is none, and commands would be refused |

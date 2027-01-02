@@ -19,13 +19,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `gambit -p` takes a prompt that looks like an option when it is in one word with it: `--prompt=--version`.
 
 ### Changed
+- **Gambit works with small windows.** With less than 40,000 tokens, a conversation begins with the tools for files and commands and the most important rules, and a long `AGENTS.md` is shortened. The rest is loaded when it is needed. With less than 128,000, results are shorter, too. `/context` says what was left out, and when there is no room to work at all, Gambit says so before it sends anything. See [docs/guide.md](docs/guide.md#small-windows).
 - **A conversation starts with much less.** The tools and instructions for agents, teams, workflows, loops, scripts, memory, Plan mode and managing MCP servers are only loaded when they are needed. What the provider has cached stays good when a server, a skill or a memory is added meanwhile.
 - `gambit -p` leaves out of its instructions what only makes sense with someone at the screen, so each request is a little smaller.
 - Tools of MCP servers are sent in full up to 1,000 tokens together instead of 2,000. `GAMBIT_MAX_DIRECT_MCP_TOKENS` changes that.
 - The descriptions of all skills together get about 2,000 characters in each request instead of 8,000. With more, each is shortened, and the last skills are only named.
 - A summary of older messages is read from the provider's cache when that is possible, which costs less. It also keeps your answers to questions, and which files were read.
 - The spending limit is typed in the dialog of `/settings`, and no longer in the message field.
-- A model needs a window of at least 12,000 tokens instead of 8,000.
+- A model needs a window of at least 4,000 tokens instead of 8,000.
 - **Deny and ask rules hold for a file under each of its names**: also through a link, and in other capitals on Linux. One that begins with `**/` also holds outside of the project. See [docs/permissions.md](docs/permissions.md#rules).
 - On Windows, file tools refuse paths on another computer, unless the project or your home folder is there, devices such as `CON`, and names that end in a dot or a space or have a `:`, such as `.env.`, which is `.env` to Windows. See [docs/permissions.md](docs/permissions.md#paths-on-windows).
 
@@ -35,6 +36,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Going on with a saved conversation costs less**: it is sent as it was before, so what the provider has cached of it still counts. Before, nearly all of it was paid for anew after `-c`, `/resume`, `/fork` or undoing a message.
 - **An agent, and a run with `--allowed-tools`, can only call the tools it was given.** Before, other tools were not offered, but a model that called one all the same got it.
 - The window of models on vLLM, SGLang and llama.cpp is read from the server. Before, Gambit assumed 128,000 tokens.
+- The window with which LM Studio has loaded a model is read from it. Before, Gambit asked at a wrong address.
+- When a server of your own is started again with another window, Gambit notices within 10 minutes.
 - When a llama.cpp server has no room for more requests, Gambit says so, waits up to half a minute and tries again.
 - `gambit -r` without an id opens the list of conversations. Before, it ended with an error.
 - `gambit -p` followed by an option, such as `gambit -p --verbose`, says what is wrong. Before, the option was sent to the model as the prompt.

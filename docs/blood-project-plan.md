@@ -63,6 +63,7 @@ Done means it works and is tested. Partly says what is missing. Last checked aga
 - [x] OpenRouter, with the choice of a host for a model
 - [x] OpenAI, Anthropic, ChatGPT sign-in, LM Studio, Z.AI, Ollama, Amazon Bedrock, any OpenAI-compatible server (`custom`), `/connect`; `codex/` models with the login of the `codex` program
 - [x] The window of a model set by hand: `models` in `config.json`
+- [x] The start of a conversation and its results fitted to the window, from 4,000 tokens on ([`guide.md`](guide.md#small-windows)). New, not in the TypeScript version
 - [ ] For `custom`: prices set by hand, for servers whose list has none, and more than one such server
 - [x] New attempts after network errors and when a provider is busy (`schedule`)
 - [x] What a model thought goes back to it with the next request, also after a restart

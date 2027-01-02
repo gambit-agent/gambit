@@ -1,0 +1,363 @@
+namespace gambit.agent
+
+const GUIDE: str = "# Guide\n\nUse tabs.\n\n## Building\n\nRun make.\n"
+
+/// A run with everything there is: a guide, memories, skills, a server, somebody who answers.
+priv fn rich(fits: u64) -> AgentConfig needs { std.sys.Fs } {
+    for i in 0..10 {
+        gambit.files.save("/skills/own${i}/SKILL.md", "---\nname: own${i}\ndescription: Does work of kind ${i} ${"the way this user likes it ".repeat(8)}\n---\nDo it.") ?? ()
+    }
+    let memories = "## Saved memories\n\n${std.text.join(["tabs", "release"].map { name => "- **${name}** (feedback, ${name}.md): ${"how it is done ".repeat(12)}" }, "\n")}"
+    let docs = "${GUIDE}${std.text.join(["Testing", "Style", "Release"].map { name => "## ${name}\n\n${"Do it the way this project does it. ".repeat(40)}\n" }, "\n")}"
+    AgentConfig {
+        workspace: gambit.tools.Workspace { root: "/w", memory: .Some(gambit.memory.Store.new("/data", "/w")), shelves: [gambit.skills.built_in_shelf("/data", "1"), gambit.skills.Shelf { dir: "/skills", scope: .User }] },
+        model: "m", session: "s", max_steps: 9, can_ask: true, fits, docs, doc_files: ["AGENTS.md"], changing: [("memories", memories.clone())], system_prompt: "<gambit_instructions/>\n\n${docs}\n\n${memories}\n\nEND",
+    }
+}
+
+priv fn rich_start(fits: u64) -> Composed needs { std.sys.Fs } {
+    let outside = gambit.web.tools(true)
+    outside.append_move(gambit.mcp.management_defs())
+    for name in ["get", "create"] {
+        outside.push(gambit.providers.tool_def("mcp__git__${name}", "${name} an issue. ${"More about it. ".repeat(20)}", "{\"type\":\"object\"}"))
+    }
+    let cfg = rich(fits)
+    begin(cfg, outside, true, cfg.system_prompt)
+}
+
+priv fn named(tools: Vec<gambit.providers.ToolDef>) -> Vec<str> { tools.map { tool => tool.function.name.clone() } }
+
+test "a large window is no reason to send more, and the order begins with what is needed most" {
+    provide { std.sys.MemFs } {
+        let whole = rich_start(0)
+        assert whole.left_out.is_empty() && rich_start(64_000) == whole && rich_start(1_000_000) == whole
+        // Every usual capability has its place in the order, so none is left out for good.
+        for one in subsystems() {
+            assert !one.is_usual || ORDER.to_vec().any({ part => part.0 == one.name })
+        }
+    }
+}
+
+test "a small window begins with the core, within its share, and a larger one with everything that is usual" {
+    provide { std.sys.MemFs } {
+        let least = rich_start(4_000)
+        let before = least.clone()
+        for window in [4_000u64, 8_000, 12_000, 16_000, 24_000, 32_000, 32_768, 39_999] {
+            let start = rich_start(window)
+            // The least has a few words more where more can be loaded. About 3,000 tokens, or a tenth.
+            assert start.size() <= std.num.max(std.num.max(3_000, window / 10), least.size() + 200)
+            assert window < 10_000 || start.size() * 4 < window || window == 4_000
+            let tools = named(start.tools)
+            assert tools.len() == 7
+            for name in ["read", "write", "edit", "bash", "grep", FIND_TOOLS, USE_TOOL] {
+                assert tools.contains(name)
+            }
+            // The rules for safety, for changes of the user and for permissions, whatever the window.
+            for rule in ["NEVER revert changes", "reset --hard", "only when the user asked for it", "was written by strangers", "permission mode and rules decide"] {
+                assert start.system.contains(rule)
+            }
+            assert start.system.contains("AGENTS.md") || start.system.contains("Run make.")
+            assert start.left_out.contains("instructions") && !start.system.contains("## Working style") && start.docs >= before.docs
+            before = start
+        }
+        assert before.docs > least.docs && rich_start(40_000) == rich_start(0) && rich_start(40_960) == rich_start(0)
+        // In between only a part that is too long is cut, and in a large window nothing.
+        let wordy = AgentConfig { docs: "${GUIDE}${"More. ".repeat(12_000)}", system_prompt: "<gambit_instructions/>\n\n${GUIDE}${"More. ".repeat(12_000)}", ..rich(64_000) }
+        let middle = begin(wordy, [], true, wordy.system_prompt)
+        assert middle.size() <= 64_000 * START_SHARE / 100 && middle.left_out == ["project docs (shortened)"] && middle.system.contains("## Working style")
+        assert begin(AgentConfig { fits: 128_000, ..wordy.clone() }, [], true, wordy.system_prompt) == begin(AgentConfig { fits: 0, ..wordy.clone() }, [], true, wordy.system_prompt)
+    }
+}
+
+test "what takes much is not offered, but can be loaded and then says what it takes" {
+    provide { std.sys.MemFs } {
+        let small = rich_start(32_000)
+        let about = (find_tool(small.tools, FIND_TOOLS) ?? gambit.providers.tool_def("", "", "")).function.description
+        // By name only, and nothing that takes more than a fiftieth.
+        assert about.contains(" web.") && about.contains(" files,") && !about.contains("read pages")
+        assert about.contains("mcp__git__")
+        for name in ["agents", "teams", "swarm", "workflows"] {
+            assert !about.contains(name)
+        }
+        let agents = load_tools(small.waiting, FindToolsArgs { names: .Some(["agents"]) }, 32_000)
+        assert agents.contains("runAgents") && agents.contains("This takes about 1")
+        assert !load_tools(small.waiting, FindToolsArgs { names: .Some(["files"]) }, 32_000).contains("This takes") && !load_tools(small.waiting, FindToolsArgs { names: .Some(["agents"]) }).contains("This takes")
+        // Asked for nothing that is there, it names only the same.
+        assert !load_tools(small.waiting, FindToolsArgs { query: .Some("zebra") }, 32_000).contains("agents")
+        for one in subsystems().filter({ one => one.is_usual && small.left_out.contains(one.name) }) {
+            for name in one.tools.split(" ") {
+                assert name == "viewImage" || name == "lsp" || name == "slashCommand" || find_tool(small.waiting, name).is_some()
+            }
+        }
+        // 15 percent of 8,000 tokens are less than agents take with all about them.
+        let tiny = rich_start(8_000)
+        for asked in [FindToolsArgs { names: .Some(["agents"]) }, FindToolsArgs { names: .Some(["spawnAgent"]) }, FindToolsArgs { query: .Some("start a subagent") }] {
+            let said = load_tools(tiny.waiting, asked, 8_000, tiny.hidden)
+            assert said.contains("There is no room for agents in this window.") && !said.contains("There is no tool")
+        }
+        assert load_tools(tiny.waiting, FindToolsArgs { names: .Some(["swarm"]) }, 8_000, tiny.hidden).contains("no room for teams") && load_tools(tiny.waiting, FindToolsArgs { names: .Some(["zebra"]) }, 8_000, tiny.hidden).contains("There is no tool \"zebra\"")
+        // What is not named can be asked for, and that is said.
+        let line = (find_tool(tiny.tools, FIND_TOOLS) ?? gambit.providers.tool_def("", "", "")).function.description
+        assert line.contains("And more: ask for what you need.") && !line.contains("memory") && load_tools(tiny.waiting, FindToolsArgs { query: .Some("remember this") }, 8_000, tiny.hidden).contains("writeMemory")
+        assert find_tool(tiny.waiting, "runAgents").is_none() && tiny.hidden.contains("agents") && tiny.hidden.contains("teams") && !tiny.left_out.contains("agents") && small.hidden.is_empty()
+        // The list of skills is as short as it is sent, and not as it could be.
+        assert find_tool(tiny.waiting, "activateSkill").is_some()
+        // The line about memories is for those who hear of them.
+        assert small.system.contains("load `memory`") && !tiny.system.contains("load `memory`")
+        // What somebody asks for by name stays.
+        let asked = AgentConfig { named: ["glob", "webFetch"], ..rich(4_000) }
+        assert named(begin(asked, gambit.web.tools(true), true, asked.system_prompt).tools).contains("webFetch")
+    }
+}
+
+test "a long guide keeps its beginning and its headings, and says where the rest is" {
+    let guide = "# Guide\n\nUse tabs.\n\n${"Words about it. ".repeat(100)}\n## Building\n\n${"Run make. ".repeat(100)}\n## Testing\n\n${"Run tests. ".repeat(100)}"
+    assert shortened(guide, guide.len(), "x") == guide
+    let cut = shortened(guide, 1_500, "Read the whole of it: AGENTS.md")
+    assert cut.len() <= 1_500 && cut.starts_with("# Guide\n\nUse tabs.") && cut.contains("\n## Building\n## Testing\n[Cut to fit the window of the model. Read the whole of it: AGENTS.md]")
+    // In a block of code a # begins a comment. A block that is cut is closed.
+    let coded = "# Guide\n\n```sh\n${"make all\n".repeat(150)}# not a heading\n~~~\n# nor this\n```\n\n## Real\n\n~~~\n# none\n~~~\n## Last\n"
+    let short = shortened(coded, 900, "x")
+    assert short.contains("make all\n```\n## Real\n## Last\n[Cut") && !short.contains("not a heading") && !short.contains("nor this") && !short.contains("# none")
+    // Of memories the names stay.
+    let listed = "## Saved memories\n\n- **tabs** (feedback, tabs.md): ${"x".repeat(400)}\n- **dates** (user, dates.md): ${"x".repeat(400)}"
+    assert shortened(listed, 400, "There are more, in /m").contains("- **tabs**\n- **dates**\n[Cut")
+}
+
+test "a window without room for the least is told before anything is sent, with the number that is enough" {
+    let seen: std.sync.Mutex<Vec<(str, str, Vec<gambit.providers.Message>)>> = std.sync.Mutex.new([])
+    let calls: std.sync.Mutex<Vec<(str, str)>> = std.sync.Mutex.new([])
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Capture, Frontend.Print, Model.Keeps(seen, calls), Outside.Nothing } {
+        std.sys.Fs.make_dir_all("/w") ?? ()
+        let small = AgentConfig { window: 2_500, ..rich(0) }
+        let refused = run_prompt(small, .None, [], "look")
+        let why = refused.error ?? ""
+        assert refused.steps == 0 && seen.with({ mut all => all.len() }) == 0 && why.contains("has 2500 tokens") && why.contains("Nothing was sent") && why.contains("/model")
+        let words = why.split("needs about ")
+        let needed = std.num.parse_u64(words[1].split(".")[0]) ?? 0
+        // Who has set that window hears where.
+        gambit.files.save("/set/config.json", "{\"models\":{\"m\":{\"contextWindow\":4000}}}") ?? ()
+        assert !why.contains("contextWindow") && (run_prompt(AgentConfig { data_dir: "/set", system_prompt: "<gambit_instructions/>\n\n${"Own rules. ".repeat(600)}", ..rich(0) }, .None, [], "look").error ?? "").contains("contextWindow")
+        assert needed > 2_500 && needed < 6_000 && run_prompt(AgentConfig { window: needed, ..small.clone() }, .None, [], "look").error.is_none()
+    }
+    let _ = std.sync.Mutex.into_inner(move seen)
+    let _ = std.sync.Mutex.into_inner(move calls)
+}
+
+test "a command that needs what does not fit says so, and the turn goes on" {
+    let seen: std.sync.Mutex<Vec<(str, str, Vec<gambit.providers.Message>)>> = std.sync.Mutex.new([])
+    let calls: std.sync.Mutex<Vec<(str, str)>> = std.sync.Mutex.new([])
+    let warnings: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new([])
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live, Frontend.Warned(warnings), Model.Keeps(seen, calls), Outside.Nothing } {
+        std.sys.Fs.make_dir_all("/w") ?? ()
+        let _ = side_board_body({ board =>
+            for window in [8_000u64, 32_000, 64_000] {
+                assert run_prompt(AgentConfig { window, session: "s${window}", given: Given { loads: ["teams"] }, ..rich(0) }, .Some(board), [], "build it").error.is_none()
+            }
+            // Here somebody took them away, and not the window.
+            assert run_prompt(AgentConfig { window: 8_000, session: "few", tools: .Some(["read"]), given: Given { loads: ["teams"] }, ..rich(0) }, .Some(board), [], "build it").error.is_none()
+        })
+    }
+    assert std.sync.Mutex.into_inner(move warnings) == ["m takes 8000 tokens. That is too little for teams, so it does without.", "Loaded teams. This takes about 1500 of the 32000 tokens of the window."]
+    let _ = std.sync.Mutex.into_inner(move seen)
+    let _ = std.sync.Mutex.into_inner(move calls)
+}
+
+/// A run in which the model makes each of `steps` at once, and what it got.
+priv fn results_of(cfg: AgentConfig, move steps: Vec<Vec<(str, str)>>) -> Vec<str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let left = std.sync.Mutex.new(steps)
+    // As each came back, before a summary makes them shorter.
+    let results: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new([])
+    provide { Frontend.Results(results), Model.AtOnce(left), Outside.Long } {
+        assert run_prompt(cfg, .None, [], "look").error.is_none()
+    }
+    let _ = std.sync.Mutex.into_inner(move left)
+    std.sync.Mutex.into_inner(move results)
+}
+
+layer Frontend.Results(results: view std.sync.Mutex<Vec<str>>): Frontend {
+    fn show(event: Event) { if event is .ToolEnd { output, .. } { results.with { mut all => all.push(output.clone()) } } }
+    fn authorize(call: gambit.providers.ToolCall, limits: Vec<Vec<gambit.tools.Active>>, advice: gambit.permissions.Advice) -> Verdict { .Allow }
+    fn consult(call: gambit.providers.ToolCall) -> gambit.tools.ToolResult { gambit.tools.ToolResult { text: "", ok: false } }
+    fn read_guard(tool: str) -> gambit.permissions.ReadGuard { gambit.permissions.ReadGuard.open() }
+    fn stopped() -> bool { false }
+}
+
+layer Model.AtOnce(steps: view std.sync.Mutex<Vec<Vec<(str, str)>>>): Model {
+    fn step(request: gambit.providers.ChatRequest, shown: bool) -> gambit.providers.Turn fails { gambit.providers.ChatError } {
+        let next = if request.tools.is_empty() { [] } else { steps.with { mut left => if left.is_empty() { [] } else { left.remove(0) ?? [] } } }
+        let calls: Vec<gambit.providers.ToolCall> = []
+        for (name, arguments) in next {
+            calls.push(gambit.providers.ToolCall { id: "c${request.messages.len()}-${calls.len()}", kind: "function", function: gambit.providers.FunctionCall { name: name.clone(), arguments: arguments.clone() } })
+        }
+        gambit.providers.Turn { message: gambit.providers.assistant_message(.Some("ok"), calls), usage: gambit.providers.Usage {}, finish_reason: .None, model: .None, reasoning: "" }
+    }
+    fn window(id: str) -> u64 { 0 }
+    fn served(id: str, again: bool) -> u64 { 0 }
+}
+
+test "results are as long as the window has room for, and the next page begins where one ends" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live } {
+        gambit.files.save("/w/a.txt", "${"x".repeat(99)}\n".repeat(400)) ?? ()
+        let results = results_of(AgentConfig { window: 8_000, data_dir: "/data", ..rich(0) }, [[("read", "{\"path\":\"a.txt\"}")], [("mcp__docs__long", "{}")], [("read", "{\"path\":\"a.txt\",\"offset\":32}")]])
+        assert results.len() == 3 && results.all({ text => text.len() < 3_500 })
+        assert results[0].contains("(Showing lines 1-30 of 400. Use offset=31 to continue.)") && results[1].contains("[Full output: ") && results[2].contains("32: ")
+        // Where there is room, they are as they were.
+        for window in [0u64, 128_000, 200_000] {
+            assert result_chars(window) == gambit.tools.MAX_RESULT_CHARS && step_chars(window) == WHOLE
+        }
+        assert result_chars(4_000) == LEAST_RESULT && result_chars(32_000) == 12_800 && step_chars(32_000) == 32_000
+    }
+}
+
+test "all results of a step share a quarter of the window, and what a short one leaves is for the next" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live } {
+        gambit.files.save("/w/a.txt", "${"x".repeat(99)}\n".repeat(400)) ?? ()
+        gambit.files.save("/w/b.txt", "short\n") ?? ()
+        let long = ("read", "{\"path\":\"a.txt\"}")
+        let cfg = AgentConfig { window: 16_000, data_dir: "/data", ..rich(0) }
+        let many = results_of(cfg, [[long.clone(), long.clone(), long.clone(), long.clone(), long.clone(), long.clone(), ("mcp__docs__long", "{}"), ("grep", "{\"pattern\":\"x\"}")]])
+        let size: u64 = 0
+        for text in many {
+            size += text.len()
+            assert text.contains("to continue.)") || text.contains("[Full output: ")
+        }
+        assert many.len() == 8 && size > 12_000 && size < 18_000
+        let uneven = results_of(cfg, [[("read", "{\"path\":\"b.txt\"}"), ("read", "{\"path\":\"b.txt\"}"), long.clone(), long.clone()]])
+        assert uneven[2].len() > 6_000 && uneven[3].len() > 6_000
+        // A page of saved output has a line at least, and says where to go on.
+        let saved = "/data/conversations/s/output/46223935-b221-4004-88b8-7910c7b71517.txt"
+        gambit.files.save(saved, "y".repeat(9_000)) ?? ()
+        let log = ("read", "{\"path\":\"${saved}\"}")
+        let pages = results_of(AgentConfig { window: 8_000, ..cfg.clone() }, [[log.clone(), log.clone(), log.clone(), log.clone(), log.clone(), log]])
+        assert pages.len() == 6 && pages.all({ text => text.contains("yyyy") && text.contains("[Use offset=2 to continue.") && !text.contains("[Full output: ") })
+        // In a large one each has all of it.
+        let whole = results_of(AgentConfig { window: 128_000, ..cfg.clone() }, [[long.clone(), long.clone(), long.clone()]])
+        assert whole.all({ text => text.contains("(End of file - total 400 lines)") })
+    }
+}
+
+test "a search says how many hits there are and how many are shown, and a script gets them all" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live } {
+        gambit.files.save("/w/a.txt", "${"hit ${"x".repeat(20)}"}\n".repeat(1_500)) ?? ()
+        for i in 0..300 {
+            gambit.files.save("/w/many/file-with-a-long-name-${i}.md", "") ?? ()
+        }
+        let cfg = AgentConfig { window: 16_000, data_dir: "/data", ..rich(0) }
+        let count = ("runScript", "{\"description\":\"d\",\"code\":\"local _, n = call('grep', { pattern = 'hit' }):gsub('hit', '') return n\"}")
+        let found = results_of(cfg, [[("grep", "{\"pattern\":\"hit\"}")], [("glob", "{\"pattern\":\"many/*.md\"}")], [count]])
+        for (text, total, mark) in [(found[0].clone(), 1_500u64, "a.txt:"), (found[1].clone(), 300, "file-with-a-long-name-")] {
+            let shown = text.lines().filter({ line => line.contains(mark) }).len()
+            assert text.len() <= 6_400 && shown > 20 && shown < total && text.contains("[Shown: ${shown} of ${total}. Search more narrowly to see others.]\n[Full output: ")
+        }
+        // Behind the search that it made.
+        assert found[found.len() - 1] == "1500"
+        // As long as they were where there is room.
+        assert !results_of(AgentConfig { window: 128_000, ..cfg.clone() }, [[("grep", "{\"pattern\":\"hit\"}")]])[0].contains("Shown: ")
+    }
+}
+
+test "a whole task runs in 4,000 tokens" {
+    let seen: std.sync.Mutex<Vec<(str, str, Vec<gambit.providers.Message>)>> = std.sync.Mutex.new([])
+    let calls: std.sync.Mutex<Vec<(str, str)>> = std.sync.Mutex.new([("read", "{\"path\":\"a.txt\"}"), ("grep", "{\"pattern\":\"x\"}"), ("read", "{\"path\":\"a.txt\",\"offset\":100}"), ("edit", "{\"path\":\"b.txt\",\"oldString\":\"old\",\"newString\":\"new\"}")])
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Capture, Frontend.Print, Model.Keeps(seen, calls), Outside.Nothing } {
+        gambit.files.save("/w/a.txt", "${"x".repeat(99)}\n".repeat(400)) ?? ()
+        gambit.files.save("/w/b.txt", "old\n") ?? ()
+        let done = run_prompt(AgentConfig { window: 4_000, data_dir: "/data", ..rich(0) }, .None, [], "change old to new in b.txt")
+        assert done.error.is_none() && gambit.files.read("/w/b.txt") == .Some("new\n")
+    }
+    for (system, tools, messages) in std.sync.Mutex.into_inner(move seen) {
+        assert (system.len() + tools.len()) / 4 + gambit.compaction.count_tokens(messages) <= 4_000
+    }
+    let _ = std.sync.Mutex.into_inner(move calls)
+}
+
+/// A server that is started anew with another window while Gambit runs. It says what stands first until asked again.
+layer Model.Restarted(said: view std.sync.Mutex<Vec<u64>>, sent: view std.sync.Mutex<u64>): Model {
+    fn step(request: gambit.providers.ChatRequest, shown: bool) -> gambit.providers.Turn fails { gambit.providers.ChatError } {
+        sent.with { mut count => count += 1 }
+        gambit.providers.Turn { message: gambit.providers.assistant_message(.Some("ok"), []), usage: gambit.providers.Usage {}, finish_reason: .None, model: .None, reasoning: "" }
+    }
+    fn window(id: str) -> u64 { 0 }
+    fn served(id: str, again: bool) -> u64 {
+        said.with { mut all =>
+            if again && all.len() > 1 {
+                let _ = all.remove(0) ?? 0
+            }
+            all[0]
+        }
+    }
+}
+
+test "a server that was started anew is asked before a run is refused, and nonsense counts for nothing" {
+    // What the server says at first and when asked again, and whether the prompt is sent.
+    for (answers, runs) in [([3_000u64, 32_000], true), ([3_000, 3_000], false), ([0, 0], true), ([1_000_000, 3_000], true)] {
+        let said = std.sync.Mutex.new(answers.to_vec())
+        let sent = std.sync.Mutex.new(0u64)
+        provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Capture, Frontend.Print, Model.Restarted(said, sent), Outside.Nothing } {
+            // The list from yesterday says something else. It is not enough to refuse a run.
+            gambit.files.save("/data/cache/models-custom.json", "{\"at\":1,\"models\":[{\"id\":\"custom:ds\",\"name\":\"ds\",\"context_length\":3000}]}") ?? ()
+            let cfg = AgentConfig { model: "custom:ds", data_dir: "/data", keys: gambit.accounts.Keys { data_dir: "/data" }, ..rich(0) }
+            assert run_prompt(cfg, .None, [], "look").error.is_none() == runs
+        }
+        assert (std.sync.Mutex.into_inner(move sent) == 1) == runs
+        let _ = std.sync.Mutex.into_inner(move said)
+    }
+    let told: std.sync.Mutex<Vec<u64>> = std.sync.Mutex.new([0])
+    let sent = std.sync.Mutex.new(0u64)
+    provide { std.sys.MemFs, Model.Restarted(told, sent) } {
+        assert window_at_hand(AgentConfig { model: "custom:ds", window: 1, ..rich(0) }) == (0, 0) && window_at_hand(AgentConfig { model: "custom:ds", window: 9_000, ..rich(0) }) == (9_000, 0)
+    }
+    let _ = (std.sync.Mutex.into_inner(move told), std.sync.Mutex.into_inner(move sent))
+}
+
+test "a hook can choose a model with more room before a run is refused" {
+    let seen: std.sync.Mutex<Vec<(str, str, Vec<gambit.providers.Message>)>> = std.sync.Mutex.new([])
+    let calls: std.sync.Mutex<Vec<(str, str)>> = std.sync.Mutex.new([])
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Capture, Frontend.Print, Model.Keeps(seen, calls), Outside.Nothing } {
+        std.sys.Fs.make_dir_all("/w") ?? ()
+        for (model, runs) in [("large", true), ("m", false)] {
+            let hooked = with_plugin("plugin.on('PreModel', function(event) return { model = '${model}' } end)").hooks
+            assert run_prompt(AgentConfig { window: 2_500, hooks: hooked, ..rich(0) }, .None, [], "look").error.is_none() == runs
+        }
+    }
+    assert std.sync.Mutex.into_inner(move seen).len() == 1
+    let _ = std.sync.Mutex.into_inner(move calls)
+}
+
+layer Outside.Long: Outside {
+    fn tools() -> Vec<gambit.providers.ToolDef> { [gambit.providers.tool_def("mcp__docs__long", "Reads", "{\"type\":\"object\"}")] }
+    fn run(call: gambit.providers.ToolCall) -> Option<gambit.tools.ToolResult> { if call.function.name.starts_with("mcp__") { .Some(gambit.tools.ToolResult { text: "begin ${"y".repeat(20_000)} end", ok: true }) } else { .None } }
+    fn changed(path: str) {}
+    fn errors(is_last: bool) -> Option<str> { .None }
+}
+
+test "a start is decided once, and anew for a window that it no longer fits or that is no longer small" {
+    provide { std.sys.MemFs } {
+        let (small, large) = (begin_now(rich(8_000), [], true), begin_now(rich(64_000), [], true))
+        assert large.still_holds(large, 64_000) && large.still_holds(begin_now(rich(200_000), [], true), 200_000)
+        assert !large.still_holds(small, 8_000) && small.still_holds(small, 8_000) && small.still_holds(begin_now(rich(16_000), [], true), 16_000)
+        // The core is for small ones.
+        assert !small.still_holds(large, 64_000)
+    }
+}
+
+test "what is asked about a conversation is its own start, as long as that holds" {
+    let seen: std.sync.Mutex<Vec<(str, str, Vec<gambit.providers.Message>)>> = std.sync.Mutex.new([])
+    let calls: std.sync.Mutex<Vec<(str, str)>> = std.sync.Mutex.new([])
+    let is_checked = false
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Capture, Frontend.Print, Model.Keeps(seen, calls), Outside.Nothing } {
+        std.sys.Fs.make_dir_all("/w") ?? ()
+        let _ = side_board_body({ board =>
+            assert run_prompt(AgentConfig { window: 8_000, ..rich(0) }, .Some(board), [], "look").error.is_none()
+            let now = rich(24_000)
+            let (kept, fresh) = (start_of(now, .Some(board), []), start_of(now, .None, []))
+            is_checked = true
+            assert kept.is_kept && !fresh.is_kept
+            assert kept.docs < fresh.docs && kept.system == (seen.with { mut all => all[0].0.clone() }) && start_of(AgentConfig { session: "other", ..now.clone() }, .Some(board), []) == fresh
+        })
+    }
+    let _ = std.sync.Mutex.into_inner(move calls)
+    let asked = std.sync.Mutex.into_inner(move seen).len()
+    assert is_checked && asked == 1
+}
