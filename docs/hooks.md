@@ -175,8 +175,14 @@ Depending on the event there are also `tool_response`, `error`, `prompt`,
 | `SessionEnd` | `reason` |
 
 In an agent there are `agent_id` and
-`agent_type`. File tools have their path as `path` and as `file_path`.
+`agent_type`. File tools have their path as `path` and as `file_path`. When the model
+writes `~/x`, or `/c/x` on Windows, the hook gets the full path, such as `/home/me/x` or
+`C:/x`. So does the `workdir` of `bash`. Commands and patches stay as they are.
 `GAMBIT_PROJECT_DIR` and `CLAUDE_PROJECT_DIR` are the project folder.
+
+Keys that Gambit knows are [hidden](permissions.md#hidden-keys): a hook gets a mark
+such as `[hidden: STRIPE_API_KEY]`. When it gives a mark back in `updatedInput`, the
+call has the key again. A hook that needs a key itself reads it from its variable or file.
 
 With `UserPromptSubmit`, `hidden_context` is text sent to the model without
 being shown as the user's message: the instruction and mentioned files of

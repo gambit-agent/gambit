@@ -38,6 +38,8 @@ A folder with a `SKILL.md`, in this order; the first with a name wins:
 4. `~/.agents/skills/<name>/`
 5. Built into Gambit: `gambit`, `gambit-config`
 
+In 3 and 4, `<name>` can be a link to a folder elsewhere: the file tools then read what is in that folder without asking, but not what is around it. In the workspace, the files behind a link that leads out of it count as outside: Normal and Accept-edits ask about them.
+
 ```markdown
 ---
 name: release-notes

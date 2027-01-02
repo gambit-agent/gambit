@@ -18,7 +18,7 @@ prompts/*.md               prompt templates
 skills/<name>/SKILL.md     skills
 memory/*.md                memories; MEMORY.md is a list for people
 builtin-skills/<version>/  files of the built-in skills, written by Gambit
-conversations/<id>/        transcript.jsonl, usage.jsonl, meta.json, tasks/, output/ (large results, possibly sensitive, kept with the conversation), trace/ (recorded requests), trace.html (the last page of gambit trace)
+conversations/<id>/        transcript.jsonl, usage.jsonl, meta.json, tasks/, output/ (large results, possibly sensitive), changes/ (copies of changed files for undo, with the keys in them), trace/ (recorded requests), trace.html (the last page of gambit trace)
 trace.html                 the last page of gambit trace --project or --all
 plans/                     plans of Plan mode
 sessions/                  earlier prompts
@@ -53,5 +53,7 @@ system.prompt.md                  adds to the built-in instructions
 - **Workspace:** the folder where Gambit runs, or `WORKSPACE_ROOT`. Agents, commands, templates, skills and `system.prompt.md` are looked for there and not further up.
 - **Project:** the nearest folder upwards with `.git`, or the workspace when there is none. Counts for `.gambit/permissions.json`, `.gambit/hooks.json`, `.gambit/plugins/`, trust, rules for one project, and memories of a project.
 - `AGENTS.md` is read in every folder from the project down to the workspace.
+
+On Windows, none of these may be a link to another computer or a device: it is not followed, also in a trusted folder. Put a copy there instead.
 
 Check which one you need before you write a file from a subfolder.

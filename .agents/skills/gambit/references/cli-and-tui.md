@@ -103,7 +103,7 @@ Type `/` for the list. Commands written as files are in it too.
 | `/fork`, `/tree` | Copy the conversation into a new one; show which came from which |
 | `/rename [title]` | Give the conversation a title; alone, show it |
 | `/recap` | Show what was asked, done and left open. One request to the model; the conversation stays as it is |
-| `/export [full] [file]` | Write the conversation as Markdown, in the workspace unless a path is given. Never replaces a file. `full` adds thinking and tool output. Check it for secrets before sharing |
+| `/export [full] [file]` | Write the conversation as Markdown, in the workspace unless a path is given. Never replaces a file. `full` adds thinking and tool output. Known keys are hidden; check it for other secrets before sharing |
 | `/import [setup\|memory\|chats]` | Bring MCP servers, hooks, rules, memories and chats from Claude Code. Shows the list and asks first |
 | `/side <question>`, `/btw <question>` | Ask beside the conversation, also while Gambit works; see below |
 | `/skill <name> [task]` | Use a skill |
@@ -175,9 +175,12 @@ The sidebar shows todos, changes, running work and cost. It needs 112 columns.
 
 ## Context and costs
 
-- When the window is 85% full, older messages are summarized. The user's requests, active skills, the plan, todos and running work are kept. `compactionModel` in `config.json` lets another model write the summary.
+- When the window is 85% full, older messages are summarized. `/settings compactAt 180k` or `70%` does it earlier. The user's requests and answers, active skills, files changed and read last, the plan, todos and running work are kept. `compactionModel` in `config.json` lets another model write the summary.
 - When a model turns a request down as too long, Gambit summarizes and asks again, up to three times in a row, and remembers the smaller window until it is closed. When no summary can be written now, the conversation stays as it is.
-- `/context` shows estimates, and what the provider counted for the last request.
+- `/context` shows estimates, what the provider counted for the last request, where the size of the window comes from, and from when on messages are summarized. `contextWindow` under `models` in `config.json` sets the window of a model, at least 4,000 tokens.
+- With a window of less than 40,000 tokens, a conversation begins with `read`, `write`, `edit`, `grep`, `bash`, `findTools` and `useTool`, the most important rules, and a shortened `AGENTS.md` and memories when they are long. Other tools, skills and MCP tools are loaded with `findTools`. Groups that take more than 2% of the window are not offered, but load by name or with their command, such as `/team`; above 15% they cannot be loaded. `/context` lists what was left out.
+- With 40,000 to 128,000 tokens, something is shortened or left out only when the start takes more than a fifth of the window. Below 128,000, one result takes at most about a tenth of the window, and all of a step about a quarter.
+- When there is no room to work at all, Gambit sends nothing and says how large the window has to be. The user starts the server with a larger one or chooses another model.
 - OpenRouter tells the real cost. OpenAI, Anthropic, Bedrock and a custom provider are worked out from list prices (a custom server may also report its own cost). Requests without a known price add nothing to the total, so no limit stops them. ChatGPT, Codex, Z.AI, LM Studio and Ollama count as nothing.
 - At the spending limit Gambit asks whether to raise it, lift it or stop. A `-p` run stops.
 
@@ -187,4 +190,4 @@ The sidebar shows todos, changes, running work and cost. It needs 112 columns.
 
 - The system prompt, the tools and the exact requests are only there when they were recorded: `/settings trace on`, or `GAMBIT_TRACE=1` in the environment for one run. The status line then shows `recording`. Of `/side`, only numbers are recorded. Without a recording the page has messages, calls, results, tokens and costs.
 - `-o FILE` writes to another file, `--no-open` does not open it, `--saved` leaves out what was recorded, `--whole` cuts no long texts.
-- The page holds the whole conversation. Keys to providers and what looks like a well-known key are left out. The user should look at it before sharing it.
+- The page holds the whole conversation. Keys that Gambit knows and what looks like a well-known key are left out. The user should look at it before sharing it.
