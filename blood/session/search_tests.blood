@@ -176,6 +176,23 @@ test "what a fork has copied counts for the conversation it came from" {
     }
 }
 
+test "a fork deleted from the middle of a line changes nothing, and a title counts beside copies" {
+    provide { Machine, std.tasks.PoolTasks } {
+        let first = start("/data", "/repo")?
+        for i in 0..MAX_PASSAGES {
+            first.add_user("plum ${i}")?
+        }
+        first.set_title("First")?
+        let (second, _) = first.fork()?
+        let (third, _) = second.fork()?
+        remove("/data", second.id)?
+        assert ids_of("plum") == [first.id.clone()] && find("plum")[0].passages.len() == MAX_PASSAGES
+        third.set_title("All about the plum")?
+        let found = find("plum").filter { one => one.summary.id == third.id }
+        assert found.len() == 1 && found[0].passages.map({ one => one.by }) == [Speaker.Title]
+    }
+}
+
 test "the sentence around the words is shown" {
     provide { Machine, std.tasks.PoolTasks } {
         let long = "word ".repeat(100)
@@ -230,21 +247,28 @@ test "a key that is hidden is neither found by its parts nor shown" {
     }
 }
 
-test "a search that was cancelled reads nothing more" {
+/// Notes that the search has begun, and holds it up until it is cancelled.
+priv layer Hiding.Stuck: Hiding needs { std.sys.Fs } {
+    fn hide(move text: str) -> str {
+        std.sys.write_text("/begun", "") ?? ()
+        while !std.tasks.scope_cancelled() {}
+        text
+    }
+}
+
+test "a search that is cancelled reads no more conversations" {
     provide { Machine, std.tasks.PoolTasks } {
-        save("a", MINE, line_of("1", "user", "plum"))?
-        let never = std.sync.WaitFlag.new()
-        let counted = std.sync.Atomic.new(99u64)
-        scope {
-            let late = fork {
-                let _ = never.wait_cancel(.None)
-                counted.store(find("plum").len(), .SeqCst)
-            }
-            std.tasks.Task.cancel(move late)
+        // More than there are threads.
+        for i in 0..1_000 {
+            save("c${i}", MINE, line_of("1", "user", "plum"))?
         }
-        // A task that had not begun yet may not run at all.
-        assert counted.load(.SeqCst) == 0 || counted.load(.SeqCst) == 99
-        assert find("plum").len() == 1
+        let counted = std.sync.Atomic.new(0u64)
+        scope {
+            let search = fork { counted.store(provide { Hiding.Stuck } { search("/data", "/repo", true, ["plum"]) }.len(), .SeqCst) }
+            while !(std.sys.Fs.exists("/begun") ?? false) {}
+            std.tasks.Task.cancel(move search)
+        }
+        assert counted.load(.SeqCst) < 1_000 && find("plum").len() == 1_000
     }
 }
 
@@ -255,10 +279,14 @@ test "another Gambit can write and rewrite a conversation that is being searched
         let home = dir.path().clone()
         let session = start(home, home)?
         session.add_user("the first plum ${"x".repeat(2_000_000)}")?
-        let (problems, counts) = scope {
+        // The writer goes on until there were enough searches, however slow they are.
+        let searched = std.sync.Atomic.new(0u64)
+        let (problems, wrong) = scope {
             let writer = fork {
                 let problems: Vec<str> = []
-                for i in 0..40 {
+                let i: u64 = 0
+                while searched.load(.SeqCst) < 20 {
+                    i += 1
                     if (try session.add_user("another plum ${i}")) is .Err(error) {
                         problems.push(error.message.clone())
                     }
@@ -270,15 +298,19 @@ test "another Gambit can write and rewrite a conversation that is being searched
                 }
                 problems
             }
-            let counts: Vec<u64> = []
-            while !std.tasks.Task.is_finished(writer) && counts.len() < 10_000 {
-                counts.push(provide { Hiding.Nothing } { search(home, home, true, ["first", "plum"]) }.len())
+            let wrong: Vec<str> = []
+            for i in 1..=20 {
+                let count = provide { Hiding.Nothing } { search(home, home, true, ["first", "plum"]) }.len()
+                if count != 1 {
+                    wrong.push("search ${i} found ${count}")
+                }
+                searched.store(i, .SeqCst)
             }
-            (std.tasks.Task.join_ok(move writer), counts)
+            (std.tasks.Task.join_ok(move writer), wrong)
         }
-        assert problems.is_empty()
-        assert counts.len() > 1 && counts.all({ count => count == 1 })
-        assert provide { Hiding.Nothing } { search(home, home, true, ["another", "39"]) }.len() == 1
+        assert problems == []
+        assert wrong == []
+        assert provide { Hiding.Nothing } { search(home, home, true, ["another", "1"]) }.len() == 1
     }
 }
 
