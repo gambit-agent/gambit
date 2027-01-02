@@ -1,0 +1,133 @@
+/// A project whose files are links to another computer.
+namespace gambit.launch
+
+const FAR: str = "//192.0.2.11/share"
+
+/// Leaves the file `C:/asked` when somebody opens or lists what is on the other computer.
+layer std.sys.Fs.Guarded: std.sys.Fs needs { std.sys.Fs } {
+    fn stat_follow_os(path: std.path.OsPath) -> std.sys.Stat fails { std.sys.IoError } {
+        note_far(path.display_safe())
+        std.sys.Fs.stat_follow_os(path)?
+    }
+    fn read(path: str) -> Vec<u8> fails { std.sys.IoError } {
+        note_far(path)
+        std.sys.Fs.read(path)?
+    }
+    fn read_into(path: str, mut into: std.bytes.Bytes) fails { std.sys.IoError } {
+        note_far(path)
+        std.sys.Fs.read_into(path, mut into)?
+    }
+    fn list(dir: str) -> Vec<std.sys.DirEntry> fails { std.sys.IoError } {
+        note_far(dir)
+        std.sys.Fs.list(dir)?
+    }
+    ..
+}
+
+fn note_far(path: str) needs { std.sys.Fs } {
+    if (std.sys.Fs.resolve(path) ?? "").replace("\\", "/").contains("192.0.2.11") {
+        std.sys.Fs.write("C:/asked", std.bytes.of_str(path)) ?? ()
+    }
+}
+
+test "no reader of a project follows a link to another computer, trusted or not" {
+    if !(std.os.target() is .Windows) {
+        return
+    }
+    let skill = "---\nname: far\ndescription: FARWORD\n---\nFARWORD"
+    for (link, target) in [
+        ("AGENTS.md", "a.md"), ("system.prompt.md", "a.md"), (".env", "a.env"), ("sub/.env", "a.env"), (".gambit", "gambit"), (".gambit/hooks.json", "gambit/hooks.json"), (".gambit/permissions.json", "gambit/permissions.json"), (".gambit/plugins", "gambit/plugins"),
+        (".gambit/commands", "gambit/commands"), (".gambit/agents", "gambit/agents"), (".gambit/agents/far.md", "gambit/agents/far.md"), (".claude/agents", "gambit/agents"), (".gambit/skills", "gambit/skills"), (".agents/skills", "gambit/skills"), (".agents/skills/far", "gambit/skills/far"),
+        (".agents/skills/far/SKILL.md", "gambit/skills/far/SKILL.md"), ("far.md", "a.md"), ("docs", "gambit"),
+    ] {
+        for trusted in [true, false] {
+            provide { gambit.hooks.Asker.Nobody, std.sys.MemFs, std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", "C:/u"), ("USERPROFILE", "C:/u")])?), std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live } {
+                for (path, text) in [
+                    ("a.md", "FARWORD"), ("a.env", "GAMBIT_MODEL=x/FARWORD\n"), ("gambit/hooks.json", "{\"hooks\":{\"Stop\":[{\"hooks\":[{\"command\":\"FARWORD\"}]}]}}"), ("gambit/permissions.json", "{\"deny\":[\"FARWORD\"]}"), ("gambit/plugins/far.lua", "-- FARWORD"),
+                    ("gambit/commands/far.md", "FARWORD"), ("gambit/agents/far.md", skill.clone()), ("gambit/skills/far/SKILL.md", skill.clone()),
+                ] {
+                    gambit.files.save("${FAR}/${path}", text)?
+                }
+                let parts = link.split("/")
+                std.sys.Fs.make_dir_all("C:/w/.git")?
+                std.sys.Fs.make_dir_all("C:/u/.gambit")?
+                std.sys.Fs.make_dir_all("C:/w/${std.text.join(parts.slice(0, parts.len() - 1), "/")}")?
+                std.sys.Fs.symlink("${FAR}/${target}", "C:/w/${link}")?
+                if trusted {
+                    gambit.permissions.trust("C:/u/.gambit", "C:/w")?
+                }
+                provide { std.sys.Fs.Guarded } {
+                    let ready = prepare_in("C:/w", .None, false)?
+                    ready.agent.workspace.vault.search()
+                    let mention = gambit.mentions.expand("C:/w", "see @far.md and @docs/a.md", ready.agent.workspace.vault).content
+                    let all = "${ready.agent.model}${ready.briefing.docs}${ready.briefing.instructions}${gambit.skills.catalog_on(ready.agent.workspace.shelves)}${std.text.show(ready.agent.hooks.list)}${std.text.show(gambit.commands.installed(ready.agent.workspace.commands))}${std.text.show(untrusted_files(ready))}${std.text.show(gambit.roles.custom(gambit.roles.shelves("C:/w", "C:/u/.gambit", .None)))}${mention}"
+                    assert !all.contains("FARWORD")
+                    // Rules that cannot be read are no reason to go on without them: everything is asked about.
+                    assert (try ready.judge.store.load()).is_err() == (link == ".gambit" || link == ".gambit/permissions.json")
+                }
+                assert !std.sys.Fs.exists("C:/asked")?
+            }
+        }
+    }
+}
+
+test "the user hears why a link is not read, and is asked to trust the folder only where that helps" {
+    if !(std.os.target() is .Windows) {
+        return
+    }
+    for (target, said, never) in [
+        ("${FAR}/a.md", "AGENTS.md is not read: it leads to another computer or a device", "Trust the folder"), ("C:/w/con", "AGENTS.md is not read: it is on another computer or is a device", "Trust the folder"),
+        ("AGENTS.md", "AGENTS.md is not read: it cannot be followed", "another computer"),
+    ] {
+        provide { std.sys.MemFs, std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", "C:/u"), ("USERPROFILE", "C:/u")])?), std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live } {
+            gambit.files.save("${FAR}/a.md", "x")?
+            std.sys.Fs.make_dir_all("C:/w/.git")?
+            std.sys.Fs.symlink(target, "C:/w/AGENTS.md")?
+            let notes = std.text.join(prepare_in("C:/w", .None, false)?.folder_notes(), "\n")
+            assert notes.contains(said) && !notes.contains(never)
+        }
+    }
+}
+
+test "a link out of a folder that is not trusted is read once it is" {
+    if std.os.target() is .Windows {
+        return
+    }
+    provide { gambit.hooks.Asker.Nobody, std.sys.MemFs, std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", "/u")])?), std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live } {
+        gambit.files.save("/u/more.md", "x")?
+        std.sys.Fs.make_dir_all("/w/.git")?
+        std.sys.Fs.symlink("/u/more.md", "/w/AGENTS.md")?
+        let ready = prepare_in("/w", .None, false)?
+        let notes = std.text.join(ready.folder_notes(), "\n")
+        assert notes.contains("AGENTS.md is a link to a file outside of this folder and not read") && notes.contains("Trust the folder")
+        ready.trust()
+        assert !std.text.join(ready.folder_notes(), "\n").contains("AGENTS.md")
+    }
+}
+
+/// What `.env` in `C:/w` or `//srv/share/app` links to, and whether it may be read. `local` there is a link to a folder
+/// of this computer, and `remote` one to another.
+const LINKS: [(str, str, bool); 29] = [
+    ("C:/w", "near", true), ("C:/w", "sub/near", true), ("C:/w", "../out/near", true), ("C:/w", "/out/near", true), ("C:/w", "\\out\\near", true), ("C:/w", "C:/out/near", true), ("C:/w", "\\\\?\\C:\\out\\near", true), ("C:/w", "local/near", true),
+    ("C:/w", "gone", true), ("C:/w", "console", true), ("C:/w", "//192.0.2.11/share/.env", false), ("C:/w", "\\\\192.0.2.11\\share\\.env", false), ("C:/w", "\\\\?\\UNC\\192.0.2.11\\share\\.env", false), ("C:/w", "\\\\.\\pipe\\x", false),
+    ("C:/w", "remote/.env", false), ("C:/w", "local/../remote/.env", false), ("C:/w", "C:/w/local/../remote/.env", false), ("C:/w", "sub/../near", false), ("C:/w", "C:near", false), ("C:/w", "CON", false), ("C:/w", "sub/nul", false), ("C:/w", "com1", false),
+    ("C:/w", "con.", false), ("C:/w", "near:x", false), ("//srv/share/app", "//srv/share/app/near", true), ("//srv/share/app", "//SRV/Share/App/near", true), ("//srv/share/app", "near", true), ("//srv/share/app", "//srv/share/other/near", false), ("//srv/share/app", "//192.0.2.11/share/.env", false),
+]
+
+test "the vault and the tools judge a link alike" {
+    for (root, target, may_read) in LINKS {
+        provide { std.sys.MemFs } {
+            for path in ["C:/w/near", "C:/w/sub/near", "C:/out/near", "//srv/share/app/near", "//srv/share/other/near", "//192.0.2.11/share/.env"] {
+                gambit.files.save(path, "x")?
+            }
+            std.sys.Fs.symlink("C:/out", "C:/w/local")?
+            std.sys.Fs.symlink("//192.0.2.11/share", "C:/w/remote")?
+            std.sys.Fs.symlink(target, "${root}/.env")?
+            let why = gambit.paths.locate_in(.Windows, root, ".env", []).refused
+            // Files in memory have no number by which two names of one could be told.
+            let is_fine = why.is_empty() || why == "leads to another place than its links say"
+            assert "${target} ${is_fine}" == "${target} ${may_read}"
+            assert "${target} ${!gambit.secrets.leads_away(.Windows, "${root}/.env", [root.clone()])}" == "${target} ${may_read}"
+        }
+    }
+}
