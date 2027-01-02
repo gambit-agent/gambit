@@ -718,31 +718,34 @@ test "a tool that was cut beside a summary is not taken for a loaded one" {
 }
 
 test "a note that is cut takes nothing back" {
-    let (old, new): (Vec<str>, Vec<str>) = ([], [])
+    let lines: Vec<str> = []
     for i in 0..200u64 {
-        old.push("- old${i} (user) — Does the work of kind ${i} the way it was done before")
-        new.push("- new${i} (user) — Does the work of kind ${i} another way than before")
+        lines.push("- new${i} (user) — Does the work of kind ${i} the way it has to be done here")
     }
-    let now = old.clone()
-    now.append_move(new)
-    let note = note_between([Part { name: "skills", lines: old.clone() }], [Part { name: "skills", lines: now }])
-    let messages: Vec<gambit.providers.Message> = [gambit.providers.user_message("begin"), gambit.providers.assistant_message(.Some("word ".repeat(9_000)), []), gambit.providers.user_message(note.clone()), gambit.providers.assistant_message(.Some("ok"), [])]
-    for limit in [2_000u64, 3_000, 4_500, 6_000] {
-        let .Some(done) = gambit.compaction.compact(messages, limit, true, "", "", "", { _ => .None }) else { continue }
+    let note = note_between([], [Part { name: "skills", lines: lines.clone() }])
+    // Cut in the middle, half of `+ - new7` reads `- new7`, as if that were gone. What is behind a cut does not count.
+    let unlucky: u64 = 0
+    for max in 3_000..3_200u64 {
+        let cut = gambit.compaction.cut_middle(note, max)
+        if cut.lines().any({ line => line.starts_with("- ") }) {
+            unlucky += 1
+        }
+        let told = read_note(note_in(gambit.providers.user_message(cut)))
+        assert !told.is_empty() && told.all({ one => one.is_new && lines.contains(one.line) })
+    }
+    assert unlucky > 0
+    // And beside a summary it is cut by whole lines, so that the model does not read that either.
+    let messages: Vec<gambit.providers.Message> = [gambit.providers.user_message("begin"), gambit.providers.assistant_message(.Some("word ".repeat(9_000)), []), gambit.providers.user_message(note.clone())]
+    let cut: u64 = 0
+    for i in 0..150u64 {
+        let .Some(done) = gambit.compaction.compact(messages, 3_000 + i * 7, false, "", "", "", { _ => .None }) else { continue }
         for message in done.messages {
             let text = message.content ?? ""
-            assert !text.starts_with(CHANGED) || !text.lines().any({ line => line.starts_with("- ") || line == "+" })
+            if text.starts_with(CHANGED) && text.len() < note.len() {
+                cut += 1
+                assert read_note(text).all({ one => one.is_new && lines.contains(one.line) }) && text.ends_with("which says nothing about them.]")
+            }
         }
-        let known: Vec<Part> = [Part { name: "skills", lines: old.clone() }]
-        for message in done.messages {
-            let told = note_in(message)
-            if !told.is_empty() { learn(mut known, told) }
-        }
-        assert old.all { line => known[0].lines.contains(line) }
     }
-    // One that was cut in the middle of a line, as before: what stands behind that does not count.
-    let broken = gambit.compaction.cut_middle(note, 3_000)
-    let known: Vec<Part> = [Part { name: "skills", lines: old.clone() }]
-    learn(mut known, note_in(gambit.providers.user_message(broken)))
-    assert old.all { line => known[0].lines.contains(line) }
+    assert cut > 50
 }
