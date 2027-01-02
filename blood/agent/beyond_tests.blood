@@ -196,3 +196,33 @@ test "a home folder and rules that Git Bash has written mean the same files" {
         }
     }
 }
+
+test "a short name of Windows passes no rule" {
+    if !(std.os.target() is .Windows) {
+        return
+    }
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.with_prefix("gambit-rules-")?
+        let root = gambit.paths.long_folder(gambit.paths.to_slash(folder.path()))
+        defer std.r#test.TempDir.close_quiet(move folder)
+        for path in ["p/.git/HEAD", "p/in/secret-notes.txt", "p/.gambit/permissions.json"] {
+            gambit.files.save("${root}/${path}", "{}")?
+        }
+        gambit.files.save("${root}/data/permission-rules.json", "{\"everywhere\":{\"deny\":[\"Read(secret-notes.txt)\",\"Edit(in/secret-notes.txt)\"]}}")?
+        if gambit.files.exists("${root}/p/in/SECRET~1.TXT") {
+            let judge = gambit.permissions.Judge.new("${root}/data", "${root}/p")
+            let cfg = AgentConfig { workspace: gambit.tools.Workspace { root: "${root}/p" }, model: "m", judge: .Some(judge.clone()) }
+            for (tool, path, said) in [
+                ("read", "in/SECRET~1.TXT", "Permission denied for read by the rule"), ("read", "${root}/p/in/SECRET~1.TXT", "Permission denied for read by the rule"), ("write", "in/SECRET~1.TXT", "Permission denied for write by the rule"),
+                ("write", "GAMBIT~1/PERMIS~1.JSO", "asked: changes to permission rules"), ("edit", ".gambit/PERMIS~1.JSO", "asked: changes to permission rules"),
+            ] {
+                let call = gambit.providers.ToolCall { id: "1", kind: "function", function: gambit.providers.FunctionCall { name: tool.clone(), arguments: "{\"path\":\"${path}\",\"content\":\"x\",\"oldString\":\"x\",\"newString\":\"y\"}" } }
+                // By the hooks' sight of it, and by the rules alone.
+                let facts = gambit.tools.call_facts(tool, call.function.arguments)
+                assert judge.ruling(facts).is_some()
+                let .Err((result, _)) = provide { Frontend.InMode(.AutoAccept, judge) } { clear_call(cfg, .None, [], call) } else { assert false; return }
+                assert result.text.starts_with(said)
+            }
+        }
+    }
+}

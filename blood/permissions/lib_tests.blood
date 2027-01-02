@@ -92,8 +92,7 @@ test "paths match by name anywhere, or from the project" {
         ("*.pem", "keys/a.pem", true), ("secrets", "secrets/a/b.txt", true), ("secrets/", "x/secrets/a", true),
         ("src/**", "src/a.ts", true), ("./src/*.ts", "src/a.ts", true), ("src/*.ts", "src/deep/a.ts", false), ("src", "lib/a.ts", false),
         ("src/**", "../src/a.ts", false), ("src/**", "lib/src/a.ts", false), ("./a.ts", "a.ts", true), ("./a.ts", "lib/a.ts", false),
-        // On Windows `/w` is the disk W:, and not the folder of this test.
-        (".env", "/w/.env", true), ("/w/src/**", "src/a.ts", !(std.os.target() is .Windows)), ("~/.ssh", "/home/u/.ssh/id", true), (".env", "/elsewhere/.env", true),
+        (".env", "/w/.env", true), ("/w/src/**", "src/a.ts", true), ("~/.ssh", "/home/u/.ssh/id", true), (".env", "/elsewhere/.env", true),
     ]
     provide { std.sys.MemFs } {
         for (pattern, target, expected) in cases {
@@ -525,4 +524,48 @@ test "when the sandbox is on but unavailable, commands are refused with the reas
     assert decide(Mode.AutoAccept, .Some(Ruling { action: .Allow, rule: "Bash" }), outside) is .Ask { .. }
     // Other tools are not about the sandbox.
     assert decide(Mode.AutoAccept, .None, gambit.tools.CallFacts { tool: "read", paths: ["a"], sandbox: gambit.sandbox.State.Unavailable { reason: "no sandbox on this system: test" } }) == Outcome.Allow
+}
+
+test "a rule about one name of a file holds for the other" {
+    provide { std.sys.MemFs } {
+        for folder in ["/w/src", "/w/real", "/home/u/dev/skill", "/home/u/.agents/skills", "/disk/keys[1]"] {
+            std.sys.Fs.make_dir_all(folder)?
+        }
+        for (real, link) in [("/home/u/dev/skill", "/home/u/.agents/skills/mine"), ("/w/real", "/w/link"), ("/disk/keys[1]", "/home/u/keys")] {
+            std.sys.Fs.symlink(real, link)?
+        }
+        for (pattern, path) in [
+            ("~/.agents/skills/mine/private.md", "/home/u/dev/skill/private.md"), ("~/.agents/skills/mine/**", "/home/u/dev/skill/private.md"), ("~/dev/skill/**", "/home/u/.agents/skills/mine/private.md"),
+            ("link/**", "real/a.md"), ("./link/a.md", "/w/real/a.md"), ("real/*.md", "link/a.md"), ("/w/link", "real/a.md"), ("~/keys/**", "/disk/keys[1]/a"), ("~/keys/*.pem", "/disk/keys[1]/a.pem"),
+            ("../disk/**", "/disk/keys[1]/a"), ("**/keys*/**", "/disk/keys[1]/a"), ("**/private.md", "/home/u/dev/skill/private.md"),
+        ] {
+            assert is_named(here(), pattern, names_of(here(), path), true)
+        }
+        for (pattern, path) in [("link/**", "src/a.md"), ("~/keys/*.pem", "/disk/keys[1]/a"), ("../disk/**", "/home/u/dev/a"), ("link/b.md", "real/a.md")] {
+            assert !is_named(here(), pattern, names_of(here(), path), true)
+        }
+        // What allows means no more than it says.
+        for (pattern, path) in [("link/**", "real/a.md"), ("**/a", "/disk/keys[1]/a"), ("../disk/**", "/disk/keys[1]/a")] {
+            assert !is_named(here(), pattern, names_of(here(), path), false)
+        }
+        let guard = ReadGuard.new(here(), [Rule { action: .Deny, text: "Read(~/keys/**)", source: .Here }], "grep")
+        assert !guard.allows("/disk/keys[1]/a", "/disk/keys[1]/a") && guard.allows("/disk/a", "/disk/a")
+    }
+}
+
+test "a rule that could mean a disk or a folder stops both, and allows what a call would mean" {
+    if !(std.os.target() is .Windows) {
+        return
+    }
+    provide { std.sys.MemFs } {
+        for (is_folder, allowed, other) in [(false, "C:/keys/a", "/c/keys/a"), (true, "/c/keys/a", "C:/keys/a")] {
+            if is_folder {
+                std.sys.Fs.make_dir_all("/c/keys")?
+            }
+            for path in [allowed.clone(), other.clone()] {
+                assert is_named(here(), "/c/keys/**", names_of(here(), path), true)
+            }
+            assert is_named(here(), "/c/keys/**", names_of(here(), allowed), false) && !is_named(here(), "/c/keys/**", names_of(here(), other), false)
+        }
+    }
 }

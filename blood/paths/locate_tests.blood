@@ -1,0 +1,93 @@
+namespace gambit.paths
+
+test "other computers and devices are known by their text" {
+    for (path, is_refused) in [
+        ("//192.0.2.11/share/x", true), ("\\\\192.0.2.11\\share\\x", true), ("/\\host/share", true), ("\\/host/share", true), ("//?/C:/w/a", true), ("\\\\?\\UNC\\host\\share\\x", true), ("\\\\.\\pipe\\x", true), (" //host/share/x ", true),
+        ("//home/ana/x", false), ("//home/bob/x", true), ("//home/anabel/x", true), ("C:x", true), ("C:", true), ("C:/x", false), ("a//b", false), ("x/..//host/share", false), ("/host/share", false), ("a.md", false), ("../..//host/x", false),
+    ] {
+        assert refusal_in(.Windows, "C:/w", path, ["//home/ana"]).is_empty() != is_refused
+        assert refusal_in(.Posix, "/w", path, []).is_empty()
+    }
+    // Whoever works in a folder of another computer reaches it, and no other.
+    assert refusal_in(.Windows, "//srv/work/app", "src/a.md", []).is_empty() && refusal_in(.Windows, "//srv/work/app", "//srv/work/app/a.md", []).is_empty() && !refusal_in(.Windows, "//srv/work/app", "../../other/a.md", []).is_empty()
+}
+
+test "links are followed, and every file has one name" {
+    provide { std.sys.MemFs } {
+        gambit_put("/w/src/a.md")?
+        gambit_put("/out/b.md")?
+        std.sys.Fs.symlink("/out", "/w/link")?
+        let at = locate("/w", "link/../link/b.md")
+        assert to_slash(at.full) == "/w/link/b.md" && to_slash(at.real) == "/out/b.md" && at.refused.is_empty()
+        assert to_slash(locate("/w", "new/c.md").real) == "/w/new/c.md" && locate("/w", ".").real == locate("/w", "src/..").real
+        std.sys.Fs.symlink("/w/one", "/w/two")?
+        std.sys.Fs.symlink("/w/two", "/w/one")?
+        assert locate("/w", "one/x").refused == "cannot be followed"
+    }
+}
+
+priv fn gambit_put(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(resolve(path, ".."))?
+    std.sys.write_text(path, "x")?
+}
+
+test "no link leads to another computer" {
+    if !(std.os.target() is .Windows) {
+        return
+    }
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("C:/w")?
+        for (target, is_refused) in [("//192.0.2.11/share", true), ("\\\\?\\UNC\\192.0.2.11\\share", true), ("\\\\.\\C:\\out", true), ("C:/out", false), ("\\\\?\\C:\\out", false)] {
+            let _ = try std.sys.Fs.remove("C:/w/link")
+            std.sys.Fs.symlink(target, "C:/w/link")?
+            assert locate("C:/w", "link/a.md").refused.starts_with("leads to another computer") == is_refused
+        }
+    }
+}
+
+test "the network is not asked about a path that is refused" {
+    provide { std.sys.Host } {
+        let began = std.perf.now_ns()
+        for path in ["//192.0.2.11/share/x", "\\\\?\\UNC\\192.0.2.11\\share\\x"] {
+            let _ = locate("C:/w", path)
+        }
+        assert std.perf.now_ns() - began < 1_000_000_000
+    }
+}
+
+test "what is really called like a disk or like the home folder is meant first" {
+    provide { std.sys.MemFs } {
+        gambit_put("C:/w/a.md")?
+        gambit_put("C:/c/x/a.md")?
+        gambit_put("/p/~/a.md")?
+        assert meant("/p", "/home/me", "~/a.md") == "~/a.md" && meant("/q", "/home/me", "~/a.md") == "/home/me/a.md"
+        if std.os.target() is .Windows {
+            assert meant("C:/w", "", "/c/x/a.md") == "/c/x/a.md" && meant("C:/w", "", "/d/x/a.md") == "D:/x/a.md" && meant("C:/w", "", "C:/c/x") == "C:/c/x"
+            assert meant("C:/w", "", "/d//x") == "D:/x" && meant("C:/w", "", "/d/x/../y") == "D:/y"
+        }
+    }
+}
+
+test "a short name of Windows is the long one, or it is refused" {
+    if !(std.os.target() is .Windows) {
+        return
+    }
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.with_prefix("gambit-names-")?
+        let root = long_folder(to_slash(folder.path()))
+        defer std.r#test.TempDir.close_quiet(move folder)
+        gambit_put("${root}/some folder/a long name.txt")?
+        gambit_put("${root}/REALLY~1.TXT")?
+        // The disk may be set to give none.
+        if exists("${root}/SOMEFO~1/ALONGN~1.TXT") {
+            for path in ["SOMEFO~1/ALONGN~1.TXT", "${root}/somefo~1/alongn~1.txt", "./some folder/ALONGN~1.TXT"] {
+                let at = locate(root, path)
+                assert to_slash(at.full) == "${root}/some folder/a long name.txt" && to_slash(at.real) == to_slash(at.full) && at.refused.is_empty()
+            }
+            assert to_slash(locate(root, "SOMEFO~1/new.txt").full) == "${root}/some folder/new.txt"
+            std.sys.Fs.link_os(std.path.OsPath.from_str("${root}/some folder/a long name.txt"), std.path.OsPath.from_str("${root}/some folder/another long name.txt"))?
+            assert locate(root, "SOMEFO~1/ALONGN~1.TXT").refused.starts_with("has a short name")
+        }
+        assert to_slash(locate(root, "REALLY~1.TXT").full) == "${root}/REALLY~1.TXT" && to_slash(locate(root, "NEWONE~1.TXT").full) == "${root}/NEWONE~1.TXT"
+    }
+}
