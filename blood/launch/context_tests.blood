@@ -85,9 +85,64 @@ test "images, kept thinking, the provider's count and servers nobody asked are t
             assert problem.is_empty()
         }
         gambit.files.save(ready.agent.mcp_file, "{\"servers\":{\"files\":{\"command\":\"x\"},\"off\":{\"command\":\"x\",\"enabled\":false}}}")?
-        let text = measure(ready, session, .None, 100_000).details()
+        let text = measure(ready, session, .None, 100_000, 0).details()
         assert text.contains("The provider counted 9.5k tokens for the last request")
         assert text.contains("The tools of the MCP server files are not included")
+    }
+}
+
+test "/context says from when on older messages are summarized, and why" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", "/home/u")])?), std.sys.Process.Test, std.sys.Clock.Fixed } {
+        let ready = ready_in("/w")
+        assert take_apart(ready, [], [], 1_000_000).report().contains("summarized from 850k tokens on: 85% of the window (the usual value)")
+        ready.agent.compact = gambit.config.CompactRules { all: .Some(.Share { percent: 70.0 }), models: [(ready.agent.model.clone(), gambit.config.CompactAt.Tokens { count: 100_000 })] }
+        let own = take_apart(ready, [], [], 1_000_000)
+        assert own.compact_at == 100_000 && own.report().contains("`models.${ready.agent.model}.compactAt` in config.json")
+        // What a server takes counts more than what its list says.
+        ready.agent.keys.narrow_window(ready.agent.model, 60_000, 70_000)
+        ready.agent.compact = gambit.config.CompactRules {}
+        let learned = take_apart(ready, [], [], 128_000)
+        assert learned.window == 60_000 && learned.compact_at == 51_000 && learned.report().contains("of 60.0k tokens") && learned.report().contains("held to be 60k and not 128k")
+        ready.agent.compact = gambit.config.CompactRules { all: .Some(.Share { percent: 70.0 }) }
+        ready.agent.model = "another"
+        assert take_apart(ready, [], [], 1_000_000).compact_at == 700_000
+    }
+}
+
+test "/context says where the window comes from" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", "/home/u")])?), std.sys.Process.Test, std.sys.Clock.Fixed } {
+        let ready = ready_in("/w")
+        let unknown = take_apart(ready, [], [], 0)
+        assert unknown.window == 128_000 && unknown.report().contains("so 128k is assumed. To set it") && unknown.report().contains(gambit.config.CompactRules {}.window_hint(ready.agent.model))
+        assert take_apart(ready, [], [], 200_000).report().contains("The window of 200k is what the provider or the list of models says.")
+        ready.agent.compact.windows = [(ready.agent.model.clone(), 40_000)]
+        let set = take_apart(ready, [], [], 200_000)
+        assert set.window == 40_000 && set.compact_at == 34_000 && set.report().contains("The window of 40k is set by you: `models.${ready.agent.model}.contextWindow` in config.json.")
+        assert take_apart(ready, [], [], 20_000, 32_000).report().contains("says 40k, but the model takes no more than 32k")
+        ready.agent.keys.narrow_window(ready.agent.model, 30_000, 45_000)
+        let learned = take_apart(ready, [], [], 0)
+        assert learned.window == 30_000 && learned.report().contains("is set by you") && learned.report().contains("held to be 30k and not 40k")
+        ready.agent.keys.data_dir = "/data"
+        ready.agent.model = "custom:gpt-5-x"
+        assert take_apart(ready, [], [], 400_000).report().contains("No list says how large the window is, so 400k is assumed by the name of the model.")
+        // Also before any list is there, where a request goes by the name, too.
+        let early = take_apart(ready, [], [], 0)
+        assert early.window == 400_000 && early.report().contains("assumed by the name")
+        for (by_name, told) in [(true, "assumed by the name"), (false, "what the provider or the list of models says")] {
+            gambit.files.save("/data/cache/models-custom.json", "{\"at\":1,\"models\":[{\"id\":\"custom:gpt-5-x\",\"name\":\"x\",\"context_length\":400000,\"window_by_name\":${by_name}}]}")?
+            assert take_apart(ready, [], [], 400_000).report().contains(told)
+        }
+        ready.agent.model = "lmstudio:x"
+        ready.agent.keys.variables = [("GAMBIT_LMSTUDIO_CONTEXT_LENGTH", "50000")]
+        let studio = take_apart(ready, [], [], 0)
+        assert studio.window == 50_000 && studio.report().contains("The window of 50k is set by you: GAMBIT_LMSTUDIO_CONTEXT_LENGTH.")
+        ready.agent.model = "a/b:nitro"
+        ready.agent.compact.windows = [("a/b", 40_000)]
+        assert take_apart(ready, [], [], 0).report().contains("`models.a/b.contextWindow`")
+        // With the variable, also when it is brought to what the model can take.
+        ready.agent.model = "ollama:m"
+        ready.agent.keys.variables = [("GAMBIT_OLLAMA_CONTEXT_LENGTH", "50000")]
+        assert take_apart(ready, [], [], 50_000, 90_000).report().contains("The window of 50k is set by you: GAMBIT_OLLAMA_CONTEXT_LENGTH.")
     }
 }
 
@@ -178,5 +233,43 @@ test "a command that needs agents brings them" {
                 _ => assert false,
             }
         }
+    }
+}
+
+test "a memory the model was told of later counts once, and a call through useTool by what it is" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", "/home/u")])?), std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live } {
+        std.sys.Fs.make_dir_all("/w")?
+        let ready = ready_in("/w")
+        let _ = ready.briefing.memory.add_note("Speak Spanish ${"always ".repeat(30)}")?
+        let lines = ready.briefing.memory.describe(ready.briefing.memory.list()).lines().filter { line => line.starts_with("- **") }
+        let note = gambit.providers.user_message("[Gambit status notice, not written by the user]\nSomething is different from what you were told before. What has a + holds from now on, what has a - does not hold any more.\n\nmemories\n+ ${lines[0]}")
+        let (before, after) = (take_apart(ready, [], [], 0), take_apart(ready, [note], [], 0))
+        assert before.size_of(.Memory) > after.size_of(.Memory) + 50 && after.used < before.used + 80
+        let call = called("1", "useTool", "{\"name\":\"read\",\"arguments\":{\"path\":\"b.ts\"}}")
+        let b = take_apart(ready, [gambit.providers.assistant_message(.None, [call]), gambit.providers.tool_message("1", "r".repeat(400))], [], 0)
+        assert b.results[0].name == "File reads" && b.items[0].name == "read: b.ts"
+    }
+}
+
+test "the built-in skills say how large the tools of servers may be" {
+    let said = gambit.usage.count_text(USUAL_DIRECT_TOOLS)
+    assert said == "1.0k"
+    for path in ["gambit/references/extensibility.md", "gambit-config/references/config-json.md"] {
+        let text = gambit.skills.built_in_text(path)
+        assert text.lines().any({ line => line.contains("GAMBIT_MAX_DIRECT_MCP_TOKENS") && line.contains("(1,000") })
+    }
+    assert gambit.skills.built_in_text("gambit/references/tools-and-agents.md").contains("loads them with `findTools` when they are needed")
+}
+
+test "/context says what a small window has no room for" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", "/home/u")])?), std.sys.Process.Test, std.sys.Clock.Fixed } {
+        std.sys.Fs.make_dir_all("/w")?
+        let ready = ready_in("/w")
+        ready.briefing.docs = "# Guide\n\n${"Do it this way. ".repeat(600)}"
+        ready.briefing.doc_files = ["AGENTS.md"]
+        let small = take_apart(ready, [], [], 8_000)
+        assert small.left_out.contains("instructions") && small.size_of(.Docs) < 400 && small.details().contains("The window is small, so the start goes without: ")
+        let large = take_apart(ready, [], [], 200_000)
+        assert large.left_out.is_empty() && large.size_of(.Docs) > 2_000 && !large.details().contains("The window is small")
     }
 }

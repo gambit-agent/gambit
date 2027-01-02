@@ -150,6 +150,10 @@ fn has_own_skills(tools: Vec<gambit.providers.ToolDef>) -> bool {
     tool.function.description.lines().any { line => line.starts_with("And: ") || (line.starts_with("- ") && !line.contains(" (builtin) — ")) }
 }
 
+/// Whether somebody who lists tools asks for this one: by its name, or by the name of its server. Not with all
+/// servers at once.
+fn names_it(named: Vec<str>, name: str) -> bool { gambit.roles.offers(named.filter { entry => entry != gambit.roles.ALL_SERVERS }, name) }
+
 /// Which tools are sent in full at the start, and which are loaded when they are needed. What there is no room
 /// for even then is in neither.
 fn hold_back(cfg: AgentConfig, tools: Vec<gambit.providers.ToolDef>, fit: Fit) -> (Vec<gambit.providers.ToolDef>, Vec<gambit.providers.ToolDef>) {
@@ -160,7 +164,7 @@ fn hold_back(cfg: AgentConfig, tools: Vec<gambit.providers.ToolDef>, fit: Fit) -
     let waiting: Vec<gambit.providers.ToolDef> = []
     for tool in tools {
         let name = tool.function.name
-        let level = if cfg.named.contains(name) {
+        let level = if names_it(cfg.named, name) {
             // Somebody who lists the tools of a run or an agent asks for them.
             Level.Loaded
         } else if subsystem_of(name) is .Some(one) {
@@ -270,8 +274,12 @@ pub fn load_text(waiting: Vec<gambit.providers.ToolDef>, names: Vec<str>) -> str
 
 const LOADED_END: str = "\n</loaded_tools>"
 
-/// A single tool, such as one of a server. It cannot look like something else that was loaded.
-fn load_single(tool: gambit.providers.ToolDef) -> str { "${LOADED}${tool.function.name}\">\n${std.json.encode(tool.function).replace("loaded_tools", "loaded-tools")}${LOADED_END}" }
+/// A single tool, such as one of a server. It cannot look like something else that was loaded: in JSON the
+/// beginning of a tag can be written another way and says the same. Names stay as they are.
+fn load_single(tool: gambit.providers.ToolDef) -> str {
+    let text = std.json.encode(tool.function).replace("<loaded_tools", "\\u003cloaded_tools").replace("</loaded_tools", "\\u003c/loaded_tools")
+    "${LOADED}${tool.function.name}\">\n${text}${LOADED_END}"
+}
 
 /// What was loaded in this conversation, by name and as it was last read, also before a summary. The text is
 /// empty when a summary had no room for it. Only what
@@ -309,15 +317,19 @@ fn loaded_in(messages: Vec<gambit.providers.Message>) -> Vec<(str, str)> {
             let end = rest.find_from(LOADED_END, at) ?? break
             let block = rest[at..end + LOADED_END.len()].clone()
             let name = block[LOADED.len()..block.find("\">") ?? LOADED.len()].clone()
-            out.retain { one => one.0 != name }
-            out.push((name, block))
+            // One that was cut beside a summary is of no use. What the summary has of it stays.
+            if !gambit.compaction.is_cut(block) {
+                out.retain { one => one.0 != name }
+                out.push((name, block))
+            }
             rest = rest[end + LOADED_END.len()..].clone()
         }
     }
     out
 }
 
-/// The tools of the server that `name` stands for: `linear`, `mcp__linear` and `mcp__linear__*` are all the same.
+/// The tools of the server that `name` stands for: `linear`, `mcp__linear` and `mcp__linear__*` are all the same. A name
+/// can have `__` in it.
 fn of_server(tools: Vec<gambit.providers.ToolDef>, name: str) -> Vec<gambit.providers.ToolDef> {
     let word = std.text.lower(name.trim())
     while word.ends_with("*") || word.ends_with("_") {
@@ -326,7 +338,7 @@ fn of_server(tools: Vec<gambit.providers.ToolDef>, name: str) -> Vec<gambit.prov
     if word.starts_with("mcp__") {
         word = word[5..].clone()
     }
-    if word.is_empty() { [] } else { tools.filter { tool => std.text.lower(server_prefix(tool.function.name)) == "mcp__${word}__" } }
+    if word.is_empty() { [] } else { tools.filter { tool => std.text.lower(tool.function.name).starts_with("mcp__${word}__") } }
 }
 
 /// What `findTools` answers: whole subsystems by their names, those of their tools or everyday words, and

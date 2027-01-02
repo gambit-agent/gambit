@@ -54,6 +54,22 @@ pub struct ToolCall {
     pub function: FunctionCall,
 }
 
+/// The tool that calls one which is not in the list of a request: `{"name": ..., "arguments": {...}}`.
+pub const USE_TOOL: str = "useTool"
+
+/// What a call is about: of one through `useTool` the call inside. Ask this whenever the name of a call that
+/// a model made counts.
+pub fn ToolCall.about(call: ToolCall) -> FunctionCall {
+    if call.function.name != USE_TOOL {
+        return call.function.clone()
+    }
+    let doc = std.json.Value.parse(call.function.arguments) ?? return call.function.clone()
+    let name: Option<str> = if doc.get_view("name") is .Some(value) { value.to_owned().as_str() } else { .None }
+    let .Some(inner) = name else { return call.function.clone() }
+    let given = if doc.get_view("arguments") is .Some(value) { value.to_owned() } else { std.json.Value.Null }
+    FunctionCall { name: inner, arguments: if given.as_str() is .Some(text) { text } else { given.encode() } }
+}
+
 /// What a model wants to be given back word for word, such as its thinking with the signature that
 /// proves it unchanged. Only good for the provider it came from.
 @derive(std.Eq, std.Show, std.Json)
@@ -345,6 +361,23 @@ pub struct Turn {
 /// All that was counted for the request. The price is that of `usage`, where whoever knows it puts it
 /// for both.
 pub fn Turn.counted(turn: Turn) -> Usage { Usage { cost: turn.usage.cost, ..usage_add(turn.usage, turn.beside) } }
+
+/// Why an answer ended before the model was done, in the words of the providers: no room left for it, in the answer
+/// or in the window, or a filter that stepped in.
+const CUT_OFF: [str; 9] = [
+    "length", "max_tokens", "max_completion_tokens", "max_output_tokens", "model_context_window_exceeded", "incomplete", "content_filter", "content_filtered", "guardrail_intervened",
+]
+
+/// Whether only the beginning of the answer is there. Those that gave no reason count as whole.
+pub fn Turn.is_cut_off(turn: Turn) -> bool {
+    let reason = (turn.finish_reason ?? "").lower()
+    for word in CUT_OFF {
+        if word == reason {
+            return true
+        }
+    }
+    false
+}
 
 /// One tool call being assembled.
 @derive(std.Eq, std.Show)

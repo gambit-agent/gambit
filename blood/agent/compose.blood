@@ -24,8 +24,6 @@ const START_SHARE: u64 = 33
 const RESULT_SHARE: u64 = 12
 /// Shorter results are no use. In letters.
 const LEAST_RESULT: u64 = 2_400
-/// Tokens a model needs to answer, or to write a file. In a large window `FULL_AT` leaves more.
-const ANSWER_ROOM: u64 = 2_000
 /// Tokens for the request of the user and one result: with less beside the start nothing can be done.
 const LEAST_WORK: u64 = 800
 /// Files that tell about the project or the user are not cut shorter than this. In letters.
@@ -102,32 +100,49 @@ pub struct Composed {
 /// Most letters that one result may have in a window.
 fn result_chars(window: u64) -> u64 { if window == 0 { gambit.tools.MAX_RESULT_CHARS } else { std.num.clamp(window * 4 * RESULT_SHARE / 100, LEAST_RESULT, gambit.tools.MAX_RESULT_CHARS) } }
 
-/// How full a window may get. The rest is for the answer.
-pub fn full_at(window: u64) -> u64 { window - std.num.max(window * (100 - FULL_AT) / 100, std.num.min(ANSWER_ROOM, window / 4)) }
-
 /// The smallest window in which something can be done beside a start of `overhead` tokens.
 fn least_window(overhead: u64) -> u64 { (overhead + LEAST_WORK) * 4 / 3 + 1 }
 
-/// What the user reads instead of an error of the server, or nothing when there is room.
-fn no_room(cfg: AgentConfig, overhead: u64) -> str {
-    if cfg.window == 0 || overhead + LEAST_WORK <= full_at(cfg.window) {
+/// Whether something can be done beside a start of `overhead` tokens.
+fn has_room(window: u64, overhead: u64) -> bool { window == 0 || overhead + LEAST_WORK <= gambit.config.highest_compact_at(window) }
+
+/// What the user reads instead of an error of the server, or nothing when there is room beside what a run sends
+/// with every request. `outside` are the tools of others.
+fn no_room(cfg: AgentConfig, outside: Vec<gambit.providers.ToolDef>, with_board: bool, overhead: u64) -> str needs { std.sys.Fs } {
+    if has_room(cfg.fits, overhead) {
         return ""
     }
-    let needed = (std.num.max(least_window(overhead), cfg.window + 1) + 499) / 500 * 500
-    "The window of ${cfg.model} has ${cfg.window} tokens, and this conversation needs about ${needed}. Nothing was sent. Start the server with a larger window (`-c` of llama.cpp, `--max-model-len` of vLLM, GAMBIT_OLLAMA_CONTEXT_LENGTH for Ollama, the settings of the model in LM Studio), or choose another model with /model."
+    // In a larger window more is named, which takes some more again.
+    let (needed, size) = (cfg.fits, overhead)
+    for _ in 0..4u64 {
+        needed = (std.num.max(least_window(size), needed + 1) + 499) / 500 * 500
+        size = begin(AgentConfig { fits: needed, ..cfg.clone() }, outside, with_board, cfg.system_prompt).size()
+        if has_room(needed, size) {
+            break
+        }
+    }
+    let set = if cfg.set_window(cfg.model) > 0 { "If the model takes more than is set for it, ${cfg.rules().window_hint(cfg.model)}. Or start" } else { "Start" }
+    "The window of ${cfg.model} has ${cfg.fits} tokens, and this conversation needs about ${needed}. Nothing was sent. ${set} the server with a larger window (`-c` of llama.cpp, `--max-model-len` of vLLM, GAMBIT_OLLAMA_CONTEXT_LENGTH for Ollama, the settings of the model in LM Studio), or choose another model with /model."
+}
+
+/// What the user hears when a command asks for something that the window has no room for, or nothing.
+fn no_room_for(cfg: AgentConfig, start: Start) -> str {
+    let there: Vec<str> = subsystems_in(all_tools(start)).map { one => one.name.clone() }
+    let missing = cfg.given.loads.filter { name => if name == SWARM { !can_swarm(start.waiting) } else { !there.contains(name) } }
+    if cfg.fits == 0 || missing.is_empty() { "" } else { "${cfg.model} takes ${cfg.fits} tokens. That is too little for ${std.text.join(missing, " and ")}, so it does without." }
 }
 
 /// Puts the start together. `text` is the system prompt with everything in it, and `tools` are all there are.
-fn compose(cfg: AgentConfig, tools: Vec<gambit.providers.ToolDef>, text: str, unreviewed: bool) -> Composed needs { std.sys.Fs } {
-    let window = cfg.keys.proven_window(cfg.model, cfg.window)
+fn compose(cfg: AgentConfig, tools: Vec<gambit.providers.ToolDef>, text: str, mode: str) -> Composed needs { std.sys.Fs } {
+    let window = cfg.fits
     let fit = Fit.whole(window)
     let most = window * START_SHARE / 100
-    let all = assemble(cfg, tools, text, unreviewed, fit)
+    let all = assemble(cfg, tools, text, mode, fit)
     if window == 0 || all.size() <= most {
         return all
     }
     fit.parts.clear()
-    let best = assemble(cfg, tools, text, unreviewed, fit)
+    let best = assemble(cfg, tools, text, mode, fit)
     let left_out: Vec<str> = []
     for (name, share) in ORDER {
         // First all of it, then what its share has room for.
@@ -139,7 +154,7 @@ fn compose(cfg: AgentConfig, tools: Vec<gambit.providers.ToolDef>, text: str, un
             }
             let more = Fit { window, parts: fit.parts.clone() }
             more.parts.push((name.clone(), size))
-            let next = assemble(cfg, tools, text, unreviewed, more)
+            let next = assemble(cfg, tools, text, mode, more)
             if next == best {
                 // There is nothing of it.
                 is_done = true
@@ -168,7 +183,7 @@ fn shorten_catalog(cfg: AgentConfig, most: u64, mut tools: Vec<gambit.providers.
     }
 }
 
-fn assemble(cfg: AgentConfig, all: Vec<gambit.providers.ToolDef>, text: str, unreviewed: bool, fit: Fit) -> Composed needs { std.sys.Fs } {
+fn assemble(cfg: AgentConfig, all: Vec<gambit.providers.ToolDef>, text: str, mode: str, fit: Fit) -> Composed needs { std.sys.Fs } {
     let (direct, waiting) = hold_back(cfg, all, fit)
     let most = std.num.min(fit.size_of(SKILLS), MAX_CATALOG)
     shorten_catalog(cfg, most, mut direct)
@@ -190,7 +205,7 @@ fn assemble(cfg: AgentConfig, all: Vec<gambit.providers.ToolDef>, text: str, unr
             system = system.replace(whole, cut)
         }
     }
-    Composed { docs: docs.len(), memories: listed.len(), system: sent_prompt(cfg, system, direct, waiting, unreviewed, fit.size_of(INSTRUCTIONS) == 0), tools: direct, waiting }
+    Composed { docs: docs.len(), memories: listed.len(), system: sent_prompt(cfg, system, direct, waiting, Tone { unreviewed: mode == hook_mode(.AutoAccept), in_short: fit.size_of(INSTRUCTIONS) == 0 }), tools: direct, waiting }
 }
 
 /// `part` cut to `most` letters: its beginning, the headings of the rest, and where that is.

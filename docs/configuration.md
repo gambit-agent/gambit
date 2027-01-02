@@ -43,7 +43,7 @@ The choice is kept for later sessions. `-m <id>` sets the model for one start. A
 
 Start [LM Studio](https://lmstudio.ai/docs/local-server) or [Ollama](https://ollama.com/download), get a model there, and use `/connect ollama` or `/connect lmstudio`. The address that Gambit offers is right when it runs on the same computer. It costs nothing, and the conversation stays on your computer. Web pages, MCP servers and commands still use the network.
 
-- **The model has to be able to call tools**, and needs a window of at least 8,000 tokens; more is much better. The list of Ollama's models marks those that cannot.
+- **The model has to be able to call tools**, and needs a window of at least 12,000 tokens; more is much better. The list of Ollama's models marks those that cannot.
 - **Window of Ollama:** Gambit asks for what the model's Modelfile sets (`num_ctx`), and otherwise for up to 32,768 tokens. A larger one needs more memory: `GAMBIT_OLLAMA_CONTEXT_LENGTH=65536` in your environment asks for that. A model never gets more than it can take.
 - **On another computer** in your network, type its address, such as `http://192.168.1.20:11434`. Without `https://`, anybody on the way can read what is sent, a key included.
 - How hard a model of Ollama thinks can be chosen with `/model` in the terminal UI, but not in editors.
@@ -54,7 +54,7 @@ Ollama support is new, and has only been tried with a server made for the tests,
 
 Any server that speaks the OpenAI form — a gateway such as [Kilo](https://kilo.ai), a proxy, a local server — can be connected by its address: `/connect custom`, then type the base URL, for example `https://api.kilo.ai/api/gateway`. Its models are called `custom:<model>`, with the model's own name after the colon, slashes and all: `custom:kilo-auto/free`.
 
-Gambit asks the server for its list of models (`GET <base URL>/models`) and takes from it what it says: the window, prices, whether a model takes images, can call tools, and can be told how hard to think. A list that only names its models works too. Gambit then goes by the name for the window, and assumes 128,000 tokens when that says nothing. When your model takes in less, use `/compact` before it is full. A model whose list says it cannot call tools is marked in `/model`. The list is kept for a day, and the last one is used when the server cannot be reached.
+Gambit asks the server for its list of models (`GET <base URL>/models`) and takes from it what it says: the window, prices, whether a model takes images, can call tools, and can be told how hard to think. A list that only names its models works too. Gambit then goes by the name for the window, and assumes 128,000 tokens when that says nothing. When your model takes in less, set its window with `contextWindow` (see [Settings](#settings)). A model whose list says it cannot call tools is marked in `/model`. The list is kept for a day, and the last one is used when the server cannot be reached.
 
 The key is optional — some gateways answer without one. When yours wants one, put it in `~/.gambit/config.json` or the environment:
 
@@ -71,7 +71,7 @@ export GAMBIT_CUSTOM_BASE_URL=https://api.kilo.ai/api/gateway
 export GAMBIT_CUSTOM_API_KEY=...        # only when the server wants one
 ```
 
-A conversation costs what the server itself reports, or else what the prices in its list make of it, so `spendingLimit` and `--max-cost` count. When the server reports nothing and its list has no price, or one that depends on the model behind it, **the requests add nothing to the total, so no limit stops them.** `/cost` lists them as without a known price, and those of free models as well. The window and the prices cannot be set by hand yet.
+A conversation costs what the server itself reports, or else what the prices in its list make of it, so `spendingLimit` and `--max-cost` count. When the server reports nothing and its list has no price, or one that depends on the model behind it, **the requests add nothing to the total, so no limit stops them.** `/cost` lists them as without a known price, and those of free models as well. The prices cannot be set by hand yet.
 
 An address has to start with `https://`, unless the server is on this computer. When yours is on another computer and has no encryption, say so in your own settings — `"allowHttp": true` beside `baseURL`, or `GAMBIT_CUSTOM_ALLOW_HTTP=true`. A project cannot say it for you: neither the address, the key nor `allowHttp` count in a `.env` file. Without encryption, anybody on the way can read the conversation and the key.
 
@@ -101,7 +101,7 @@ This is new, and has only been tried with a server made for the tests, not with 
 - `/settings <name> <value>` does the same without the dialog, also with `gambit -p` and in editors: `/settings reviewer anthropic:claude-sonnet-5-6 medium`. `/settings reviewer default` takes it back. `/settings` alone lists all of them there.
 - Or tell Gambit what you want, such as "use Sonnet for reviews from now on". It knows these settings.
 
-They live in `~/.gambit/config.json` (under `GAMBIT_DATA_HOME` when set), and every entry is optional. `agentModels`, `compactionModel`, `keepCacheWarm`, `spendingLimit` and `providers` count from the next message on, also when you change the file by hand, and `autoReview`, `autoReviewModel`, `sidebar`, `showThinking` and `theme` at once with `/settings`. The others count after a restart:
+They live in `~/.gambit/config.json` (under `GAMBIT_DATA_HOME` when set), and every entry is optional. `agentModels`, `compactionModel`, `compactAt`, `models`, `keepCacheWarm`, `spendingLimit`, `trace` and `providers` count from the next message on, also when you change the file by hand, and `autoReview`, `autoReviewModel`, `notifications`, `sidebar`, `showThinking` and `theme` at once with `/settings`. The others count after a restart:
 
 | Entry | Default | Meaning |
 |---|---|---|
@@ -112,12 +112,14 @@ They live in `~/.gambit/config.json` (under `GAMBIT_DATA_HOME` when set), and ev
 | `nextSteps` | `true` | End answers with what could come next |
 | `lsp` | `true` | Use [language servers](lsp.md) |
 | `updateCheck` | `true` | Look for a [newer release](../INSTALL.md#update) when the terminal UI starts, by asking GitHub |
-| `trace` | `false` | Record every request to a model, so that `gambit trace` can show its prompt and tools, too. A trace holds everything the model was sent, also what it read in files, but not your keys to providers, and of `/side` only the numbers. It is kept in the folder of the conversation and deleted with it. Turned on, it counts from the next message, and turned off at once. `GAMBIT_TRACE=1` does it for one run, and does not count in `.env` |
+| `trace` | `false` | Record every request to a model, so that `gambit trace` can show its prompt and tools, too. A trace holds everything the model was sent, also what it read in files, but not your keys to providers, and of `/side` only the numbers. It is kept in the folder of the conversation and deleted with it. Turned on, it counts from the next message. Turned off with `/settings` in the running terminal UI, it ends at once, otherwise with the next message. `GAMBIT_TRACE=1` does it for one run, whatever is set here, and does not count in `.env` |
 | `imageProtocol` | `"blocks"` | How [images](guide.md#images) are drawn: `blocks`, `auto` (sharp where the terminal can), `kitty` or `sixel` |
 | `sandbox` | `false` | Confine the commands that Gambit runs: `true`, or `{"enabled": true, "network": false, "writable": ["..."]}`; see [Sandbox](sandbox.md) |
 | `spendingLimit` | none | US dollars a conversation may cost before Gambit asks, unless it has a limit of its own |
 | `agentModels` | `{}` | [Models for kinds of agents](#models-for-agents) |
 | `compactionModel` | none | Model that summarizes long conversations, instead of the one in use |
+| `compactAt` | `"85%"` | From when on older messages are summarized: tokens, such as `180000` or `"180k"`, or a share of the window, such as `"70%"`. At least 50,000 tokens or 10%, at most 95%; 16,000 tokens stay free, in small windows 15%. `"off"` is the usual value. For one model: `"models": { "<id as in /model>": { "compactAt": "100k" } }` |
+| `models` | none | The window of a model, by its id as in `/model`: `"models": { "custom:local-coder": { "contextWindow": 32768 } }`, at least 12,000 tokens. It comes before what the server says, except when the model turns down a longer request, and with Ollama counts up to what the model can take. `/context` says which window counts. `compactAt` can be in the same entry |
 | `autoReview` | `false` | Have a model judge calls before you are asked; see [Auto-review](permissions.md#auto-review) |
 | `autoReviewModel` | none | Model for that reviewer, instead of the one in use |
 | `keepCacheWarm` | `"working"` | Keep [what the provider has cached](#keeping-the-cache): `working`, `always` or `off` |

@@ -7,8 +7,13 @@ pub struct Controls {
     pub mode: std.sync.Atomic<u8>,
     /// The mode to go back to when the plan is approved.
     pub before_plan: std.sync.Atomic<u8>,
-    /// Tokens the model takes in, or 0.
+    /// Tokens the model takes in as its list says, or 0. What the user set is read with each step. See
+    /// `note_window`.
     pub window: std.sync.Atomic<u64>,
+    /// The most it can take, or 0.
+    pub window_most: std.sync.Atomic<u64>,
+    /// Which model that is about, as a number, or 0 while it is written.
+    pub window_of: std.sync.Atomic<u64>,
     /// The user chose to stop at the spending limit. Nobody asks again until they send something.
     pub halted: std.sync.Atomic<bool>,
     /// A turn has begun in the open conversation, so its end is of interest to hooks.
@@ -29,16 +34,38 @@ pub fn mode_number(mode: gambit.permissions.Mode) -> u8 {
 }
 
 pub fn Controls.new(mode: gambit.permissions.Mode) -> Controls {
-    Controls { stop: std.sync.Atomic.new(false), mode: std.sync.Atomic.new(mode_number(mode)), before_plan: std.sync.Atomic.new(0u8), window: std.sync.Atomic.new(0u64), halted: std.sync.Atomic.new(false), begun: std.sync.Atomic.new(false) }
+    Controls { stop: std.sync.Atomic.new(false), mode: std.sync.Atomic.new(mode_number(mode)), before_plan: std.sync.Atomic.new(0u8), window: std.sync.Atomic.new(0u64), window_most: std.sync.Atomic.new(0u64), window_of: std.sync.Atomic.new(0u64), halted: std.sync.Atomic.new(false), begun: std.sync.Atomic.new(false) }
 }
 
 fn current_mode(controls: Controls) -> gambit.permissions.Mode { MODES[controls.mode.load(.Acquire).to_u64()] }
 
-fn current_window(controls: Controls) -> u64 { controls.window.load(.Acquire) }
+/// Says what the list tells about the window of `model`, and the most it can take.
+fn note_window(controls: Controls, model: str, window: u64, most: u64) {
+    controls.window_of.store(0, .SeqCst)
+    controls.window.store(window, .SeqCst)
+    controls.window_most.store(most, .SeqCst)
+    controls.window_of.store(std.hash.fnv1a(std.bytes.of_str(model)), .SeqCst)
+}
+
+/// That for `model`, or zeros when the user has chosen another one since: then it is looked up.
+fn current_window(controls: Controls, model: str) -> (u64, u64) {
+    let about = std.hash.fnv1a(std.bytes.of_str(model))
+    let before = controls.window_of.load(.SeqCst)
+    let found = (controls.window.load(.SeqCst), controls.window_most.load(.SeqCst))
+    if before == about && controls.window_of.load(.SeqCst) == about { found } else { (0, 0) }
+}
 
 /// Gives the model the window the UI knows for it.
 fn set_window(mut ready: gambit.launch.Ready, controls: Controls) {
-    ready.agent.window = current_window(controls)
+    let (window, most) = current_window(controls, ready.agent.model)
+    ready.agent.window = window
+    ready.agent.window_most = most
+}
+
+/// Says from when on messages are summarized now.
+fn tell_summaries(line: Line, ready: gambit.launch.Ready) needs { terminal.TermWakeSys, std.sys.Fs } {
+    let reach = ready.agent.reach(ready.agent.model, 0)
+    tell(line, Msg.Summaries { rules: reach.rules.clone(), model: ready.agent.model.clone(), learned: ready.agent.keys.proven_window(ready.agent.model, 0) })
 }
 
 /// Notes the mode to go back to after Plan mode.
@@ -104,7 +131,11 @@ layer Screen(
             .Heard(letter) => tell(line, Msg.Heard { letter: letter.clone() }),
             .Notice(text) => tell(line, Msg.Note { text: text.clone() }),
             .Warning(text) => tell(line, Msg.Warn { text: text.clone() }),
-            .Spent { usage, context } => tell(line, Msg.Spent { usage, context }),
+            .Spent { usage, context } => {
+                tell(line, Msg.Spent { usage, context })
+                // The file can have been changed since, and the model can have turned a request down.
+                tell_summaries(line, ready)
+            }
         }
     }
 
@@ -210,8 +241,11 @@ fn run_turn(
     }
     let history = messages
     let mode = current_mode(controls)
+    let changes = board.trace_changes()
     ready.brief(session, mode)
-    tell(line, Msg.Recording { is_on: ready.agent.traces })
+    board.note_turn_traces(ready.agent.traces, changes)
+    tell_summaries(line, ready)
+    tell(line, Msg.Recording { is_on: board.is_tracing() })
     board.note_model(ready.agent.model, ready.agent.model_host)
     gambit.guardian.begin_turn(desk.review)
     publish_side(desk, ready)

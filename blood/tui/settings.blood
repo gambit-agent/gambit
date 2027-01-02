@@ -26,14 +26,21 @@ fn take_settings(mut s: AppState, rows: Vec<gambit.launch.SettingRow>, changed: 
         s.settings_note = note.clone()
         s.settings_failed = !ok
     }
+    // Saved, so there is nothing to type any more. Otherwise it stays, to be mended, and so does what was typed
+    // since.
+    if ok && changed == s.setting_typed && s.setting_input.text().trim() == s.setting_sent {
+        s.setting_typed = ""
+    }
     if row_named(s, "sidebar") is .Some(row) {
         s.sidebar = row.text() == "on"
     }
     if row_named(s, "notifications") is .Some(row) {
         s.caller.how = gambit.config.read_notifications(.Some(.Str(row.text())))
     }
-    if row_named(s, "trace") is .Some(row) {
+    // Only looking at the settings changes nothing: what was set in the file counts from the next message on.
+    if changed == "trace" && row_named(s, "trace") is .Some(row) {
         s.recording = s.recording_now ?? (row.text() == "on")
+        s.recording_wish = .Some(s.recording)
     }
     if row_named(s, "showThinking") is .Some(row) && (!row.value.is_empty() || changed == "showThinking") {
         // Without a choice it can also be on for another reason, such as a variable.
@@ -46,6 +53,14 @@ fn take_settings(mut s: AppState, rows: Vec<gambit.launch.SettingRow>, changed: 
         // Nobody sees the line in the dialog.
         fault(mut s, note)
     }
+}
+
+/// Tells the board whether the user wants requests recorded, and takes from it whether they are.
+fn follow_recording(mut s: AppState, board: gambit.agent.Board) {
+    if std.mem.take(mut s.recording_wish) is .Some(is_on) {
+        board.note_traces(is_on)
+    }
+    s.recording = board.is_tracing()
 }
 
 /// `/settings` with an argument. The themes there are, with those of plugins, are only known here.
@@ -85,12 +100,88 @@ fn change_setting(mut s: AppState, name: str, value: str) {
     }
 }
 
+/// What a limit comes to in a window, or nothing when the limit says that itself.
+fn limit_tokens(rule: gambit.config.CompactAt, window: u64) -> str {
+    let limit = rule.limit(window)
+    if window == 0 || rule == (gambit.config.CompactAt.Tokens { count: limit }) { "" } else { gambit.config.short_tokens(limit) }
+}
+
+/// What the setting says for all models, and what counts for the one in use: what it comes to there, or the
+/// limit that model has for itself. The dialog changes only the first.
+fn limit_text(s: AppState, row: gambit.launch.SettingRow) -> str {
+    let window = real_window(s)
+    if s.compact.own(s.model) is .Some(own) {
+        let tokens = limit_tokens(own, window)
+        return "${row.text()} (this model: ${own.text()}${if tokens.is_empty() { "" } else { ", ${tokens}" }})"
+    }
+    let .Ok(rule) = gambit.config.read_compact_at(if row.value.is_empty() { "off" } else { row.value }) else { return row.text() }
+    let tokens = limit_tokens(rule, window)
+    if tokens.is_empty() { rule.text() } else { "${rule.text()}, ${tokens} for this model" }
+}
+
+/// The next step of a setting that is a limit, or the one before. From a value between two of them it goes to
+/// the next one of its kind.
+fn next_step(steps: Vec<str>, value: str, forward: bool) -> str {
+    let now = gambit.config.read_compact_at(if value.is_empty() { "off" } else { value })
+    let last = steps.len() - 1
+    if steps.find_index({ step => gambit.config.read_compact_at(step) == now }) is .Some(at) {
+        return steps[if forward { (at + 1) % steps.len() } else { (at + last) % steps.len() }].clone()
+    }
+    let .Ok(rule) = now else { return steps[0].clone() }
+    // The usual one stands before the others, whatever it is.
+    for i in 0..last {
+        let step = steps[if forward { i + 1 } else { last - i }]
+        let .Ok(other) = gambit.config.read_compact_at(step) else { continue }
+        let is_next = match (rule, other) {
+            (.Tokens { count: a }, .Tokens { count: b }) => if forward { b > a } else { b < a },
+            (.Share { percent: a }, .Share { percent: b }) => if forward { b > a } else { b < a },
+            _ => false,
+        }
+        if is_next {
+            return step.clone()
+        }
+    }
+    steps[0].clone()
+}
+
 /// The next word of a setting that has some, or the one before.
 fn turn_setting(mut s: AppState, row: gambit.launch.SettingRow, forward: bool) {
-    let .OneOf { values } = row.setting.kind else { return }
-    let now = values.find_index({ value => value == row.text() }) ?? 0
-    let next = if forward { (now + 1) % values.len() } else { (now + values.len() - 1) % values.len() }
-    change_setting(mut s, row.setting.name, values[next])
+    match row.setting.kind {
+        .OneOf { values } => {
+            let now = values.find_index({ value => value == row.text() }) ?? 0
+            let next = if forward { (now + 1) % values.len() } else { (now + values.len() - 1) % values.len() }
+            change_setting(mut s, row.setting.name, values[next])
+        }
+        .Limit { steps } => {
+            let next = next_step(steps, row.value, forward)
+            change_setting(mut s, row.setting.name, if next == steps[0] { "default" } else { next })
+        }
+        .Model(_) | .Theme | .Amount => (),
+    }
+}
+
+/// Keys while a value is typed. It is saved by whoever knows what it may be, and until then the old one holds.
+fn typing_key(mut s: AppState, ev: tui.KeyEvent) -> bool {
+    if ev.code == terminal.KEY_ESCAPE {
+        s.setting_typed = ""
+        s.settings_note = ""
+        return true
+    }
+    if ev.code == terminal.KEY_ENTER {
+        let text = s.setting_input.text().trim().clone()
+        s.settings_note = ""
+        s.setting_sent = text.clone()
+        s.chores.push(.ChangeSetting { name: s.setting_typed.clone(), value: if text.is_empty() { "default" } else { text } })
+        return true
+    }
+    if ev.code == terminal.KEY_UP || ev.code == terminal.KEY_DOWN {
+        // Somebody goes on to another setting.
+        s.setting_typed = ""
+        s.settings_note = ""
+        return false
+    }
+    let _ = s.setting_input.handle_key(ev)
+    true
 }
 
 fn act_on(mut s: AppState, row: gambit.launch.SettingRow) {
@@ -105,14 +196,18 @@ fn act_on(mut s: AppState, row: gambit.launch.SettingRow) {
             s.from_settings = true
             open_picker(mut s, .Theme)
         }
-        .Amount => {
-            s.picker = .None
-            s.input.set_text("/settings ${row.setting.name} ")
+        .Amount | .Limit(_) => {
+            s.settings_note = ""
+            s.setting_typed = row.setting.name.clone()
+            s.setting_input.set_text(row.value.clone())
         }
     }
 }
 
 fn settings_key(mut s: AppState, ev: tui.KeyEvent) {
+    if !s.setting_typed.is_empty() && typing_key(mut s, ev) {
+        return
+    }
     let rows = picker_rows(s)
     let down = ev.code == terminal.KEY_DOWN || is_ctrl(ev, 'n')
     let up = ev.code == terminal.KEY_UP || is_ctrl(ev, 'p')
@@ -173,7 +268,7 @@ fn setting_lines(s: AppState, rows: Vec<Choice>, selected: u64, cols: u64) -> Ve
         out.push((Row {
             pieces: fit([
                 Piece { text: "${if here { " ▶ " } else { "   " }}${title}${gap}", ink: if here { .Selected } else { .User } },
-                Piece { text: row.text(), ink: if here { .Selected } else if row.value.is_empty() { .Status } else { .Accent }, dim: row.value.is_empty() && !here },
+                Piece { text: if row.setting.kind is .Limit(_) { limit_text(s, row) } else { row.text() }, ink: if here { .Selected } else if row.value.is_empty() { .Status } else { .Accent }, dim: row.value.is_empty() && !here },
             ], cols),
             ground: if here { .Some(.SelectedGround) } else { .None },
         }, .Some(i)))
@@ -182,7 +277,7 @@ fn setting_lines(s: AppState, rows: Vec<Choice>, selected: u64, cols: u64) -> Ve
 }
 
 /// Draws the list in at most `room` rows, what the selected entry is for, and what came of a change.
-fn draw_settings(s: AppState, mut v: tui.View<Msg>, rows: Vec<Choice>, selected: u64, cols: u64, room: u64) {
+fn draw_settings(mut s: AppState, mut v: tui.View<Msg>, rows: Vec<Choice>, selected: u64, cols: u64, room: u64) {
     let theme = s.look.clone()
     let lines = setting_lines(s, rows, selected, cols)
     let at = lines.find_index({ line => line.1 == .Some(selected) }) ?? 0
@@ -191,6 +286,10 @@ fn draw_settings(s: AppState, mut v: tui.View<Msg>, rows: Vec<Choice>, selected:
     let first = if at + 1 > most { std.num.min(at + 1 - most, lines.len() - most) } else { 0 }
     v.col(tui.Box { width: .Fill, height: .Hug, padding: .x(1) }) { mut v =>
         for i in first..std.num.min(first + most, lines.len()) {
+            if lines[i].1 == .Some(selected) && !s.setting_typed.is_empty() {
+                draw_typed(mut s, mut v, theme, lines[i].0, cols)
+                continue
+            }
             draw_row(mut v, theme, lines[i].0)
             if lines[i].1 is .Some(index) {
                 v.on_click(Msg.Click { hit: .Entry(index) })
@@ -199,10 +298,34 @@ fn draw_settings(s: AppState, mut v: tui.View<Msg>, rows: Vec<Choice>, selected:
     }
     draw_row(mut v, theme, Row {})
     let about = if rows.is_empty() { "" } else if row_named(s, rows[selected].id) is .Some(row) { "${row.setting.about}${if row.setting.needs_restart { " Counts when Gambit is started again." } else { "" }}" } else { "" }
-    let told = gambit.markdown.wrap_text(about, if cols > 8 { cols - 6 } else { 1 })
-    // Always as high, so that the dialog does not jump.
-    for i in 0..2u64 {
-        draw_row(mut v, theme, Row { pieces: [Piece { text: "    ${if i < told.len() { told[i].clone() } else { "" }}", ink: .Description }] })
+    let width = if cols > 8 { cols - 6 } else { 1 }
+    // Always as high, so that the dialog does not jump. What went wrong may take all of it.
+    let is_wrong = s.settings_failed && !s.settings_note.is_empty()
+    let told = gambit.markdown.wrap_text(if is_wrong { s.settings_note } else { about }, width)
+    for i in 0..(if is_wrong { 3u64 } else { 2u64 }) {
+        let line = if i >= told.len() { "" } else if i == 2 && told.len() > 3 { "${told[i]} …" } else { told[i].clone() }
+        draw_row(mut v, theme, Row { pieces: fit([Piece { text: "    ${line}", ink: if is_wrong { .Error } else { .Description } }], cols) })
     }
-    draw_row(mut v, theme, Row { pieces: fit([Piece { text: "    ${s.settings_note}", ink: if s.settings_failed { .Error } else { .Status } }], cols) })
+    if !is_wrong {
+        draw_row(mut v, theme, Row { pieces: fit([Piece { text: "    ${s.settings_note}", ink: .Status }], cols) })
+    }
+}
+
+/// The selected line while its value is typed: the name, and a field in place of the value.
+fn draw_typed(mut s: AppState, mut v: tui.View<Msg>, theme: Look, line: Row, cols: u64) {
+    // In a narrow window the field needs the room more than the name.
+    let name = std.num.min(NAME_CELLS + 3, cols / 2)
+    let field = if cols > name + 1 { cols - name - 1 } else { 1 }
+    v.row(tui.Box { width: .Fill, height: .fixed(1) }) { mut v =>
+        v.col(tui.Box { width: .fixed(name.to_u16()), height: .fixed(1) }) { mut v => draw_row(mut v, theme, Row { pieces: fit([Piece { text: line.pieces[0].text.trim_end(), ..line.pieces[0].clone() }], name), ground: line.ground }) }
+        s.setting_input.sync_scroll(field.to_u16(), 1)
+        let hint = if row_named(s, s.setting_typed) is .Some(row) && row.setting.kind is .Limit(_) { "180k or 70%" } else { "US dollars" }
+        tui.text_input_themed(mut v, "setting-input", mut s.setting_input, hint, tui.TextInputOptions {
+            width: .Fill,
+            height: .fixed(1),
+            foreground: color(theme, .User),
+            background: color(theme, .SelectedGround),
+            placeholder_color: color(theme, .Status),
+        })
+    }
 }

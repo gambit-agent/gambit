@@ -307,9 +307,26 @@ fn short_model(s: AppState) -> str {
     "${short_name(s.model)}${effort}"
 }
 
-/// Tokens the model takes in, or 0 while that is not known.
+/// Tokens the model takes in as its list says, and the most it can take, or 0 while that is not known.
+fn listed_window(s: AppState) -> (u64, u64) {
+    if find_info(s, s.model) is .Some(model) { (model.context_length, model.largest) } else { (0, 0) }
+}
+
+/// The same with what the user set.
 pub fn window_size(s: AppState) -> u64 {
-    if find_info(s, s.model) is .Some(model) { model.context_length } else { 0 }
+    let (said, most) = listed_window(s)
+    s.compact.window_of(s.model, said, most)
+}
+
+/// The same, or less when the model has turned down a request that should have fit.
+fn real_window(s: AppState) -> u64 {
+    let said = window_size(s)
+    for (model, size) in s.learned {
+        if model == s.model && (said == 0 || size < said) {
+            return size
+        }
+    }
+    said
 }
 
 /// The two sides of the status line.
@@ -353,10 +370,11 @@ fn status_pieces(s: AppState, frame: u64) -> (Vec<Piece>, Vec<Piece>) {
         left.push(Piece { text: "traces on", ink: .Reasoning })
     }
     let right: Vec<Piece> = [Piece { text: short_model(s), ink: .Accent, dim: true }]
-    let window = window_size(s)
+    let window = real_window(s)
     if window > 0 {
-        let full = s.context * 100 / window
-        let ink: Ink = if full > 85 { .Error } else if full > 60 { .Warning } else { .Status }
+        // Red from where older messages are summarized.
+        let limit = s.compact.of(s.model).limit(window)
+        let ink: Ink = if s.context >= limit { .Error } else if s.context * 10 >= limit * 7 { .Warning } else { .Status }
         right.push(Piece { text: " ${gambit.usage.count_text(s.context)}/${gambit.usage.count_text(window)}", ink, dim: true })
     }
     let cost = whole_cost(s)

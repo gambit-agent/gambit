@@ -189,8 +189,10 @@ pub struct AgentConfig {
     pub answer_by: u64 = 0,
     /// And when the run has cost this much, so that some is left for what comes after. 0 for no limit.
     pub answer_at_cost: f64 = 0.0,
-    /// Tokens the model takes in, or 0 to look it up when it matters.
+    /// Tokens the model takes in as its list says, or 0 to look it up when it matters.
     pub window: u64 = 0,
+    /// The most it can be set to, or 0 when that is not known. Counts when `window` is given.
+    pub window_most: u64 = 0,
     /// Model that summarizes older messages, if not the one of the conversation.
     pub compaction_model: Option<str> = .None,
     /// Whether a model judges calls that the mode would ask the user about.
@@ -201,6 +203,8 @@ pub struct AgentConfig {
     pub agent_models: Vec<gambit.roles.ModelChoice> = [],
     /// Whether the cache of the conversation is kept by asking again.
     pub keep_cache: gambit.providers.Keep = .Not,
+    /// From when on a conversation is summarized. What `config.json` says by now counts more.
+    pub compact: gambit.config.CompactRules = gambit.config.CompactRules {},
     /// What came with the prompt. Nobody that this run starts gets it.
     pub given: Given = Given {},
     /// The conversation all this is about.
@@ -242,6 +246,8 @@ pub struct AgentConfig {
     pub unattended: Option<gambit.prompt.Unattended> = .None,
     /// Tools that somebody asked for by name, for this run or this kind of agent. They are there from the start.
     pub named: Vec<str> = [],
+    /// The window that the start and the results are fitted to, or 0 when nobody says it.
+    pub fits: u64 = 0,
     /// The documents of the project as they are in the system prompt, and where they come from.
     pub docs: str = "",
     pub doc_files: Vec<str> = [],
@@ -419,6 +425,11 @@ fn clear_call(cfg: AgentConfig, board: Option<Board>, active: Vec<gambit.tools.A
     // A side conversation may not use this tool at all, so neither hooks nor the user hear of it.
     if cfg.side && !is_side_tool(call.function.name) {
         return .Err((plain_result(side_refusal(call.function.name), false), .Failed))
+    }
+    // Every call comes by here, also one of a script, a workflow or a plugin. Neither a hook nor the user can
+    // lift this: they decide about calls that the run may make at all.
+    if !cfg.has_tool(call.function.name) {
+        return .Err((plain_result(cfg.not_given(call.function.name), false), .Failed))
     }
     let about = gambit.hooks.Occasion {
         event: "PreToolUse", tool: call.function.name.clone(), arguments: call.function.arguments.clone(), data: [("tool_use_id", gambit.hooks.text_value(call.id))],
@@ -606,6 +617,10 @@ fn restore_tool_pictures(mut messages: Vec<gambit.providers.Message>, move held:
 /// Whether a model may have failed because of the pictures it was sent.
 fn is_about_pictures(answer: Result<gambit.providers.Turn, gambit.providers.ChatError>) -> bool {
     let .Err(error) = answer else { return false }
+    // It was read, and another answer would come after the part that is shown.
+    if error is .Billed { was_shown: true, .. } {
+        return false
+    }
     let (status, _) = error.status() ?? return false
     // A request without pictures is shorter too, which says nothing about the model.
     (status == 400 || status == 404 || status == 415 || status == 422) && !error.is_too_long()
@@ -787,8 +802,9 @@ fn every_tool(cfg: AgentConfig, outside: Vec<gambit.providers.ToolDef>, with_boa
     tools
 }
 
-/// The start of a run with the system prompt `text`, as the next request would have it.
-pub fn begin(cfg: AgentConfig, outside: Vec<gambit.providers.ToolDef>, with_board: bool, text: str, unreviewed: bool = false) -> Composed needs { std.sys.Fs } { compose(cfg, every_tool(cfg, outside, with_board), text, unreviewed) }
+/// The start of a run with the system prompt `text`, as the next request would have it in this `mode`, by its name
+/// for hooks.
+pub fn begin(cfg: AgentConfig, outside: Vec<gambit.providers.ToolDef>, with_board: bool, text: str, mode: str = "") -> Composed needs { std.sys.Fs } { compose(cfg, every_tool(cfg, outside, with_board), text, mode) }
 
 /// The tools in every request of a run, and those that are only named there.
 pub fn offered_tools(cfg: AgentConfig, outside: Vec<gambit.providers.ToolDef>, with_board: bool) -> (Vec<gambit.providers.ToolDef>, Vec<gambit.providers.ToolDef>) needs { std.sys.Fs } {
@@ -796,16 +812,24 @@ pub fn offered_tools(cfg: AgentConfig, outside: Vec<gambit.providers.ToolDef>, w
     (start.tools, start.waiting)
 }
 
+/// How the instructions are said.
+@derive(Copy)
+pub struct Tone {
+    /// Everything runs without asking.
+    pub unreviewed: bool = false,
+    /// There is room for the rules only.
+    pub in_short: bool = false,
+}
+
 /// What is sent of the system prompt `text` to someone with `tools`, and `waiting` that are only named. It is
-/// the same for every step, or the provider would cache nothing. `unreviewed` says that everything runs
-/// without asking, and `in_short` that there is room for the rules only.
-pub fn sent_prompt(cfg: AgentConfig, text: str, tools: Vec<gambit.providers.ToolDef>, waiting: Vec<gambit.providers.ToolDef>, unreviewed: bool = false, in_short: bool = false) -> str {
+/// the same for every step, or the provider would cache nothing.
+pub fn sent_prompt(cfg: AgentConfig, text: str, tools: Vec<gambit.providers.ToolDef>, waiting: Vec<gambit.providers.ToolDef>, tone: Tone = Tone {}) -> str {
     let names: Vec<str> = tools.map { tool => tool.function.name.clone() }
     gambit.prompt.write_lean(text, gambit.prompt.Facts {
         tools: names, is_agent: !cfg.me.is_empty() && !cfg.side, alone: cfg.unattended, has_sandbox: cfg.workspace.sandbox.is_some(),
         has_hooks: !cfg.hooks.list.is_empty() || !cfg.hooks.plugins.is_empty(), guides: front_guides(tools, waiting),
-        unreviewed,
-        in_short,
+        unreviewed: tone.unreviewed,
+        in_short: tone.in_short,
         can_remember: find_tool(waiting, "writeMemory").is_some(),
     })
 }
@@ -884,11 +908,23 @@ pub fn run_prompt(
     move prompt: str,
 ) -> RunOutcome needs { Frontend, Model, Outside, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
     // What a run begins with, and how long its results are, depends on the window.
-    let window = if cfg.window > 0 { cfg.window } else { window_at_hand(cfg) }
-    let most = result_chars(cfg.keys.proven_window(cfg.model, window))
-    if window != cfg.window || most != cfg.workspace.result_chars {
-        return run_prompt(AgentConfig { window, workspace: gambit.tools.Workspace { result_chars: most, ..cfg.workspace.clone() }, ..cfg.clone() }, board, history, prompt)
+    let (fits, asked) = window_at_hand(cfg)
+    let longest = result_chars(fits)
+    if fits == cfg.fits && longest == cfg.workspace.result_chars {
+        return run_fitted(cfg, asked, board, move history, move prompt)
     }
+    run_fitted(AgentConfig { fits, workspace: gambit.tools.Workspace { result_chars: longest, ..cfg.workspace.clone() }, ..cfg.clone() }, asked, board, move history, move prompt)
+}
+
+/// `run_prompt` with what fits the window. `told` is what the model's server said about it just now, or 0.
+fn run_fitted(
+    cfg: AgentConfig,
+    told: u64,
+    board: Option<Board>,
+    move history: Vec<gambit.providers.Message>,
+    move prompt: str,
+) -> RunOutcome needs { Frontend, Model, Outside, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let longest = cfg.workspace.result_chars
     let messages = history
     if !prompt.is_empty() {
         messages.push(gambit.providers.Message { pictures: cfg.given.pictures.clone(), ..gambit.providers.user_message(move prompt) })
@@ -912,6 +948,10 @@ pub fn run_prompt(
     let told_note = ""
     let (start, changed_since) = settle_start(cfg, board, Outside.tools(), messages)
     let (tools, waiting, system) = (start.tools.clone(), start.waiting.clone(), start.system.clone())
+    let unfit = no_room_for(cfg, start)
+    if !unfit.is_empty() {
+        Frontend.show(Event.Warning { text: unfit })
+    }
     // Behind the prompt, as they are saved.
     for text in [changed_since, load_for(cfg, waiting, messages, cfg.hooks.mode)] {
         if !text.is_empty() && !cfg.side {
@@ -942,11 +982,14 @@ pub fn run_prompt(
     if cfg.given.active is .Some(active) {
         limits.add(active)
     }
-    let room = Room { window: cfg.window, overhead: overhead_of(system, tools) }
-    let too_small = no_room(cfg, room.overhead)
+    let room = Room { window: if told > 0 { told } else { cfg.window }, wished: if told > 0 { cfg.rules().window(cfg.model) } else { 0 }, overhead: overhead_of(system, tools) }
+    let too_small = no_room(cfg, Outside.tools(), board.is_some(), room.overhead)
     if !too_small.is_empty() {
         error = .Some(too_small)
         failure = .Other
+    }
+    if board is .Some(shared) {
+        room.beginning = shared.beginning(cfg)
     }
     // Settled once for each model this run really asks.
     let checked_model = ""
@@ -991,7 +1034,9 @@ pub fn run_prompt(
             failure = .Blocked
             break
         }
-        if !plan.note.is_empty() && plan.refused.is_none() && !is_retry {
+        // A step that is made again has the note already, unless the hook says something else now.
+        let has_note = is_retry && messages.any { message => message.content == .Some(letter_text(Letter.Hook { text: plan.note.clone() })) }
+        if !plan.note.is_empty() && plan.refused.is_none() && !has_note {
             if is_told {
                 told_note = letter_text(Letter.Hook { text: plan.note.clone() })
                 messages.push(gambit.providers.user_message(told_note.clone()))
@@ -1010,13 +1055,18 @@ pub fn run_prompt(
         // Not for the question about running commands: a summary could use up the money or the time, and
         // cost the run the answer it has. If the request is too long, that answer stays.
         if is_made && !is_aside {
+            // Lent: a summary may begin like the last request.
+            room.system = std.mem.take(mut system)
             messages = room.fit(cfg, board, plan.model, room.held_window(cfg, plan.model, step_window), std.mem.take(mut messages), estimated, steps, context_tokens, mut usage)
+            system = std.mem.take(mut room.system)
         }
         if Frontend.stopped() {
             break
         }
         // There is no room left either. Some servers would cut off the beginning without a word.
-        if room.trouble is .Some(why) && is_made && !is_aside && size >= room.held_window(cfg, plan.model, step_window) {
+        // A window of 0 is one that nobody knows, not a full one.
+        let most = room.held_window(cfg, plan.model, step_window)
+        if room.trouble is .Some(why) && is_made && !is_aside && most > 0 && size >= most {
             error = .Some(no_summary(why))
             failure = .Other
             break
@@ -1118,7 +1168,7 @@ pub fn run_prompt(
             tools: step_tools,
             effort: plan.effort.clone(),
             host: plan.host.clone(),
-            conversation: if cfg.me.is_empty() || cfg.side { cfg.session.clone() } else { "${cfg.session}-${cfg.me}" },
+            conversation: cfg.conversation_key(),
             crowd: if cfg.batch.is_empty() { "" } else { "${cfg.batch} ${plan.model} ${plan.effort ?? ""}" },
             window: step_window,
             snapshot_source: !cfg.side && cfg.me.is_empty(),
@@ -1160,6 +1210,10 @@ pub fn run_prompt(
             }
         }
         system = std.mem.take(mut request.system)
+        room.withheld = 0
+        for one in held {
+            room.withheld += one.pictures.len() * gambit.compaction.IMAGE_TOKENS
+        }
         restore_tool_pictures(mut messages, move held)
         if is_made {
             tell_answer(cfg, "step", plan.model, answer, std.perf.now_ns() - asked)
@@ -1203,7 +1257,8 @@ pub fn run_prompt(
         // the turn goes on without it.
         if is_made && stand_in.is_none() && !Frontend.stopped() {
             let sent = if room.last == .Some(steps) { room.overhead + gambit.compaction.count_tokens(messages) } else { estimated }
-            room.accepted(cfg, plan.model, turn.usage.prompt_tokens, sent)
+            room.accepted(cfg, plan.model, turn.usage.prompt_tokens, sent - std.num.min(room.withheld, sent))
+            room.beginning = .Some(Beginning.of(mut request, blind, turn.usage, std.sys.Clock.wall().ns))
         }
         let paid = turn.counted()
         usage = gambit.providers.usage_add(usage, paid)
@@ -1317,19 +1372,19 @@ pub fn run_prompt(
             }
             let room = std.num.max(available / std.num.max(commands, 1), 1)
             let (result, status) = if ahead.find_index({ one => one.place == at }) is .Some(i) && board is .Some(shared) {
-                finish_ahead(cfg, shared, ahead[i], messages, last_request_len, std.num.min(room, most))
-            } else if real.function.name == FIND_TOOLS {
+                finish_ahead(cfg, shared, ahead[i], messages, last_request_len, std.num.min(room, longest))
+            } else if real.function.name == FIND_TOOLS && !waiting.is_empty() {
                 match try gambit.tools.parse_args<FindToolsArgs>(real.function.arguments) {
                     .Ok(args) => (plain_result(load_tools(waiting, args), true), ToolStatus.Completed),
                     .Err(error) => (plain_result(error.message, false), ToolStatus.Failed),
                 }
             } else {
-                run_call(cfg, board, offered, real, mut limits, plan.model, messages, last_request_len, std.num.min(room, most))
+                run_call(cfg, board, offered, real, mut limits, plan.model, messages, last_request_len, std.num.min(room, longest))
             }
             let output = result.text.clone()
             // In a small window one long result would push out everything else. What is loaded was found to fit.
-            if most < gambit.tools.MAX_RESULT_CHARS && output.len() > most + FRAME_BYTES && real.function.name != FIND_TOOLS {
-                output = fit_result(cfg, output, most)
+            if longest < gambit.tools.MAX_RESULT_CHARS && output.len() > longest + FRAME_BYTES && real.function.name != FIND_TOOLS {
+                output = fit_result(cfg, std.mem.take(mut output), longest)
             }
             // Each piece of work may take as many steps as an agent of its own.
             if result.ok && !cfg.team.is_empty() && !cfg.me.is_empty() && completes_task(real) {
@@ -1460,6 +1515,10 @@ pub fn run_prompt(
     // The end of a step is a complete point too.
     offer_snapshot(cfg, board, messages)
     let used_up: Option<UsedUp> = if error.is_some() { failure.used_up() } else { .None }
+    // What was there before this turn is kept as it is, with its own system prompt.
+    if board is .Some(shared) && room.beginning is .Some(last) && last.request.system.is_empty() {
+        shared.keep_beginning(cfg, Beginning { request: gambit.providers.ChatRequest { system: std.mem.take(mut system), ..last.request.clone() }, ..last })
+    }
     RunOutcome { text: given ?? changed ?? std.text.join(answers, "\n\n"), usage, context_tokens, steps: asked_steps, error, used_up, hurried, cut_off, interrupted: Frontend.stopped(), messages }
 }
 
