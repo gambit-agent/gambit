@@ -1,0 +1,134 @@
+/// A rule for `Read` in commands. It stops what names the file, wherever that stands in the command, and for any program.
+/// A command that goes through a folder is not stopped.
+namespace gambit.permissions
+
+/// In a longer command no piece is looked up, and only names such as `.env` count.
+const LONG: u64 = 10_000
+/// Linux opens no longer path, and to follow one takes time.
+const LONGEST_PATH: u64 = 4_096
+/// The folders that `cd` may lead to.
+const MAX_BASES: u64 = 16
+
+/// A piece of a command that can be the name of a file.
+struct Named {
+    text: str,
+    /// Without a dot and a slash, as `token`.
+    is_word: bool,
+    /// What stands before it is `cd`.
+    is_target: bool,
+}
+
+/// Whether `c` can be in the name of a file. Everything else cuts a command, and bytes of other alphabets do not.
+fn names_files(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c >= 128 || has_byte("_-./~+\\", c) }
+
+/// The pieces of a command, in their order. What a variable holds that everybody has is put in, as `~` and `.` are read.
+fn pieces_of(command: str) -> Vec<Named> {
+    let text = command.replace("\\\n", "").replace("'", "").replace("\"", "")
+    for (name, value) in [("HOME", "~"), ("USERPROFILE", "~"), ("PWD", ".")] {
+        text = text.replace("$${${name}}", value).replace("$$${name}", value)
+    }
+    let out: Vec<Named> = []
+    let (start, before): (u64, str) = (0, "")
+    for i in 0..text.len() + 1 {
+        // `C:/` is the start of a disk, and elsewhere a `:` ends a name.
+        let is_disk = i < text.len() && text.byte(i) == ':' && i == start + 1 && i + 1 < text.len() && has_byte("/\\", text.byte(i + 1))
+        if i < text.len() && (names_files(text.byte(i)) || is_disk) {
+            continue
+        }
+        // A dot at the end of a sentence, and for Windows, is no part of the name. A slash says that it is a folder.
+        let end = i
+        while end > start + 1 && text.byte(end - 1) == '.' && text.byte(end - 2) != '.' {
+            end -= 1
+        }
+        let piece: str = text[start..end].clone()
+        start = i + 1
+        if piece.is_empty() {
+            continue
+        }
+        // Also `-f.env`, and `-.env` in `$${X:-.env}`.
+        for from in 0..(if piece.starts_with("-") { 3u64 } else { 1 }) {
+            if from < piece.len() && piece.is_char_boundary(from) {
+                let one: str = piece[from..].clone()
+                out.push(Named { is_word: !one.contains(".") && !one.contains("/") && !one.contains("\\"), text: one, is_target: before == "cd" })
+            }
+        }
+        before = piece
+    }
+    out
+}
+
+/// The last part of a rule's path when it has a dot and no signs, in small letters: `.env`, `id.pem`. It is no usual word.
+fn plain_ending(rule: Rule) -> str {
+    let path = std.text.lower(gambit.paths.to_slash(split_rule(rule.text).1 ?? ""))
+    let last = path[(if (try path.rfind("/")) is .Ok(at) { at + 1 } else { 0 })..].trim().clone()
+    let has_signs = ["*", "?", "[", "{"].any { sign => last.contains(sign) }
+    if has_signs || !last.contains(".") || last == "." { "" } else { last }
+}
+
+fn is_folder(path: str) -> bool needs { std.sys.Fs } { if (try std.sys.Fs.stat(path)) is .Ok(found) { found.kind is .Dir } else { false } }
+
+/// `said`, which is what the rules say about a command, together with what they say about the files it names.
+fn Judge.heed_files(judge: Judge, rules: Vec<Rule>, call: gambit.tools.CallFacts, said: Option<Ruling>) -> Option<Ruling> needs { std.sys.Fs } {
+    let about = rules.filter { rule => rule.action != Action.Allow && split_rule(rule.text).1.is_some() && names_tool(split_rule(rule.text).0, "read") }
+    if about.is_empty() || (said is .Some(found) && found.action == Action.Deny) {
+        return said.clone()
+    }
+    let from = place(judge)
+    let home: str = (from.home ?? "").clone()
+    let text = if call.tool == "writeStdin" { std.text.join(typed_texts(call), "\n") } else { call.command.clone() }
+    let bases: Vec<str> = [if from.start.is_empty() { from.root.clone() } else { from.start.clone() }]
+    let pieces: Vec<Named> = if call.folder.is_empty() { [] } else { [Named { text: call.folder.clone(), is_word: false, is_target: true }] }
+    pieces.append_move(pieces_of(text))
+    // Each file once, by all the names that it has here.
+    let (named, loose, seen): (Vec<str>, Vec<str>, std.Map<str, bool>) = ([], [], std.Map.new())
+    for piece in pieces {
+        // A backslash is nothing for `bash`, but in quotes and for Windows it is a slash.
+        for name in [piece.text.clone(), piece.text.replace("\\", "")] {
+            let is_there = false
+            for base in bases.clone() {
+                let key = "${base}\n${name}"
+                if name.is_empty() || name.len() > LONGEST_PATH || text.len() > LONG {
+                    continue
+                }
+                if (try seen.get(key)) is .Ok(known) {
+                    is_there = is_there || known
+                    continue
+                }
+                let at = gambit.paths.locate(base, gambit.paths.plain(home, name), from.folders())
+                let to_folder = is_folder(at.real)
+                let exists = at.refused.is_empty() && (to_folder || gambit.files.exists(at.real))
+                seen.insert(key, exists)
+                if !exists {
+                    continue
+                }
+                is_there = true
+                if to_folder && piece.is_target && bases.len() < MAX_BASES {
+                    add_new(mut bases, at.full)
+                }
+                if !piece.is_word || !to_folder || piece.is_target {
+                    named.push(at.full)
+                }
+            }
+            if !is_there {
+                loose.push(std.text.lower(name))
+            }
+        }
+    }
+    for action in [Action.Deny, .Ask] {
+        let own = about.filter { rule => rule.action == action }
+        let found: Option<Ruling> = if own.is_empty() || named.is_empty() { .None } else { evaluate(from, own, gambit.tools.CallFacts { tool: "read", paths: named.clone() }) }
+        if found.is_none() {
+            for rule in own {
+                let ending = plain_ending(rule)
+                if !ending.is_empty() && loose.any({ name => name == ending || name.ends_with("/${ending}") }) {
+                    found = .Some(Ruling { action, rule: rule.text.clone() })
+                    break
+                }
+            }
+        }
+        if found.is_some() && (action == Action.Deny || said.is_none() || (said is .Some(own_said) && own_said.action == Action.Allow)) {
+            return found
+        }
+    }
+    said.clone()
+}
