@@ -96,13 +96,14 @@ fn result_kind(tool: str) -> str {
 
 /// A call in a few words: the tool, and what it was about.
 pub fn call_name(call: gambit.providers.ToolCall) -> str {
-    let arguments = std.json.Value.parse(call.function.arguments) ?? std.json.Value.Null
+    let real = call.about()
+    let arguments = std.json.Value.parse(real.arguments) ?? std.json.Value.Null
     for key in ["path", "command", "text", "pattern", "url", "query", "name", "description", "prompt"] {
         if arguments.get_view(key) is .Some(value) && value.to_owned().as_str() is .Some(text) {
-            return "${call.function.name}: ${text}"
+            return "${real.name}: ${text}"
         }
     }
-    call.function.name.clone()
+    real.name.clone()
 }
 
 /// Sizes being added up by name.
@@ -136,7 +137,7 @@ fn measure_messages(messages: Vec<gambit.providers.Message>, model: str, mut par
         if message.role == "tool" {
             let of = calls.find_index { call => message.tool_call_id == .Some(call.id.clone()) }
             let (kind, name, more): (str, str, u64) = match of {
-                .Some(at) => (result_kind(calls[at].function.name), call_name(calls[at]), tokens_in(calls[at].function.arguments.len())),
+                .Some(at) => (result_kind(calls[at].about().name), call_name(calls[at]), tokens_in(calls[at].function.arguments.len())),
                 .None => ("Other tools", "tool", 0),
             }
             output += size + more
@@ -163,7 +164,7 @@ fn measure_messages(messages: Vec<gambit.providers.Message>, model: str, mut par
             asked += size - attached
             note(mut items, "Attached: ${std.text.join(sent.files, ", ")}", attached)
             let words = sent.content[0..sent.content.find("\n\n<turn_context>") ?? sent.content.len()].clone()
-            let who = if words.starts_with("[Gambit status notice") { "Report" } else if words.trim_start().starts_with("<skill_content") { "Skill" } else { "You" }
+            let who = if words.starts_with("[Gambit status notice") { "Report" } else if words.starts_with("<loaded_tools ") { "Loaded tools" } else if words.trim_start().starts_with("<skill_content") { "Skill" } else { "You" }
             note(mut items, "${who}: ${words}", size - attached)
             if !message.pictures.is_empty() {
                 let pictures = message.pictures.len() * gambit.compaction.IMAGE_TOKENS
@@ -245,12 +246,13 @@ fn take_apart(ready: Ready, messages: Vec<gambit.providers.Message>, outside: Ve
         tools.push(Sized { name: tool.function.name.clone(), tokens: size })
     }
     let briefing = ready.briefing.clone()
-    let (instructions, docs, memory) = briefing.sizes(ready.agent.model)
-    // What is left out for the tools of this run is all in the instructions.
-    let whole = briefing.text(ready.agent.model)
-    let offered: Vec<str> = direct.map { tool => tool.function.name.clone() }
-    offered.append_move(waiting.map { tool => tool.function.name.clone() })
-    instructions -= whole.len() - gambit.agent.sent_prompt(ready.agent, whole, offered).len()
+    let (_, docs, memory) = briefing.sizes(ready.agent.model)
+    // The instructions as they are sent: what is left out for the tools of this run is all there.
+    let instructions = gambit.agent.sent_prompt(ready.agent, briefing.text(ready.agent.model), direct, waiting).len() - docs - memory
+    // Memories that came later are in a message, and not in the instructions.
+    for line in gambit.agent.told_since(messages, "memories") {
+        memory -= std.num.min(memory, line.len() + 1)
+    }
     let parts: Vec<(Part, u64)> = [
         (Part.Instructions, tokens_in(instructions)), (Part.Docs, tokens_in(docs)), (Part.Memory, tokens_in(memory)), (Part.Tools, own), (Part.Servers, servers),
     ]

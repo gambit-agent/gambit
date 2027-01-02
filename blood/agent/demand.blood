@@ -7,7 +7,7 @@
 namespace gambit.agent
 
 const FIND_TOOLS: str = "findTools"
-const USE_TOOL: str = "useTool"
+const USE_TOOL: str = gambit.providers.USE_TOOL
 /// With less than this to save, a detour is not worth it.
 const MIN_SAVED: u64 = 500
 const MAX_FOUND: u64 = 5
@@ -53,24 +53,6 @@ fn server_prefix(name: str) -> str {
     name[0..at + 7].clone()
 }
 
-/// Which tools go into every request, and which are only named there. `most` is how much those of
-/// servers may weigh together.
-fn split_tools(tools: Vec<gambit.providers.ToolDef>, most: u64) -> (Vec<gambit.providers.ToolDef>, Vec<gambit.providers.ToolDef>) {
-    let remote = tools.filter { tool => !server_prefix(tool.function.name).is_empty() }
-    let has_many = weigh(remote) > most
-    let direct: Vec<gambit.providers.ToolDef> = []
-    let rest: Vec<gambit.providers.ToolDef> = []
-    for tool in tools {
-        let name = tool.function.name
-        if name.contains("-mcp-") || is_team_tool(name) || name == WORKFLOW || (has_many && !server_prefix(name).is_empty()) {
-            rest.push(tool.clone())
-        } else {
-            direct.push(tool.clone())
-        }
-    }
-    if weigh(rest) < MIN_SAVED { (tools.clone(), []) } else { (direct, rest) }
-}
-
 fn list_names(tools: Vec<gambit.providers.ToolDef>) -> str {
     let others: Vec<str> = []
     let servers: Vec<(str, Vec<str>)> = []
@@ -97,14 +79,6 @@ fn list_names(tools: Vec<gambit.providers.ToolDef>) -> str {
         lines.push("- ${prefix}*: ${std.text.join(shown, ", ")}${if hidden > 0 { ", and ${hidden} more to search for" } else { "" }}")
     }
     std.text.join(lines, "\n")
-}
-
-/// The two tools that stand in for all of `tools`.
-fn demand_defs(tools: Vec<gambit.providers.ToolDef>) -> Vec<gambit.providers.ToolDef> {
-    [
-        def<FindToolsArgs>(FIND_TOOLS, "Get the description and parameters of tools that are not in your tool list. Then call them with ${USE_TOOL}. What you got stays valid for the conversation.\n\nAvailable:\n${list_names(tools)}"),
-        def<UseToolArgs>(USE_TOOL, "Call a tool that is not in your tool list. Get its parameters from ${FIND_TOOLS} first."),
-    ]
 }
 
 /// The words in a name or a text, in small letters. `createIssue` has two.
@@ -170,6 +144,14 @@ fn resolve_tool(tools: Vec<gambit.providers.ToolDef>, name: str) -> Option<gambi
     if short.len() == 1 { .Some(short[0].clone()) } else { .None }
 }
 
+/// The same where it may also be one that needs no detour.
+fn resolve_any(tools: Vec<gambit.providers.ToolDef>, direct: Vec<gambit.providers.ToolDef>, name: str) -> Option<gambit.providers.ToolDef> {
+    if resolve_tool(tools, name) is .Some(tool) {
+        return .Some(tool)
+    }
+    if name == USE_TOOL || name == FIND_TOOLS { .None } else { resolve_tool(direct, name) }
+}
+
 fn names_of(tools: Vec<gambit.providers.ToolDef>) -> str {
     let names: Vec<str> = tools.map { tool => tool.function.name.clone() }
     std.text.join(names, ", ")
@@ -181,64 +163,9 @@ fn describe_unknown(tools: Vec<gambit.providers.ToolDef>, name: str) -> str {
     "There is no tool \"${name}\".${if similar.is_empty() { " ${FIND_TOOLS} lists what there is." } else { " Similar: ${names_of(similar)}" }}"
 }
 
-/// What `findTools` answers.
-fn find_tools(tools: Vec<gambit.providers.ToolDef>, args: FindToolsArgs) -> str {
-    let names = (args.names ?? []).clone()
-    let query = (args.query ?? "").trim().clone()
-    let found: Vec<gambit.providers.ToolDef> = []
-    let unknown: Vec<str> = []
-    for name in names {
-        match resolve_tool(tools, name) {
-            .Some(tool) => if !found.any({ known => known.function.name == tool.function.name }) {
-                found.push(tool)
-            },
-            .None => unknown.push(describe_unknown(tools, name)),
-        }
-    }
-    let matches = if query.is_empty() { [] } else { search_tools(tools, query) }
-    let others: Vec<gambit.providers.ToolDef> = []
-    for i in 0..matches.len() {
-        if found.any({ known => known.function.name == matches[i].function.name }) {
-            continue
-        }
-        if i < MAX_FOUND {
-            found.push(matches[i].clone())
-        } else if i < MAX_FOUND + MAX_SUGGESTED {
-            others.push(matches[i].clone())
-        }
-    }
-    let parts: Vec<str> = []
-    let left: Vec<gambit.providers.ToolDef> = []
-    let size: u64 = 0
-    for tool in found {
-        let text = std.json.encode(tool.function)
-        size += text.len()
-        if size <= MAX_FOUND_CHARS || parts.is_empty() {
-            parts.push(text)
-        } else {
-            left.push(tool.clone())
-        }
-    }
-    if !left.is_empty() {
-        parts.push("Too long for one answer, ask again for: ${names_of(left)}")
-    }
-    parts.append_move(unknown)
-    if !query.is_empty() && matches.is_empty() {
-        parts.push("Nothing matches \"${query}\".")
-    }
-    if !others.is_empty() {
-        parts.push("Also matching: ${names_of(others)}")
-    }
-    if !found.is_empty() {
-        parts.push("Call them with ${USE_TOOL}.")
-    } else if names.is_empty() && query.is_empty() {
-        parts.push("Give the names of tools, or a query.")
-    }
-    std.text.join(parts, "\n\n")
-}
-
-/// The call a call is really about. Fails with what the model is told when there is no such tool.
-fn unwrap_call(tools: Vec<gambit.providers.ToolDef>, call: gambit.providers.ToolCall) -> gambit.providers.ToolCall fails { gambit.tools.ToolError } {
+/// The call a call is really about. Fails with what the model is told when there is no such tool. `direct` are
+/// those it could call without the detour, which some models take all the same.
+fn unwrap_call(tools: Vec<gambit.providers.ToolDef>, call: gambit.providers.ToolCall, direct: Vec<gambit.providers.ToolDef> = []) -> gambit.providers.ToolCall fails { gambit.tools.ToolError } {
     if tools.any({ tool => tool.function.name == call.function.name }) {
         // Read about, and called by its own name.
         return gambit.providers.ToolCall { kind: gambit.providers.ON_DEMAND.clone(), ..call.clone() }
@@ -247,7 +174,7 @@ fn unwrap_call(tools: Vec<gambit.providers.ToolDef>, call: gambit.providers.Tool
         return call.clone()
     }
     let args = gambit.tools.parse_args<UseToolArgs>(call.function.arguments)?
-    let .Some(tool) = resolve_tool(tools, args.name) else { fail gambit.tools.ToolError { message: describe_unknown(tools, args.name) } }
+    let .Some(tool) = resolve_any(tools, direct, args.name) else { fail gambit.tools.ToolError { message: describe_unknown(tools, args.name) } }
     let given = args.arguments ?? std.json.object().finish()
     // Some models write the arguments as text.
     let arguments = if given.as_str() is .Some(text) { text } else { given.encode() }
