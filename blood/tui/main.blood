@@ -11,6 +11,7 @@ fn pass_on(
     chores: std.sync.Sink<Chore>,
     lookups: std.sync.Sink<Chore>,
     wishes: std.sync.Sink<Chore>,
+    finds: std.sync.Sink<Chore>,
     board: gambit.agent.Board,
     side_base: std.sync.Mutex<gambit.agent.AgentConfig>,
     side_requests: std.sync.Sink<SideRequest>,
@@ -71,6 +72,7 @@ fn pass_on(
         let _ = match chore {
             .ListModels(_) | .ListHosts(_) => lookups.try_send(chore.clone()),
             .Upgrade => wishes.try_send(chore.clone()),
+            .FindSaid(_) => finds.try_send(chore.clone()),
             _ => chores.try_send(chore.clone()),
         }
     }
@@ -229,6 +231,8 @@ fn run_tui(options: Options) -> u8 needs {
     let lookup_sink = lookups.sink()
     let wishes = std.sync.Channel.new<Chore>(0)
     let wish_sink = wishes.sink()
+    let finds = std.sync.Channel.new<Chore>(0)
+    let find_sink = finds.sink()
     let side_requests = std.sync.Channel.new<SideRequest>(8)
     let side_request_sink = side_requests.sink()
     let controls = Controls.new(mode)
@@ -253,7 +257,7 @@ fn run_tui(options: Options) -> u8 needs {
     let lsp = gambit.lsp.Hub { state: lsp_state, queue: lsp_calls, changed: lsp_changed }
     let outer = gambit.agent.Outer { mcp, lsp }
     let board = gambit.agent.Board { state: state_of_board, queue, changed, trees, tally, news, asks, outer }
-    pass_on(mut state, controls, request_sink, answer_sink, chore_sink, lookup_sink, wish_sink, board, side_base, side_request_sink)
+    pass_on(mut state, controls, request_sink, answer_sink, chore_sink, lookup_sink, wish_sink, find_sink, board, side_base, side_request_sink)
     let pace = Pace.new()
     let nudges = std.sync.Channel.new<u64>(0)
     let shown = std.sync.WaitFlag.new()
@@ -284,6 +288,7 @@ fn run_tui(options: Options) -> u8 needs {
                         assist(chores, inbox_sink, waker, ready, gambit.mcp.Hub { state: links, queue: calls, changed: linked }, clipboard, review)
                     }
                     let scout = fork { look_up(lookups, inbox_sink, waker, ready.agent.keys) }
+                    let finder = fork { find_said(finds, inbox_sink, waker, ready.data_dir, ready.agent.workspace.root) }
                     let updater = fork {
                         if ready.update_check && !options.connect {
                             keep_current(wishes, inbox_sink, waker, own, ready.data_dir)
@@ -302,6 +307,7 @@ fn run_tui(options: Options) -> u8 needs {
                     std.tasks.Task.join_ok(move sides)
                     std.tasks.Task.join_ok(move loader)
                     std.tasks.Task.join_ok(move scout)
+                    std.tasks.Task.join_ok(move finder)
                     std.tasks.Task.join_ok(move updater)
                     std.tasks.Task.join_ok(move pacemaker)
                     std.tasks.Task.join_ok(move lookout)
@@ -312,7 +318,7 @@ fn run_tui(options: Options) -> u8 needs {
             { mut s, mut v => {
                 read_clock(mut s, v.now())
                 look_at_board(mut s, board)
-                pass_on(mut s, controls, request_sink, answer_sink, chore_sink, lookup_sink, wish_sink, board, side_base, side_request_sink)
+                pass_on(mut s, controls, request_sink, answer_sink, chore_sink, lookup_sink, wish_sink, find_sink, board, side_base, side_request_sink)
                 draw(mut s, mut v)
                 if s.first_at == .Some(s.drawn_at) {
                     shown.notify_all()
@@ -331,7 +337,7 @@ fn run_tui(options: Options) -> u8 needs {
                 if std.mem.take(mut s.handed_over) is .Some(text) {
                     hand_over(text, mux)
                 }
-                pass_on(mut s, controls, request_sink, answer_sink, chore_sink, lookup_sink, wish_sink, board, side_base, side_request_sink)
+                pass_on(mut s, controls, request_sink, answer_sink, chore_sink, lookup_sink, wish_sink, find_sink, board, side_base, side_request_sink)
                 if is_done_connecting(s) {
                     tui.Action.Quit
                 } else if !is_urgent && drawn_later(s, now) is .Some(time) {
@@ -346,7 +352,7 @@ fn run_tui(options: Options) -> u8 needs {
                 read_clock(mut s, now)
                 let can_wait = in_bursts(s, ev)
                 let action = handle_event(mut s, ev, bytes, now)
-                pass_on(mut s, controls, request_sink, answer_sink, chore_sink, lookup_sink, wish_sink, board, side_base, side_request_sink)
+                pass_on(mut s, controls, request_sink, answer_sink, chore_sink, lookup_sink, wish_sink, find_sink, board, side_base, side_request_sink)
                 if is_done_connecting(s) {
                     tui.Action.Quit
                 } else if can_wait && action == tui.Action.Redraw && drawn_later(s, now) is .Some(time) {
@@ -371,6 +377,7 @@ fn run_tui(options: Options) -> u8 needs {
         std.sync.Channel.close(chores)
         std.sync.Channel.close(lookups)
         std.sync.Channel.close(wishes)
+        std.sync.Channel.close(finds)
         std.sync.Channel.close(side_requests)
         std.sync.Channel.close(nudges)
         std.sync.Channel.close(queue)
@@ -397,6 +404,7 @@ fn run_tui(options: Options) -> u8 needs {
     let _ = std.sync.Channel.into_vec<Chore>(move chores)
     let _ = std.sync.Channel.into_vec<Chore>(move lookups)
     let _ = std.sync.Channel.into_vec<Chore>(move wishes)
+    let _ = std.sync.Channel.into_vec<Chore>(move finds)
     let _ = std.sync.Channel.into_vec<SideRequest>(move side_requests)
     let _ = std.sync.Channel.into_vec<u64>(move nudges)
     let _ = std.sync.Channel.into_vec<u64>(move queue)
@@ -417,6 +425,7 @@ fn run_tui(options: Options) -> u8 needs {
     std.sync.Sink.release<Chore>(move chore_sink)
     std.sync.Sink.release<Chore>(move lookup_sink)
     std.sync.Sink.release<Chore>(move wish_sink)
+    std.sync.Sink.release<Chore>(move find_sink)
     std.sync.Sink.release<SideRequest>(move side_request_sink)
     // Whoever asked for a provider wants to know whether there is one now.
     if rc == 0 && (!state.only_connects || state.has_connected) { 0 } else { 1 }

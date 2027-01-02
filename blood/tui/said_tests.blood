@@ -1,0 +1,160 @@
+namespace gambit.tui
+
+priv fn listing() -> AppState {
+    let s = new_state(Setup { model: "m", session: "s" })
+    s.input.set_text("/resume")
+    let _ = press(mut s, terminal.KEY_ENTER)
+    s
+}
+
+priv fn listed_as(id: str, label: str) -> Choice { Choice { id: id.clone(), label: label.clone(), detail: "${id} · updated 2026-12-01 10:00 · 4 msgs" } }
+
+priv fn heard_in(id: str, label: str, text: str, word: str) -> Choice {
+    Choice { id: id.clone(), label: label.clone(), detail: text.clone(), around: .Some(text.find(word) ?? 0) }
+}
+
+priv fn row_ids(s: AppState) -> Vec<str> { picker_rows(s).map { one => one.id.clone() } }
+
+test "what was said comes below the titles, each conversation once" {
+    let s = listing()
+    apply_msg(mut s, .Sessions([listed_as("1", "Fix the login page"), listed_as("2", "Rename the cart")]))
+    type_text(mut s, "lo")
+    assert row_ids(s) == ["1"] && s.chores.is_empty()
+    type_text(mut s, "g")
+    assert row_ids(s) == ["1"] && s.chores == [Chore.FindSaid("log")]
+    apply_msg(mut s, .SaidFound { query: "log", items: [heard_in("1", "Fix the login page", "A log of it", "log"), heard_in("2", "Rename the cart", "Look at the log first.", "log")] })
+    assert row_ids(s) == ["1", "2"]
+    let text = screen(mut s, 100, 30)
+    assert text.contains("▶ Fix the login page") && text.contains("1 · updated") && text.contains("Rename the cart") && text.contains("Look at the log first.") && !text.contains("A log of it")
+    let _ = press(mut s, terminal.KEY_DOWN)
+    let _ = press(mut s, terminal.KEY_ENTER)
+    assert s.picker.is_none() && s.jobs[s.jobs.len() - 1] == Job.OpenSession("2") && s.said_items.is_empty()
+}
+
+test "an answer for other words is dropped, also when the list was closed" {
+    let s = listing()
+    apply_msg(mut s, .Sessions([listed_as("1", "One")]))
+    type_text(mut s, "zebra")
+    assert s.chores == [Chore.FindSaid("zeb"), Chore.FindSaid("zebr"), Chore.FindSaid("zebra")]
+    assert screen(mut s, 100, 30).contains("Searching what was said…")
+    apply_msg(mut s, .SaidFound { query: "zeb", items: [heard_in("1", "One", "zebu", "zeb")] })
+    assert row_ids(s).is_empty() && s.said_running
+    apply_msg(mut s, .SaidFound { query: "zebra", items: [] })
+    assert screen(mut s, 100, 30).contains("Nothing matches the current filter.")
+    // Spaces around the words change nothing.
+    s.chores = []
+    type_text(mut s, " ")
+    assert s.chores.is_empty()
+    type_text(mut s, "x")
+    assert s.chores == [Chore.FindSaid("zebra x")]
+    // Closing the list ends the search. What it still finds is for nobody.
+    let _ = press(mut s, terminal.KEY_ESCAPE)
+    assert s.chores.len() == 2 && s.chores[1] == Chore.FindSaid("") && s.picker.is_none()
+    apply_msg(mut s, .SaidFound { query: "zebra x", items: [heard_in("1", "One", "zebra x", "zebra")] })
+    s.input.set_text("/resume")
+    let _ = press(mut s, terminal.KEY_ENTER)
+    apply_msg(mut s, .Sessions([listed_as("1", "One")]))
+    apply_msg(mut s, .SaidFound { query: "zebra x", items: [heard_in("7", "One", "zebra x", "zebra")] })
+    assert row_ids(s) == ["1"]
+    // Nothing runs, so there is nothing to end.
+    let _ = press(mut s, terminal.KEY_ESCAPE)
+    assert s.chores.len() == 2
+}
+
+test "what is still right stays while more is typed" {
+    let s = listing()
+    apply_msg(mut s, .Sessions([]))
+    type_text(mut s, "web")
+    apply_msg(mut s, .SaidFound { query: "web", items: [heard_in("1", "One", "The webhook", "web"), heard_in("2", "Two", "a web page", "web"), listed_as("3", "Web things")] })
+    assert row_ids(s) == ["1", "2", "3"]
+    type_text(mut s, "h")
+    assert row_ids(s) == ["1"] && s.said_running
+    // Too few letters to look for.
+    for _ in 0..2 {
+        let _ = press(mut s, terminal.KEY_BACKSPACE)
+    }
+    assert row_ids(s).is_empty() && !s.said_running && s.chores[s.chores.len() - 1] == Chore.FindSaid("")
+}
+
+test "nothing can be chosen before the titles are there" {
+    let s = listing()
+    type_text(mut s, "zebra")
+    apply_msg(mut s, .SaidFound { query: "zebra", items: [heard_in("1", "One", "a zebra", "zebra")] })
+    assert row_ids(s).is_empty() && screen(mut s, 100, 30).contains("Loading saved conversations…")
+    let _ = press(mut s, terminal.KEY_ENTER)
+    assert s.picker.is_some() && s.jobs == [Job.ListSessions]
+    apply_msg(mut s, .Sessions([listed_as("2", "Two")]))
+    assert row_ids(s) == ["1"]
+}
+
+test "the other lists search nothing" {
+    let s = new_state(Setup { model: "m", session: "s" })
+    s.input.set_text("/themes")
+    let _ = press(mut s, terminal.KEY_ENTER)
+    type_text(mut s, "dark")
+    assert s.chores.is_empty()
+}
+
+test "the word is in sight where there is little room" {
+    let text = "We talked for a long time about many things before the webhook came up at last"
+    let at = text.find("webhook") ?? 0
+    assert in_sight(text, at, 200) == text
+    for cols in [12u64, 20, 24, 40, 60] {
+        let cut = ui.tokens.fit(in_sight(text, at, cols), cols, .Right)
+        assert cut.contains("webhook") && cut.starts_with("…") && gambit.markdown.width_of(cut) <= cols
+    }
+    let wide = "${"京".repeat(50)}é word ${"京".repeat(50)}"
+    assert ui.tokens.fit(in_sight(wide, wide.find("word") ?? 0, 15), 15, .Right).contains("word")
+    let s = listing()
+    apply_msg(mut s, .Sessions([]))
+    type_text(mut s, "webhook")
+    apply_msg(mut s, .SaidFound { query: "webhook", items: [heard_in("1", "One", text, "webhook")] })
+    assert screen(mut s, 40, 24).contains("webhook came")
+    for (cols, rows) in [(20u16, 10u16), (8, 5), (3, 3)] {
+        let _ = screen(mut s, cols, rows)
+    }
+}
+
+/// The next answer, skipping nothing.
+priv fn next_found(inbox: std.sync.Channel<Msg>, wait_ns: u64) -> Option<(str, u64)> {
+    if inbox.recv_timeout(wait_ns) is .Ok(.SaidFound { query, items }) { .Some((query.clone(), items.len())) } else { .None }
+}
+
+test "only the words that came last are answered, and closing ends the search" {
+    provide { std.sys.Host, std.os.Libc, terminal.TermWakeSys, terminal.TermWakeCtlSys, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("gambit-said")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let home = dir.path().clone()
+        for i in 0..50 {
+            let place = "${home}/conversations/c${i}"
+            std.sys.Fs.make_dir_all(place)?
+            std.sys.write_text("${place}/transcript.jsonl", "{\"id\":\"1\",\"role\":\"user\",\"content\":\"zebrafinch ${i}\",\"timestamp\":\"2026-01-01T00:00:00Z\"}\n")?
+        }
+        let wake = terminal.WakeChannel.open()
+        defer terminal.WakeChannel.close(move wake)
+        let waker = wake.waker()
+        let inbox = std.sync.Channel.new<Msg>(0)
+        let sink = inbox.sink()
+        let finds = std.sync.Channel.new<Chore>(0)
+        scope {
+            let finder = fork { find_said(finds, sink, waker, home, home) }
+            for query in ["zeb", "zebr", "zebra"] {
+                let _ = finds.try_send(Chore.FindSaid { query: query.clone() })
+            }
+            assert next_found(inbox, 10_000_000_000) == .Some(("zebra", 50))
+            let _ = finds.try_send(.FindSaid("finch 7"))
+            assert next_found(inbox, 10_000_000_000) == .Some(("finch 7", 5))
+            // The list was closed at once.
+            let _ = finds.try_send(.FindSaid("finch"))
+            let _ = finds.try_send(.FindSaid(""))
+            assert next_found(inbox, 400_000_000).is_none()
+            let _ = finds.try_send(.FindSaid("finch"))
+            std.sync.Channel.close(finds)
+            std.tasks.Task.join_ok(move finder)
+        }
+        assert inbox.len() == 0
+        std.sync.Sink.release<Msg>(move sink)
+        let _ = std.sync.Channel.into_vec<Msg>(move inbox)
+        let _ = std.sync.Channel.into_vec<Chore>(move finds)
+    }
+}
