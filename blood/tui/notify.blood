@@ -1,0 +1,107 @@
+/// Calling a user who looks at something else: when Gambit asks something, and when longer work has ended.
+namespace gambit.tui
+
+/// Work that took less is not worth a notification.
+const NOTABLE_NS: u64 = 10_000_000_000
+/// Most letters of a folder's name.
+const PLACE_LETTERS: u64 = 60
+
+pub struct Caller {
+    pub how: gambit.config.Notifications = .Desktop,
+    /// A hook of the user says already that Gambit asks something.
+    pub has_hook: bool = false,
+    /// What the terminal around Gambit can do.
+    pub caps: terminal.Caps,
+    /// Name of the project's folder.
+    pub place: str = "",
+    /// The turn is a round of a loop.
+    pub is_loop: bool = false,
+    /// How things stood last, and since when.
+    pub moment: Moment = .Idle,
+    pub since: u64 = 0,
+    /// How long there was work since the last rest, without the time that questions waited.
+    pub worked: u64 = 0,
+}
+
+fn Moment.is_waiting(m: Moment) -> bool { m is .AsksPermission | .AsksQuestion | .ShowsPlan | .SignsIn }
+
+/// Whether the user is known to look at something else. Until the terminal has said so, `focused` is true: one
+/// that does not report its focus gets no call at all, rather than one for everything the user watches.
+fn is_away(s: AppState) -> bool { !s.focused }
+
+/// Takes in how things stand at `at`, and says what is worth calling the user for.
+pub fn Caller.news(mut caller: Caller, now: Moment, at: u64) -> Option<str> {
+    let before = std.mem.replace(mut caller.moment, now)
+    if now == before {
+        return .None
+    }
+    if before is .Working {
+        caller.worked += at - caller.since
+    }
+    caller.since = at
+    if now is .Working {
+        return .None
+    }
+    // No hook is run for a sign-in.
+    let is_due = now is .SignsIn || now.is_waiting() && !caller.has_hook
+    if now is .Idle | .Done | .Failed {
+        let worked = std.mem.take(mut caller.worked)
+        // A loop comes again and again, so only its failure is news.
+        is_due = worked >= NOTABLE_NS && (now is .Failed || now is .Done && !caller.is_loop)
+    }
+    if is_due { .Some(words_for(now)) } else { .None }
+}
+
+/// The name of a folder as it may leave the window: in one line, and nothing in it that a terminal would obey.
+pub fn folder_name(root: str) -> str {
+    let name = std.path.file_name_in(std.path.host_flavor(), root) ?? ""
+    let out = ""
+    let count: u64 = 0
+    for letter in terminal.sanitize(name).chars() {
+        let code: u32 = letter
+        if code < 32 || code == 127 {
+            continue
+        }
+        if count == PLACE_LETTERS {
+            out.push("…")
+            break
+        }
+        std.text.push_char(mut out, letter)
+        count += 1
+    }
+    out
+}
+
+/// A call for the terminal, or nothing when it knows no form of it. `id` tells the windows of Gambit apart: a
+/// newer call of the same one takes the place of the last.
+pub fn Caller.text(caller: Caller, words: str, id: str) -> str {
+    match caller.how {
+        .Off => "",
+        // tmux and screen pass it on by themselves.
+        .Bell => "\u{7}",
+        .Desktop => {
+            let out = std.bytes.Bytes.new()
+            let body = if caller.place.is_empty() { words.clone() } else { "${words} (${caller.place})" }
+            let _ = terminal.write_notification_with_prefix(mut out, caller.caps.notify, caller.caps.mux, "gambit-${id}", .Some("Gambit"), body, 1)
+            std.text.from_utf8_lossy(out.view_of())
+        }
+    }
+}
+
+/// Takes in what the terminal says about itself. Over SSH only its answer tells which one it is.
+fn Caller.learn(mut caller: Caller, ev: terminal.Event, bytes: [u8]) {
+    if ev is .Unknown(span) {
+        let off = span.off.to_u64()
+        let _ = caller.caps.apply_reply_raw(bytes[off..off + span.len.to_u64()])
+    } else {
+        let _ = caller.caps.apply_event(ev)
+    }
+}
+
+/// Calls the user when there is news and they are away. Call it where frames are written, like `Signal.tell`.
+fn call_user(mut s: AppState, now: Moment) needs { std.sys.Stdio } {
+    let .Some(words) = s.caller.news(now, s.now) else { return }
+    if is_away(s) && std.sys.Stdio.is_tty(1) {
+        std.sys.Stdio.write_out(s.caller.text(words, s.session)) ?? ()
+    }
+}

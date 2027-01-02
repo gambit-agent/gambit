@@ -107,6 +107,7 @@ They live in `~/.gambit/config.json` (under `GAMBIT_DATA_HOME` when set), and ev
 |---|---|---|
 | `theme` | `"dark-blood"` | The colours. [Themes](themes.md) has all names, with a picture of each |
 | `sidebar` | `true` | Show the sidebar when there is room |
+| `notifications` | `"desktop"` | How you are called when Gambit asks something, or has worked for 10 seconds or more and ended, while its window is not in front: `desktop`, `bell` (for tmux and terminals that show no notifications) or `off` |
 | `showThinking` | `false` | Show what the model thinks |
 | `nextSteps` | `true` | End answers with what could come next |
 | `lsp` | `true` | Use [language servers](lsp.md) |
