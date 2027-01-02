@@ -55,13 +55,17 @@ struct Reader {
 }
 
 fn Reader.take(mut reader: Reader, mut draft: Draft, data: str, on_event: |Event| -> bool) -> bool fails { std.json.Bad } {
-    match reader.form {
+    let going = match reader.form {
         .Chat => reader.chat.take(mut draft, data, on_event)?,
         .Responses => reader.responses.take(mut draft, data, on_event)?,
         .Messages => reader.messages.take(mut draft, data, on_event)?,
         .Ollama => reader.ollama.take(mut draft, data, on_event)?,
         .Bedrock => reader.bedrock.take(mut draft, data, on_event)?,
     }
+    if draft.first_call == 0 && !draft.calls.is_empty() {
+        draft.first_call = std.perf.now_ns()
+    }
+    going
 }
 
 fn Reader.finish(reader: Reader, mut draft: Draft, model: ModelName) {
@@ -346,13 +350,21 @@ fn attempt(
     mut draft: Draft,
     on_event: |Event| -> bool,
     stopped: || -> bool,
+    mut trip: Trip,
+    watch: |Traced| -> (),
 ) -> Turn needs { crypto.Crypto, http.Client, std.sys.Clock } fails { ChatError } {
     if unfit(model.provider, access.base_url, access.allow_http) is .Some(why) {
         fail ChatError.Refused { detail: why.clone() }
     }
     let ready = build_request(access, request, model)?
+    if trip.is_traced && ready.body is .Json { data } {
+        watch(.Sent { url: ready.url.clone(), body: data.clone(), wire: form_of(model.provider).word(), resends: trip.resends })
+        trip.sent = .Some(std.perf.now_ns())
+    }
     let opened = open_soon(ready, stopped)?
     let (status, headers, body): (u16, http.ClientHeaders, http.BodyHandle) = http.OpenedResponse.into_parts(move opened)
+    trip.status = status
+    trip.first_byte = trip.so_far()
     if status < 200 || status >= 300 {
         let wait_ms = wait_wish(headers.get("retry-after-ms"), headers.get("retry-after"))
         let text = read_rest(mut body)
@@ -363,7 +375,17 @@ fn attempt(
         }
         fail ChatError.Status { status, detail, wait_ms }
     }
-    let problem = read_answer(mut body, model, mut draft, on_event, stopped)
+    let problem = read_answer(mut body, model, mut draft, { event =>
+        if trip.first_word == 0 {
+            trip.first_word = trip.so_far()
+        }
+        on_event(event)
+    }, stopped)
+    // A model that only calls tools says no word, but it writes as well.
+    if draft.first_call > 0 {
+        let called = draft.first_call - std.num.min(trip.sent ?? draft.first_call, draft.first_call)
+        trip.first_word = if trip.first_word == 0 { std.num.max(called, 1) } else { std.num.min(trip.first_word, std.num.max(called, 1)) }
+    }
     http.Client.close_body_quiet(move body)
     if draft.failure is .Some(failure) {
         fail failure.clone()
@@ -402,6 +424,9 @@ fn is_unconnected(error: http.ClientError) -> bool { error is .Request { kind: .
 
 /// Whether the same request may go better in a moment.
 fn is_passing(error: ChatError) -> bool {
+    if error.is_too_long() && !error.may_be_of_others() {
+        return false
+    }
     match error {
         .Http(_) | .BadStream(_) => true,
         .Status { status, wait_ms, .. } => (status == 408 || status == 409 || status == 424 || status == 429 || status >= 500) && (wait_ms ?? 0) <= LONGEST_WAIT_MS,
@@ -425,6 +450,17 @@ fn charged(error: ChatError, draft: Draft) -> ChatError {
     error.billed(draft.usage, Usage {}, draft.host)
 }
 
+/// One to two times as long, another length for each conversation. Agents whose requests filled a
+/// server together would fill it again if they came back together.
+fn spread(delay_ns: u64, conversation: str) -> u64 { delay_ns + delay_ns / 100 * (std.hash.fnv1a(conversation) % 101) }
+
+/// An error that would be worth a shorter request, if nothing of the answer had been passed on. What it
+/// says stays the same.
+fn shown(error: ChatError) -> ChatError {
+    let .Billed { detail, usage, host, refused, beside, status, wait_ms, .. } = (if error is .Billed { .. } { error.clone() } else { error.billed(Usage {}, Usage {}, .None) }) else { return error.clone() }
+    .Billed { detail, usage, host, refused, beside, status, wait_ms, was_shown: true }
+}
+
 /// Waits, unless the user stops it.
 fn wait(delay_ns: u64, stopped: || -> bool) needs { std.sys.Clock } {
     let end = std.sys.Clock.now() + delay_ns
@@ -441,27 +477,44 @@ pub fn stream_chat(access: Access, request: ChatRequest, on_event: |Event| -> bo
     http.Client,
     std.sys.Clock,
 } fails { ChatError } {
+    stream_chat_traced(access, request, on_event, stopped, { _ => () })?
+}
+
+/// The same. When the request has a `trace`, `watch` is told of every attempt.
+pub fn stream_chat_traced(access: Access, request: ChatRequest, on_event: |Event| -> bool, stopped: || -> bool, watch: |Traced| -> ()) -> Turn needs {
+    crypto.Crypto,
+    http.Client,
+    std.sys.Clock,
+} fails { ChatError } {
     let model = model_name(request.model)
     // The request without what a provider has turned down, once it has.
     let bare: Option<ChatRequest> = .None
     let plan = schedule.exponential(FIRST_WAIT_NS)
     plan = plan.with_recurs(RETRIES) catch { schedule.Error { .. } => schedule.recurs(RETRIES) }
     let driver = plan.start_at(std.sys.Clock.now())
+    let has_told = false
+    let trip = Trip { is_traced: request.trace.is_some() }
     loop {
         let draft = Draft {}
-        let error = match (if bare is .Some(less) { try attempt(access, less, model, mut draft, on_event, stopped) } else { try attempt(access, request, model, mut draft, on_event, stopped) }) {
-            .Ok(turn) => return turn,
+        let result = if bare is .Some(less) { try attempt(access, less, model, mut draft, on_event, stopped, mut trip, watch) } else { try attempt(access, request, model, mut draft, on_event, stopped, mut trip, watch) }
+        if trip.sent.is_some() {
+            watch(trip.over(result, draft, request.model, stopped()))
+            trip = Trip { is_traced: true, resends: trip.resends + 1 }
+        }
+        let error = match result {
+            .Ok(turn) => return turn.clone(),
             .Err(error) => named_error(error, model.provider),
         }
         // What was said cannot be taken back.
         if draft.is_begun() || stopped() {
-            fail charged(error, draft)
+            let was_shown = !draft.text.is_empty() || !draft.reasoning.is_empty()
+            fail if was_shown && error.is_too_long() { shown(charged(error, draft)) } else { charged(error, draft) }
         }
         if bare.is_none() && is_about_original(error) {
             bare = .Some(ChatRequest { messages: request.messages.map { message => Message { original: .None, ..message.clone() } }, ..request.clone() })
             continue
         }
-        if !is_passing(error) {
+        if !is_passing(error) || request.once {
             fail charged(error, draft)
         }
         // Claude names what it has read before it says whether it has room for the request. An answer
@@ -470,7 +523,10 @@ pub fn stream_chat(access: Access, request: ChatRequest, on_event: |Event| -> bo
         match driver.step(std.sys.Clock.now(), 0, hint) {
             .Continue { delay_ns, .. } => {
                 let _ = on_event(Event.Again)
-                wait(delay_ns, stopped)
+                if error.may_be_of_others() && !std.mem.replace(mut has_told, true) {
+                    let _ = on_event(Event.Full)
+                }
+                wait(if error.may_be_of_others() { spread(delay_ns, request.conversation) } else { delay_ns }, stopped)
             }
             .Done => fail error,
         }

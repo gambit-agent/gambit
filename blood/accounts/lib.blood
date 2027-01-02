@@ -41,6 +41,73 @@ fn filled(text: Option<str>) -> Option<str> {
     if value.is_empty() { .None } else { .Some(value) }
 }
 
+/// Whether what has this name is a secret, and not the name of a file or an address.
+fn names_secret(name: str) -> bool {
+    let low = name.lower()
+    !low.ends_with("file") && !low.ends_with("uri") && (low.contains("key") || low.contains("token") || low.contains("secret") || low.contains("password"))
+}
+
+/// Takes the secrets out of a part of `config.json`.
+fn gather_secrets(value: std.json.Value, mut out: Vec<str>) {
+    let .Object { keys: names, values } = value else { return }
+    for i in 0..names.len() {
+        if values.get(i).as_str() is .Some(text) {
+            if names_secret(names.get(i)) && !text.trim().is_empty() {
+                out.push(text.trim().clone())
+            }
+        } else {
+            gather_secrets(values.get(i), mut out)
+        }
+    }
+}
+
+/// Every key and login there is, of all providers: what must not be written down when a file with one was read.
+pub fn Keys.secrets(keys: Keys) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for (name, value) in keys.variables {
+        if names_secret(name) && !value.trim().is_empty() {
+            out.push(value.trim().clone())
+        }
+    }
+    if !keys.data_dir.is_empty() && gambit.config.read_setting(keys.data_dir, "providers") is .Some(saved) {
+        gather_secrets(saved, mut out)
+    }
+    // The logins that Gambit borrows from other programs. Without a home folder nobody knows where they are.
+    if !keys.home.is_empty() || keys.variable("CODEX_AUTH_FILE").is_some() {
+        gather_secrets(std.json.Value.parse(std.sys.Fs.read_text(keys.codex_file()) ?? "") ?? std.json.Value.Null, mut out)
+    }
+    if !keys.home.is_empty() || keys.variable("AWS_SHARED_CREDENTIALS_FILE").is_some() {
+        let (credentials, settings) = keys.aws_ini()
+        credentials.append_move(settings)
+        for section in credentials {
+            for (name, value) in section.values {
+                if names_secret(name) && !value.trim().is_empty() {
+                    out.push(value.trim().clone())
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Every address that was set for a provider. One of a server of one's own can have a key in it.
+pub fn Keys.addresses(keys: Keys) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for (name, value) in keys.variables {
+        if name.ends_with("_BASE_URL") && !value.trim().is_empty() {
+            out.push(value.trim().clone())
+        }
+    }
+    if !keys.data_dir.is_empty() && gambit.config.read_setting(keys.data_dir, "providers") is .Some(saved) && saved is .Object { values, .. } {
+        for i in 0..values.len() {
+            if values.get(i).get_view("baseURL") is .Some(address) && address.as_str() is .Some(text) && !text.trim().is_empty() {
+                out.push(text.trim().clone())
+            }
+        }
+    }
+    out
+}
+
 fn Keys.variable(keys: Keys, name: str) -> Option<str> {
     for (known, value) in keys.variables {
         if known == name && !name.is_empty() {
