@@ -2,12 +2,15 @@
 ///
 /// The TypeScript version keeps each tool call as one `tool` record that holds both the call and
 /// its result, while providers want the call on the assistant message before it. `to_messages`
-/// puts them back together.
+/// puts them back together, to the letter as far as what is saved allows it: a provider has cached what
+/// was sent, and another space in an argument is enough to pay for all behind it again.
 namespace gambit.session
 
 /// What is kept of a longer text, so transcripts stay bounded. A tool result up to
 /// `gambit.agent.STEP_BYTES` is kept whole: the model has seen all of it, and goes on with it.
 const MAX_SAVED_RESULT: u64 = 16_384
+/// How a result ends of which only the beginning was saved.
+pub const CUT_NOTE: str = "\n[truncated for persistence]"
 
 /// Larger ones are not worth reading again with every start.
 const MAX_ORIGINAL: u64 = 100_000
@@ -20,6 +23,13 @@ pub struct KeptOriginal {
     pub items: str,
     /// Tool calls in the same answer.
     pub calls: u64,
+}
+
+/// A call as the model wrote it.
+@derive(std.Json)
+pub struct MadeCall {
+    pub name: str,
+    pub arguments: str,
 }
 
 /// An image of a message, as the TypeScript version saves it.
@@ -72,6 +82,12 @@ pub struct Metadata {
     pub toolOnDemand: Option<bool> = .None,
     @std.Json(omit_empty)
     pub toolInScript: Option<bool> = .None,
+    /// Which step of its turn the call was made in. Calls of one step are one message of the model.
+    @std.Json(omit_empty)
+    pub toolStep: Option<u64> = .None,
+    /// Where name and arguments above would not give the call back to the letter.
+    @std.Json(omit_empty)
+    pub toolMade: Option<MadeCall> = .None,
     @std.Json(omit_empty)
     pub reasoningText: Option<str> = .None,
     /// What a provider wants back of the model's thinking, with the text or the calls that follow.
@@ -162,7 +178,7 @@ fn saved_result(output: str) -> str {
     if output.len() <= MAX_SAVED_RESULT {
         return output.clone()
     }
-    "${output[0..output.floor_char_boundary(MAX_SAVED_RESULT)]}\n[truncated for persistence]"
+    "${output[0..output.floor_char_boundary(MAX_SAVED_RESULT)]}${CUT_NOTE}"
 }
 
 /// The record an event leaves in the transcript, or `.None` for passing progress.
@@ -180,7 +196,7 @@ pub fn record_of(event: gambit.agent.Event) -> Option<Record> needs {
             if shown.is_none() && kept.is_none() { .None } else { .Some(new_record("assistant", "", .Some(Metadata { reasoningText: shown, original: kept }))?) }
         }
         .Said(text) => .Some(new_record("assistant", text, .None)?),
-        .ToolEnd { call, preamble, output, status, pictures } => {
+        .ToolEnd { call, preamble, output, status, pictures, step, made } => {
             let arguments = call.function.arguments
             let metadata = Metadata {
                 toolCallId: .Some(call.id.clone()),
@@ -198,6 +214,13 @@ pub fn record_of(event: gambit.agent.Event) -> Option<Record> needs {
                 toolOnDemand: if call.kind == gambit.providers.ON_DEMAND { .Some(true) } else { .None },
                 toolInScript: if call.kind == gambit.providers.IN_SCRIPT { .Some(true) } else { .None },
                 attachments: attachments_of(pictures),
+                toolStep: if step == 0 { .None } else { .Some(step) },
+            }
+            if made is .Some(own) {
+                let again = called_function(metadata)
+                if again.name != own.name || again.arguments != own.arguments {
+                    metadata.toolMade = .Some(MadeCall { name: own.name.clone(), arguments: own.arguments.clone() })
+                }
             }
             .Some(new_record("tool", "${call.function.name}: ${status_word(status)}", .Some(metadata))?)
         }
@@ -247,11 +270,14 @@ pub fn arguments_text(data: Metadata) -> str {
 
 /// What a tool record tells the model. Older ones were saved without the output.
 pub fn replayed_result(data: Metadata) -> str {
-    if data.toolStatus == .Some("cancelled") {
+    let is_cancelled = data.toolStatus == .Some("cancelled")
+    let saved: str = if data.toolResult is .Some(value) { value_text(value) } else { "" }
+    // A command that was stopped has told the model what it had printed by then.
+    if is_cancelled && saved.is_empty() {
         return gambit.agent.CANCELLED_RESULT.clone()
     }
     match data.toolResult {
-        .Some(value) => value_text(value),
+        .Some(_) => saved,
         .None => "[tool output not persisted from a previous session; re-run the tool if needed]",
     }
 }
@@ -271,6 +297,9 @@ pub fn spoken_text(record: Record) -> str {
 
 /// The call as the model made it.
 fn called_function(data: Metadata) -> gambit.providers.FunctionCall {
+    if data.toolMade is .Some(own) {
+        return gambit.providers.FunctionCall { name: own.name.clone(), arguments: own.arguments.clone() }
+    }
     let (name, arguments) = (gambit.tools.canonical_id(data.toolName ?? "tool"), arguments_text(data))
     if !(data.toolOnDemand ?? false) {
         return gambit.providers.FunctionCall { name, arguments }
@@ -289,11 +318,45 @@ fn seal(mut out: Vec<gambit.providers.Message>, owner: Option<u64>, mut kept: Op
     }
 }
 
+/// Gives tool records from before steps were saved the step they were made in, going by when the model was
+/// asked: `times` are those of the requests of the conversation, as its book has them. Without any they stay as
+/// they are.
+fn find_steps(mut records: Vec<Record>, times: Vec<str>) {
+    let asked: Vec<i64> = []
+    for text in times {
+        if (try std.time.parse_rfc3339(text)) is .Ok(time) {
+            asked.push(time.ns)
+        }
+    }
+    for i in 0..records.len() {
+        if records[i].role != "tool" || is_in_script(records[i]) || asked.is_empty() {
+            continue
+        }
+        let data = records[i].metadata.clone() ?? Metadata {}
+        if data.toolStep.is_none() && (try std.time.parse_rfc3339(records[i].timestamp)) is .Ok(time) {
+            // A request is written down when its answer is there, before the first tool runs.
+            let step = asked.filter({ at => at <= time.ns }).len()
+            if step > 0 {
+                data.toolStep = .Some(step)
+                records[i].metadata = .Some(data)
+            }
+        }
+    }
+}
+
+/// Whether a call belongs to another message than the calls before it: to another step, or its id is taken.
+fn begins_step(calls: Vec<gambit.providers.ToolCall>, step_before: u64, step: u64, id: str) -> bool {
+    !calls.is_empty() && ((step > 0 && step_before > 0 && step != step_before) || calls.any({ call => call.id == id }))
+}
+
 /// The conversation as the model sees it.
 pub fn to_messages(records: Vec<Record>) -> Vec<gambit.providers.Message> {
     let out: Vec<gambit.providers.Message> = []
     // The assistant message that owns the tool results being read.
     let owner: Option<u64> = .None
+    let owner_step: u64 = 0
+    // Text without words before calls, which some models write.
+    let blank = ""
     // For the answer that is being read.
     let kept: Option<KeptOriginal> = .None
     for record in records {
@@ -305,14 +368,21 @@ pub fn to_messages(records: Vec<Record>) -> Vec<gambit.providers.Message> {
             "tool" => {
                 let data = record.metadata ?? Metadata {}
                 let id = (data.toolCallId ?? record.id).clone()
+                let step = data.toolStep ?? 0
+                if owner is .Some(at) && begins_step(out[at].tool_calls, owner_step, step, id) {
+                    seal(mut out, owner, mut kept)
+                    owner = .None
+                }
                 let at: u64 = match owner {
                     .Some(at) => at,
                     .None => {
-                        out.push(gambit.providers.assistant_message(.None, []))
+                        let text = std.mem.take(mut blank)
+                        out.push(gambit.providers.assistant_message(if text.is_empty() { .None } else { .Some(text) }, []))
                         out.len() - 1
                     }
                 }
                 owner = .Some(at)
+                owner_step = step
                 out[at].tool_calls.push(gambit.providers.ToolCall {
                     id: id.clone(),
                     kind: "function",
@@ -327,6 +397,7 @@ pub fn to_messages(records: Vec<Record>) -> Vec<gambit.providers.Message> {
                     seal(mut out, owner, mut kept)
                 }
                 owner = .None
+                blank = ""
                 if begins && record.metadata is .Some(data) {
                     kept = data.original.clone()
                     continue
@@ -335,11 +406,14 @@ pub fn to_messages(records: Vec<Record>) -> Vec<gambit.providers.Message> {
                 if !text.trim().is_empty() {
                     out.push(gambit.providers.assistant_message(.Some(text), []))
                     owner = .Some(out.len() - 1)
+                } else {
+                    blank = text
                 }
             }
             "user" => {
                 seal(mut out, owner, mut kept)
                 owner = .None
+                blank = ""
                 if record.metadata is .Some(data) && data.keptMessages is .Some(kept) {
                     out = gambit.compaction.restore(out, record.content, kept)
                     continue
@@ -353,6 +427,7 @@ pub fn to_messages(records: Vec<Record>) -> Vec<gambit.providers.Message> {
             _ => {
                 seal(mut out, owner, mut kept)
                 owner = .None
+                blank = ""
                 let is_notice = match record.metadata {
                     .Some(data) => data.runtimeNotice ?? false,
                     .None => false,

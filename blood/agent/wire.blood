@@ -143,6 +143,10 @@ fn hear_for(board: Board, who: Listener, event: gambit.providers.Event, last: st
     let (kind, shown): (u64, Event) = match event {
         .Text(text) => (1, Event.Text { text: text.clone() }),
         .Reasoning(text) => (2, Event.Reasoning { text: text.clone() }),
+        .Full => {
+            board.note_progress(who.number, "Waiting: the server is full")
+            return
+        }
         .Again => return,
     }
     // Noted once, not for every word: nobody else says what an agent does while it waits for its answer.
@@ -165,10 +169,11 @@ fn Board.hear_quietly(board: Board, number: u64, asker: u64, event: gambit.provi
             .Text(more) => kept.text.push(more),
             .Reasoning(more) => kept.reasoning.push(more),
             .Again => kept.is_again = true,
+            .Full => (),
         }
         // Its rival was first, and whoever asked is about to give this one up: only one is shown.
         let is_late = kept.has_rival && !kept.has_begun && state.wires.any { one => one.asker == asker && one.number != number && one.quiet is .Some(other) && other.has_begun }
-        let is_first = !(event is .Again) && !kept.has_begun && !is_late
+        let is_first = event.is_piece() && !kept.has_begun && !is_late
         if is_first {
             kept.has_begun = true
             // As whoever asked would note it if it were awake.
@@ -189,8 +194,10 @@ fn Board.hear_quietly(board: Board, number: u64, asker: u64, event: gambit.provi
 }
 
 /// Sends the request `number`, in the task of the dispatcher that began with the request `job`. False
-/// when there is none.
-fn Board.send_request(board: Board, number: u64, job: u64) -> bool needs { crypto.Crypto, http.Client, std.sys.Clock, Archive } {
+/// when there is none. `traces` is for requests that are recorded.
+fn Board.send_request(board: Board, number: u64, job: u64, traces: std.sync.Mutex<gambit.trace.Ledger>) -> bool needs {
+    crypto.Crypto, http.Client, std.sys.Clock, Archive, http.Tls, std.sys.Net, std.sys.Poll, http.HostLookup, std.sys.Fs,
+} {
     let taken: Option<(gambit.providers.Access, Option<gambit.providers.ChatRequest>, u64, bool)> = board.state.with { mut state =>
         let at = wire_at(state, number) ?? return .None
         // So that the dispatcher knows which task a request that was abandoned keeps busy.
@@ -201,7 +208,8 @@ fn Board.send_request(board: Board, number: u64, job: u64) -> bool needs { crypt
     let .Some((access, asked, asker, is_quiet)) = taken else { return board.forget_abandoned(number) }
     let .Some(request) = asked else { return true }
     let last = std.sync.Atomic.new(0u64)
-    let result = try gambit.providers.stream_chat(access, request, { event =>
+    let span = ""
+    let result = try gambit.providers.stream_chat_traced(access, request, { event =>
         if is_quiet {
             return board.hear_quietly(number, asker, event, last)
         }
@@ -212,7 +220,7 @@ fn Board.send_request(board: Board, number: u64, job: u64) -> bool needs { crypt
         }
         board.changed.ring_one(asker)
         going
-    }, { => board.state.with { mut state => if wire_at(state, number) is .Some(at) { state.wires[at].stop } else { true } } })
+    }, { => board.state.with { mut state => if wire_at(state, number) is .Some(at) { state.wires[at].stop } else { true } } }, { event => board.write_trace(traces, access, request, number, asker != number, mut span, event) })
     board.state.with { mut state =>
         if wire_at(state, number) is .Some(at) {
             state.wires[at].result = .Some(result.clone())
@@ -325,7 +333,7 @@ struct Heard {
     is_again: bool = false,
 }
 
-fn Heard.is_sign(heard: Heard) -> bool { heard.has_begun || heard.events.any({ event => !(event is .Again) }) || heard.result is .Some(.Ok(_)) }
+fn Heard.is_sign(heard: Heard) -> bool { heard.has_begun || heard.events.any({ event => event.is_piece() }) || heard.result is .Some(.Ok(_)) }
 
 fn take_heard(mut state: BoardState, number: u64, is_stopped: bool) -> Heard {
     let at = wire_at(state, number) ?? return Heard {}
@@ -460,7 +468,7 @@ fn Board.ask_model_with(
                 match event {
                     .Text(more) => text.push(more),
                     .Reasoning(more) => reasoning.push(more),
-                    .Again => (),
+                    .Again | .Full => (),
                 }
                 heard(event)
             }

@@ -1,0 +1,145 @@
+namespace gambit.cli
+
+test "the page knows how the parts of a real prompt begin" {
+    let script = gambit.trace.asset("page.js")
+    let from = script.find("const STARTS = [")?
+    let list = script[from..script.find_from("\n]\n", from)?].clone()
+    let texts: Vec<str> = [
+        "${gambit.prompt.DOC_SEPARATOR.trim()}", gambit.prompt.SCHEDULE.trim().clone(), gambit.prompt.ASKING.trim().clone(), gambit.prompt.NEXT_STEPS.trim().clone(),
+        gambit.prompt.WORKSPACE_HEADER.clone(), gambit.memory.POLICY.trim().clone(), "## Saved memories\nx", "## Environment\n\n- Working directory: x", "You are Gambit 1, running on the model `m`.",
+    ]
+    for text in texts {
+        let is_known = false
+        for line in list.lines() {
+            let start = line.trim()
+            if !start.starts_with("[\"") {
+                continue
+            }
+            let word = std.json.decode<str>(start[1..start.find("\", \"")? + 1]) ?? ""
+            is_known = is_known || (!word.is_empty() && text.starts_with(word))
+        }
+        assert is_known
+    }
+}
+
+test "a page replaces only another one" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/w")?
+        std.sys.write_text("/w/notes.html", "<!doctype html>\nMy notes")?
+        let refused = try save_page("/w/notes.html", "x")
+        assert refused is .Err(error) && error.message.contains("not a page of gambit trace") && std.sys.Fs.read_text("/w/notes.html")?.contains("My notes")
+        let page = gambit.trace.page(gambit.trace.About { conversation: "c" }, gambit.trace.Recorded {})
+        save_page("/w/new.html", page)?
+        save_page("/w/new.html", "${page} ")?
+        assert std.sys.Fs.read_text("/w/new.html")? == "${page} "
+    }
+}
+
+/// A conversation with one answer, as it is saved.
+priv fn keep(id: str, project: str, day: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let folder = gambit.paths.join(gambit.paths.join("/d", "conversations"), id)
+    std.sys.Fs.make_dir_all(gambit.paths.join(folder, "trace"))?
+    std.sys.write_text(gambit.paths.join(folder, "meta.json"), "{\"project\":\"${project}\"}")?
+    std.sys.write_text(gambit.paths.join(folder, "transcript.jsonl"), "{\"id\":\"1\",\"role\":\"user\",\"content\":\"${text}\",\"timestamp\":\"${day}T10:00:00Z\"}\n{\"id\":\"2\",\"role\":\"assistant\",\"content\":\"Done\",\"timestamp\":\"${day}T10:00:09.1Z\"}\n")?
+    std.sys.write_text(gambit.paths.join(folder, "usage.jsonl"), "{\"at\":\"${day}T10:00:09Z\",\"source\":\"conversation\",\"modelId\":\"anthropic:claude\",\"input\":250000,\"cacheRead\":9,\"cacheWrite\":0,\"output\":5,\"costUsd\":1.5,\"basis\":\"estimated\"}\n")?
+}
+
+test "the newest conversation is taken, and a recording only when it is that one's" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let (old, new, other) = ("11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222", "33333333-3333-4333-8333-333333333333")
+        let none = gambit.trace.Hidden {}
+        assert (try find_conversation("/d", "/w", .None, gambit.secrets.Vault {})) is .Err(nothing) && nothing.message.contains("no conversation")
+        keep(old, "/w", "2027-01-01", "First sk-Made0up0Key0For0A0Test")?
+        keep(new, "/w", "2027-01-02", "Second")?
+        keep(other, "/other", "2027-01-03", "Third")?
+        std.sys.write_text(gambit.paths.join(gambit.trace.folder_of("/d", old), "requests.jsonl"), "{\"kind\":\"start\"}\n")?
+        assert find_conversation("/d", "/w", .None, gambit.secrets.Vault {})?.id == new && find_conversation("/d", "/w", .Some(other.clone()), gambit.secrets.Vault {})?.title == "Third"
+        assert (try find_conversation("/d", "/w", .Some("../x"), gambit.secrets.Vault {})) is .Err(wrong) && wrong.message.contains("was not found")
+        let (made, source, _) = material("/d", new, false, none)?
+        assert source == "saved" && made.requests.len() == 2
+        let (found, kind, missing) = material("/d", old, false, none)?
+        assert kind == "recorded" && found.requests.len() == 1 && missing == 1
+        assert material("/d", old, true, none)?.1 == "saved"
+        let listed = list_conversations("/d", "/w", none)
+        let lines = listed.lines()
+        assert lines.len() == 3 && lines[1].starts_with(new) && lines[1].contains("2027-01-02 10:00") && lines[1].contains("250.0k") && lines[1].contains("$$1.50") && lines[2].contains("recorded") && lines[2].contains("First") && !listed.contains("sk-Made")
+        assert gambit.session.places("/d", .Some("/w")).len() == 2 && gambit.session.places("/d", .None).len() == 3
+        assert gambit.session.uncut_title("/d", other, gambit.secrets.Vault {}) == "Third" && counted_in("/d", other)[0].input == 250_000
+        assert gambit.session.project_of("/d", other) == .Some("/other") && gambit.session.project_of("/d", "none").is_none()
+    }
+}
+
+priv fn counted(purpose: str, input: u64, cost: f64) -> gambit.trace.Counted { gambit.trace.Counted { at: 1, purpose: purpose.clone(), model: "m", input, cached: 0, output: 0, cost } }
+
+test "a key is taken out of a title before it is cut, and out of addresses" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let id = "11111111-1111-4111-8111-111111111111"
+        // The key goes on behind the last letter of the title.
+        keep(id, "/w", "2027-01-01", "Please look why this login does not work, the key that I use is made-up-secret-of-mine and ghp_Made0Up0Key0For0A0Test0Only")?
+        let hidden = gambit.trace.Hidden { secrets: ["made-up-secret-of-mine"] }
+        let .Some(one) = gambit.session.summary("/d", id, gambit.secrets.Vault {}) else { assert false; return }
+        assert one.title.contains("made-up") && !title_without_keys("/d", one, hidden).contains("made-up") && !list_conversations("/d", "/w", hidden).contains("made-up")
+        assert gambit.session.uncut_title("/d", id, gambit.secrets.Vault {}).ends_with("Only") && title_without_keys("/d", one, hidden).len() <= 82
+        assert hidden_of(gambit.accounts.Keys { variables: [("LMSTUDIO_BASE_URL", "http://me.test/k3y0made1up2abc/v1")] }).clean("at k3y0made1up2abc") == "at ${gambit.trace.Hidden { secrets: ["k3y0made1up2abc"] }.clean("k3y0made1up2abc")}"
+        // As /cost says it.
+        std.sys.write_text("/d/conversations/${id}/usage.jsonl", "{\"at\":\"2027-01-01T10:00:09Z\",\"source\":\"conversation\",\"modelId\":\"custom:m\",\"input\":9,\"cacheRead\":9,\"cacheWrite\":0,\"output\":5,\"costUsd\":0,\"basis\":\"unknown\"}\n")?
+        assert list_conversations("/d", "/w", hidden).contains("  unknown  ") && !counted_in("/d", id)[0].has_price
+    }
+}
+
+test "the cost of a page is that of the usage" {
+    let about = gambit.trace.About { conversation: "c" }
+    add_costs(mut about, [counted("conversation", 10, 1.0), counted("search", 0, 0.25), counted("search", 9, 0.5), counted("search", 0, 0.25)])
+    assert about.spent == 2.0 && about.searches == 2 && about.searched == 0.5
+}
+
+test "a file has an address that a browser takes" {
+    if std.os.target() is .Windows {
+        assert file_url("C:\\Users\\a b\\x#1.html") == "file:///C:/Users/a%20b/x%231.html"
+    } else {
+        assert file_url("/home/a b/x?.html") == "file:///home/a%20b/x%3F.html"
+    }
+}
+
+/// What the checks of the page say, or why they could not run.
+priv fn check_page() -> str needs { std.sys.Fs, std.sys.Process } {
+    let file = "blood/trace/page/check.mjs"
+    if !gambit.files.exists(file) {
+        return "not in the top folder"
+    }
+    let cmd = std.sys.command("node")
+    std.sys.arg(mut cmd, file)
+    try { std.text.from_utf8_lossy(std.sys.Process.run(cmd)?.stdout) } catch {
+        std.sys.IoError { .. } => "no node here",
+        std.sys.Nonzero { .. } => "failed: node blood/trace/page/check.mjs says which",
+    }
+}
+
+test "the script of the page does what it says" {
+    provide { std.sys.Host } {
+        let said = check_page()
+        assert said.contains("checks passed") || said == "not in the top folder" || said == "no node here"
+    }
+}
+
+test "a page is made without the keys of the project and of every provider" {
+    let map = std.sys.EnvMap.from([("GAMBIT_DATA_HOME", "/d"), ("AWS_CONFIG_FILE", "/keys/aws"), ("OLLAMA_HOST", "http://127.0.0.1:1/k3y0made1up2abc")])?
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Fixed(move map), std.sys.Process.Test } {
+        std.sys.Fs.make_dir_all("/w")?
+        std.sys.Fs.make_dir_all("/keys")?
+        std.sys.write_text("/w/.env", "SHOP_TOKEN=shop-9x8y-1a2b3c\n")?
+        std.sys.write_text("/keys/aws", "[default]\naws_secret_access_key = aws/9x8y/1a2b3c\n")?
+        let said = "Use shop-9x8y-1a2b3c, aws/9x8y/1a2b3c and http://127.0.0.1:1/k3y0made1up2abc"
+        keep("11111111-1111-4111-8111-111111111111", "/w", "2027-01-01", said)?
+        let settings = gambit.config.load_config("/w", .None, false)?
+        // There is no home folder here.
+        let keys = gambit.accounts.Keys { data_dir: "/d", variables: settings.provider_keys.clone(), vault: gambit.launch.vault_for(settings, "/w") }
+        keys.vault.look()
+        let hidden = hidden_of(keys)
+        let found = find_conversation("/d", "/w", .None, keys.vault)?
+        for text in [hidden.clean(said), list_conversations("/d", "/w", hidden), title_without_keys("/d", found, hidden), std.json.encode(gambit.session.saved_records("/d", found.id, keys.vault))] {
+            assert !text.contains("9x8y") && (text.contains("[hidden: SHOP_TOKEN]") || text.contains("[hidden: SHOP"))
+        }
+        assert !hidden.clean(said).contains("k3y0made")
+    }
+}

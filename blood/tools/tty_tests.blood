@@ -60,11 +60,26 @@ priv fn next_once_request(step: view std.sync.Mutex<u64>) -> Option<StdinRequest
     step.with { mut n =>
         if n == 0 {
             n = 1
-            .Some(StdinRequest { id: 1, text: "", wait_ms: 5_000 })
+            .Some(StdinRequest { id: 1, text: "", wait_ms: 20_000 })
         } else {
             .None
         }
     }
+}
+
+/// Waits for output of a program that has started, and lets it go on only then: it waits for a file `go`
+/// in `root`. How long a shell takes to start is no part of it. `shown` is when the screen last changed,
+/// once the program is ready: what belongs to that must not pass for what is waited for.
+priv fn next_once_ready(root: str, shown: std.sync.Mutex<u64>, step: std.sync.Mutex<u64>) -> Option<StdinRequest> needs { std.sys.Fs } {
+    let at = shown.with { time => time }
+    if at == 0 || std.perf.now_ns() - at < 300_000_000 {
+        return .None
+    }
+    let request = next_once_request(step)
+    if request.is_some() {
+        std.sys.write_text("${root}/go", "x") ?? ()
+    }
+    request
 }
 
 /// Sends Ctrl+C when the program is ready, and again if it still runs after that one was answered.
@@ -236,17 +251,18 @@ test "writeStdin keeps waiting while there is no output" {
         let root = std.r#test.TempDir.path(dir)
         let ws = workspace(root)
         let step = std.sync.Mutex.new(0u64)
+        let shown = std.sync.Mutex.new(0u64)
         let replies: std.sync.Mutex<Vec<StdinReply>> = std.sync.Mutex.new([])
-        let command = Command { text: "sleep 0.3; printf 'late\\n'", folder: root.clone(), timeout_ms: .None, tty: true }
+        let command = Command { text: "echo ready; until [ -e go ]; do sleep 0.05; done; sleep 0.3; echo late", folder: root.clone(), timeout_ms: .None, tty: true }
         let result = try run_tty_command(
             ws,
             command,
             { => false },
-            { _ => () },
-            { => next_once_request(step) },
+            { text => shown.with { mut last => if text.contains("ready") { last = std.perf.now_ns() } } },
+            { => next_once_ready(root, shown, step) },
             { id, reply => keep_reply(replies, id, reply) },
         )
-        let _ = std.sync.Mutex.into_inner(move step)
+        let _ = (std.sync.Mutex.into_inner(move step), std.sync.Mutex.into_inner(move shown))
         let got = std.sync.Mutex.into_inner(move replies)
         let out = result?
         assert got.len() == 1 && got[0].output.contains("late")
@@ -343,7 +359,8 @@ test "a background child that ignores SIGHUP ends with the main command" {
         defer std.r#test.TempDir.close_quiet(move dir)
         let root = std.r#test.TempDir.path(dir)
         let ws = workspace(root)
-        let command = Command { text: "(trap '' HUP; while true; do printf x >> beat; sleep 0.05; done) & while [ ! -s beat ]; do sleep 0.01; done; exit 0", folder: root.clone(), timeout_ms: .Some(20_000), tty: true }
+        // It waits without starting programs, which is slow on a busy computer and kept the child from its turn.
+        let command = Command { text: "(trap '' HUP; while true; do printf x >> beat; sleep 0.05; done) & until [ -s beat ]; do read -rt 0.1 _; done; exit 0", folder: root.clone(), timeout_ms: .Some(60_000), tty: true }
         let out = run_tty_command(ws, command, { => false }, { _ => () }, { => .None }, { _, _ => () })?
         assert out.1 == 0
         assert beat_stopped("${root}/beat", 800)

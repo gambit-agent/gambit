@@ -1,0 +1,349 @@
+/// Requests to models from before they were recorded, out of what is saved of every conversation: its
+/// transcript, its usage, and those of its agents.
+///
+/// A line of usage is written the moment an answer is complete, and then what the answer said and did, in the
+/// order in which it happened. So what follows a line of usage belongs to it, up to the next one. Where that
+/// does not fit together, it is said instead of guessed. The prompt, the tools and the requests themselves
+/// are saved nowhere.
+namespace gambit.launch
+
+/// Text and thinking are saved at once after the usage. What comes later than this belongs to something else.
+const AT_ONCE_NS: i64 = 5_000_000_000
+
+/// A request as far as it can be told.
+struct Found {
+    entry: Option<gambit.usage.Entry> = .None,
+    /// What it answered, as it was saved.
+    records: Vec<gambit.session.Record> = [],
+    /// How many messages there were before it, and since which summary.
+    before: u64 = 0,
+    epoch: u64 = 0,
+    started: i64 = 0,
+    ended: i64 = 0,
+    tools_end: i64 = 0,
+    step: u64 = 0,
+    is_sure: bool = true,
+    has_said: bool = false,
+}
+
+/// Nanoseconds since 1970, or 0.
+fn moment_of(text: str) -> i64 { if (try std.time.parse_rfc3339(text)) is .Ok(time) { time.ns } else { 0 } }
+
+fn flag(record: gambit.session.Record, pick: gambit.session.Metadata -> Option<bool>) -> bool { if record.metadata is .Some(data) { pick(data) ?? false } else { false } }
+
+fn is_answer(record: gambit.session.Record) -> bool { (record.role == "assistant" || record.role == "tool") && !flag(record, { data => data.toolInScript }) && !flag(record, { data => data.localOutput }) }
+
+/// A message in the form that the page reads. `thought` is how many tokens the thinking in it has.
+fn message_json(message: gambit.providers.Message, thinking: str = "", thought: u64 = 0) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("role", message.role)
+    w.field_str("content", message.content ?? "")
+    if !thinking.is_empty() {
+        w.field_str("reasoning", thinking)
+    }
+    if thought > 0 {
+        w.field_u64("thinking_tokens", thought)
+    }
+    if message.tool_call_id is .Some(id) {
+        w.field_str("tool_call_id", id)
+        // The model got all of it.
+        if (message.content ?? "").ends_with(gambit.session.CUT_NOTE) {
+            w.field_bool("is_cut", true)
+        }
+    }
+    if !message.tool_calls.is_empty() {
+        w.field("tool_calls", message.tool_calls)
+    }
+    if !message.pictures.is_empty() {
+        // The images themselves would only make the page large.
+        w.key("pictures")
+        w.begin_array()
+        for picture in message.pictures {
+            w.begin_object()
+            w.field_str("name", picture.name)
+            w.field_u64("bytes", picture.data.len() / 4 * 3)
+            w.end_object()
+        }
+        w.end_array()
+    }
+    w.end_object()
+    w.finish()
+}
+
+fn thinking_in(records: Vec<gambit.session.Record>) -> str {
+    let parts: Vec<str> = []
+    for record in records {
+        if record.metadata is .Some(data) && data.reasoningText is .Some(text) && !text.trim().is_empty() {
+            parts.push(text.trim().clone())
+        }
+    }
+    std.text.join(parts, "\n\n")
+}
+
+/// Whether what goes back to a provider in its own words has thinking in it, readable or not.
+fn has_thinking(original: gambit.providers.Original) -> bool {
+    let list = std.json.Value.parse(original.items) ?? return false
+    for i in 0..list.len() {
+        let .Some(item) = list.at_view(i) else { continue }
+        let kind = if item.get_view("type") is .Some(name) { (name.as_str() ?? "").clone() } else { "" }
+        if kind.starts_with("reasoning") || kind.contains("thinking") || item.get_view("reasoningContent").is_some() || item.get_view("reasoning_content").is_some() {
+            return true
+        }
+    }
+    false
+}
+
+/// Whether a model got its own thinking back.
+fn keeps_thinking(messages: Vec<gambit.providers.Message>) -> bool { messages.any { message => if message.original is .Some(original) { has_thinking(original) } else { false } } }
+
+/// How many tokens of an answer are not its words and calls, so thinking. Most providers show only a summary
+/// of that or nothing, but count it in the output. What can be seen is estimated at a token for four bytes.
+fn thought_tokens(output: u64, messages: Vec<gambit.providers.Message>) -> u64 {
+    let bytes: u64 = 0
+    for message in messages {
+        if message.role == "assistant" {
+            bytes += (message.content ?? "").len()
+            for call in message.tool_calls {
+                bytes += call.function.name.len() + call.function.arguments.len()
+            }
+        }
+    }
+    output - std.num.min(output, bytes / 4)
+}
+
+/// Whose requests are being looked for.
+struct Who {
+    conversation: str,
+    agent: str = "",
+    role: str = "",
+    title: str = "",
+    starter: str = "",
+}
+
+/// Puts the lines of usage and the records of one conversation or agent together.
+struct Weaver {
+    found: Vec<Found> = [],
+    /// The conversation so far, as the model sees it, and each message as the page has it.
+    messages: Vec<gambit.providers.Message> = [],
+    epoch: u64 = 0,
+    /// The messages of each epoch.
+    shown: Vec<Vec<str>> = [[]],
+    /// The request whose answer is being read.
+    is_open: bool = false,
+    last: i64 = 0,
+    step: u64 = 0,
+    /// Answers of this turn were saved before their usage, as the TypeScript version may have done.
+    is_late: bool = false,
+}
+
+/// What was said and done since becomes part of the conversation.
+fn Weaver.close(mut w: Weaver, mut pages: gambit.trace.Pages) {
+    if !w.is_open {
+        return
+    }
+    w.is_open = false
+    let records = w.found[w.found.len() - 1].records.clone()
+    let made = gambit.session.to_messages(records)
+    let (thinking, thought): (str, u64) = ("", 0)
+    if keeps_thinking(made) {
+        thinking = thinking_in(records)
+        if w.found[w.found.len() - 1].entry is .Some(entry) && w.found[w.found.len() - 1].is_sure {
+            thought = thought_tokens(entry.output, made)
+        }
+    }
+    for i in 0..made.len() {
+        w.shown[w.epoch].push(pages.message(if i == 0 { message_json(made[i], thinking, thought) } else { message_json(made[i]) }))
+    }
+    w.messages.append_move(made)
+}
+
+fn Weaver.open(mut w: Weaver, mut pages: gambit.trace.Pages, move entry: Option<gambit.usage.Entry>, at: i64) {
+    w.close(mut pages)
+    w.step += 1
+    w.found.push(Found { entry, before: w.shown[w.epoch].len(), epoch: w.epoch, started: if w.last > 0 { std.num.min(w.last, at) } else { at }, ended: at, step: w.step, is_sure: !w.is_late })
+    w.is_open = true
+    w.last = at
+}
+
+fn Weaver.count(mut w: Weaver, mut pages: gambit.trace.Pages, entry: gambit.usage.Entry) {
+    let at = moment_of(entry.at ?? "")
+    // Where answers come first, this line is that of the answer just read.
+    if w.is_late && w.is_open && w.found[w.found.len() - 1].entry.is_none() {
+        let own = w.found.len() - 1
+        w.found[own].entry = .Some(entry.clone())
+        w.found[own].is_sure = false
+        w.last = std.num.max(w.last, at)
+        return
+    }
+    w.open(mut pages, .Some(entry.clone()), at)
+}
+
+fn Weaver.take(mut w: Weaver, mut pages: gambit.trace.Pages, record: gambit.session.Record) {
+    let at = moment_of(record.timestamp)
+    if is_answer(record) {
+        let is_tool = record.role == "tool"
+        let is_new = if !w.is_open { true } else {
+            let now = w.found[w.found.len() - 1]
+            // Another text or thought is another answer. So is anything more once the numbers are known, where those come last.
+            (!is_tool && (now.tools_end > 0 || (now.has_said && !record.content.trim().is_empty()))) || (w.is_late && now.entry.is_some())
+        }
+        if is_new {
+            // The first answer of a turn, and no usage yet.
+            w.is_late = w.is_late || (w.step == 0 && !w.is_open)
+            w.open(mut pages, .None, at)
+        }
+        let own = w.found.len() - 1
+        if !is_tool {
+            if w.found[own].entry.is_some() && at - w.found[own].ended > AT_ONCE_NS {
+                w.found[own].is_sure = false
+            }
+            w.found[own].has_said = w.found[own].has_said || !record.content.trim().is_empty()
+        } else {
+            w.found[own].tools_end = std.num.max(at, w.found[own].tools_end)
+        }
+        w.found[own].records.push(record.clone())
+        w.last = std.num.max(w.last, at)
+        return
+    }
+    if record.metadata is .Some(data) && data.keptMessages is .Some(kept) {
+        w.close(mut pages)
+        w.messages = gambit.compaction.restore(w.messages, record.content, kept)
+        w.epoch += 1
+        w.shown.push(w.messages.map { message => pages.message(message_json(message)) })
+        w.last = std.num.max(w.last, at)
+        return
+    }
+    let made = gambit.session.to_messages([record.clone()])
+    if made.is_empty() {
+        return
+    }
+    w.close(mut pages)
+    for message in made {
+        w.shown[w.epoch].push(pages.message(message_json(message)))
+    }
+    w.messages.append_move(made)
+    w.last = std.num.max(w.last, at)
+    if record.role == "user" && !(record.hidden ?? false) {
+        w.step = 0
+        w.is_late = false
+    }
+}
+
+fn span_for(who: Who, what: str, at: u64) -> str { gambit.trace.span_of("${who.conversation} ${who.agent} ${what} ${at}") }
+
+fn counted_end(span: str, entry: Option<gambit.usage.Entry>, at: i64) -> gambit.trace.End {
+    let .Some(one) = entry else { return gambit.trace.End { span: span.clone(), ended: at } }
+    gambit.trace.End { span: span.clone(), ended: at, input: one.input, cached: one.cacheRead, written: one.cacheWrite, output: one.output, cost: one.costUsd, has_price: one.basis != "unknown", host: (one.host ?? "").clone() }
+}
+
+fn model_parts(id: str) -> (str, str) {
+    if id.is_empty() {
+        return ("", "")
+    }
+    let model = gambit.providers.model_name(id)
+    (gambit.providers.definition(model.provider).id, model.name)
+}
+
+/// Writes down the requests of one conversation or agent. `entries` are its own, oldest first.
+fn weave(mut pages: gambit.trace.Pages, who: Who, entries: Vec<gambit.usage.Entry>, records: Vec<gambit.session.Record>, purpose: str) {
+    let w = Weaver {}
+    let next: u64 = 0
+    for record in records {
+        let at = moment_of(record.timestamp)
+        // At the same moment the usage was first.
+        while next < entries.len() && moment_of(entries[next].at ?? "") <= at {
+            w.count(mut pages, entries[next])
+            next += 1
+        }
+        w.take(mut pages, record)
+    }
+    while next < entries.len() {
+        w.count(mut pages, entries[next])
+        next += 1
+    }
+    w.close(mut pages)
+    let last_model = ""
+    for i in 0..w.found.len() {
+        let one = w.found[i]
+        let (span, before): (str, str) = (span_for(who, purpose, i), if i > 0 && w.found[i - 1].epoch == one.epoch && w.found[i - 1].before > 0 { span_for(who, purpose, i - 1) } else { "" })
+        let shared = if before.is_empty() { 0 } else { w.found[i - 1].before }
+        let (provider, model) = model_parts(if one.entry is .Some(entry) { entry.modelId } else { "" })
+        if model.is_empty() {
+            model = last_model.clone()
+        }
+        last_model = model.clone()
+        let end = counted_end(span, one.entry, one.ended)
+        end.reasoning = thinking_in(one.records)
+        let (said, calls): (Vec<str>, Vec<(str, str, str)>) = ([], [])
+        for message in gambit.session.to_messages(one.records) {
+            if message.role == "assistant" {
+                if message.content is .Some(text) && !text.is_empty() {
+                    said.push(text.clone())
+                }
+                for call in message.tool_calls {
+                    calls.push((call.id.clone(), call.function.name.clone(), call.function.arguments.clone()))
+                }
+            }
+        }
+        end.text = std.text.join(said, "\n\n")
+        end.calls = calls
+        pages.add(gambit.trace.Rebuilt {
+            span, before, shared, messages: w.shown[one.epoch].slice(shared, one.before), conversation: who.conversation.clone(), purpose: purpose.clone(), provider, model,
+            agent: who.agent.clone(), role: who.role.clone(), title: who.title.clone(), starter: who.starter.clone(), step: one.step, started: one.started, tools_end: one.tools_end,
+            // Taking a turn back removes what was said, its question too, and leaves the usage.
+            numbers: if one.entry.is_none() { "none" } else if one.is_sure && !one.records.is_empty() { "sure" } else { "unsure" },
+            note: if one.records.is_empty() { "No answer is saved for it. It may belong to a turn that was undone, whose question is gone, too. Or it was stopped, or had nothing to say." } else { "" },
+            end,
+        })
+    }
+}
+
+/// Requests of which only the numbers are saved.
+fn add_numbers(mut pages: gambit.trace.Pages, who: Who, entries: Vec<gambit.usage.Entry>) {
+    for i in 0..entries.len() {
+        let at = moment_of(entries[i].at ?? "")
+        let span = span_for(who, entries[i].source, i)
+        let (provider, model) = model_parts(entries[i].modelId)
+        pages.add(gambit.trace.Rebuilt {
+            span: span.clone(), has_messages: false, conversation: who.conversation.clone(), purpose: entries[i].source.clone(), provider, model, agent: who.agent.clone(), role: who.role.clone(),
+            title: who.title.clone(), starter: who.starter.clone(), started: at, end: counted_end(span, .Some(entries[i].clone()), at),
+        })
+    }
+}
+
+/// What is saved of a conversation, as the page of `gambit trace` takes it. Without a single answer or line
+/// of usage there is nothing to show, and the result is empty.
+pub fn rebuild(data_dir: str, session: str, move hidden: gambit.trace.Hidden) -> gambit.trace.Recorded needs { std.sys.Fs } {
+    let vault = hidden.vault
+    let pages = gambit.trace.Pages.new(move hidden)
+    let entries = gambit.usage.Book { data_dir: data_dir.clone(), session: session.clone() }.entries()
+    let records = gambit.session.saved_records(data_dir, session, vault)
+    let main = Who { conversation: session.clone() }
+    weave(mut pages, main, entries.filter { entry => entry.taskId.is_none() && entry.source == "conversation" }, records, "conversation")
+    add_numbers(mut pages, main, entries.filter { entry => entry.taskId.is_none() && entry.source != "conversation" })
+    // Agents that are kept, and those of which only the usage is left.
+    let known: Set<str> = Set.new()
+    for saved in gambit.agent.saved_tasks(data_dir, session, vault) {
+        let task = saved.task
+        let own = entries.filter { entry => entry.taskId == .Some(task.id.clone()) }
+        let said = gambit.session.agent_records(gambit.agent.task_folder(data_dir, session, task.id), vault)
+        if own.is_empty() && !said.any({ record => is_answer(record) }) {
+            continue
+        }
+        let _ = known.insert(task.id.clone())
+        let who = Who { conversation: session.clone(), agent: task.id.clone(), role: task.role.clone(), title: task.title.clone(), starter: task.started_by.clone() }
+        weave(mut pages, who, own.filter { entry => entry.source == "agent" }, said, "agent")
+        add_numbers(mut pages, who, own.filter { entry => entry.source != "agent" })
+    }
+    let others: Vec<str> = []
+    for entry in entries {
+        if entry.taskId is .Some(id) && known.insert(id.clone()) {
+            others.push(id.clone())
+        }
+    }
+    for id in others {
+        add_numbers(mut pages, Who { conversation: session.clone(), agent: id.clone(), title: "An agent that is not saved" }, entries.filter { entry => entry.taskId == .Some(id.clone()) })
+    }
+    pages.finish()
+}

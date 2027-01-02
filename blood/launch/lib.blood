@@ -14,12 +14,16 @@ pub struct Ready {
     /// The agent the conversation runs as, or empty.
     pub runs_as: str = "",
     pub sidebar: bool,
+    /// How the terminal UI calls a user who looks at something else.
+    pub notifications: gambit.config.Notifications = .Desktop,
     /// Variables of the folder's `.env` that do not count; see `folder_notes`.
     pub left_out: Vec<str> = [],
     /// Whether the user wants language servers.
     pub lsp: bool = false,
     /// Whether to look for a newer release.
     pub update_check: bool = false,
+    /// `GAMBIT_TRACE`, which comes before the setting.
+    pub trace_now: Option<bool> = .None,
     /// `auto`, `kitty`, `sixel` or `blocks`: how images are drawn in the terminal.
     pub image_protocol: Option<str> = .None,
     /// How the last turn left the repository, with the conversation it was in.
@@ -86,6 +90,14 @@ fn places_of_keys(data_dir: str, home: str, root: str, variables: Vec<(str, str)
         }
     }
     out
+}
+
+/// All keys there are for a workspace.
+pub fn vault_for(settings: gambit.config.CliConfig, root: str) -> gambit.secrets.Vault needs { std.sys.Fs, std.sys.Env } {
+    // Those of the configuration can be from a `.env` of another folder than the workspace.
+    let variables = std.sys.Env.vars()
+    variables.append_move(settings.provider_keys.clone())
+    gambit.secrets.Vault.open(variables, places_of_keys(settings.gambit_dir, gambit.paths.home_dir() ?? "", root, settings.provider_keys))
 }
 
 /// What a variable says, or the usual place.
@@ -164,10 +176,7 @@ pub fn prepare_in(folder: str, model: Option<str>, show_reasoning: bool) -> Read
     }
     let judge = gambit.permissions.Judge.new(settings.gambit_dir, root)
     documents.follows_links = judge.store.trusted
-    // Those of the configuration can be from a `.env` of another folder than the workspace.
-    let variables = std.sys.Env.vars()
-    variables.append_move(settings.provider_keys.clone())
-    let vault = gambit.secrets.Vault.open(variables, places_of_keys(settings.gambit_dir, gambit.paths.home_dir() ?? "", root, settings.provider_keys))
+    let vault = vault_for(settings, root)
     let workspace = gambit.tools.Workspace {
         root: root.clone(),
         bash: if found.programs.bash == "bash" { gambit.paths.bash_program() } else { found.programs.bash.clone() },
@@ -211,15 +220,18 @@ pub fn prepare_in(folder: str, model: Option<str>, show_reasoning: bool) -> Read
             judge: .Some(judge.clone()),
             hooks,
             git,
+            traces: settings.trace,
         },
         judge,
         briefing,
         data_dir: settings.gambit_dir.clone(),
         theme: settings.theme.clone(),
         sidebar: settings.sidebar,
+        notifications: settings.notifications,
         left_out: settings.left_out.clone(),
         lsp: settings.lsp,
         update_check: settings.update_check,
+        trace_now: settings.trace_now,
         image_protocol: settings.image_protocol.clone(),
         sandbox_availability: if settings.sandbox.enabled { .Some(availability) } else { .None },
         sandbox_path: std.sys.Env.var("PATH") ?? "",
@@ -302,6 +314,7 @@ pub fn Ready.open_board(ready: Ready, board: gambit.agent.Board, session: gambit
     board.open(session.id)
     board.note_model(ready.agent.model, ready.agent.model_host)
     board.note_keys(ready.agent.keys)
+    board.note_traces(ready.agent.traces)
     // Another conversation knows nothing of what this one was told.
     board.outer.lsp.forget("")
     board.tally.with { mut tally => tally.open(gambit.usage.Book { data_dir: ready.data_dir.clone(), session: session.id.clone() }) }

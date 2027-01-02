@@ -292,3 +292,36 @@ test "a login that could not be saved is hidden all the same" {
         assert keys.access(.Custom)?.vault.hide_latest("sk-FAKE-0123456789abcdef") == "[hidden: custom key]"
     }
 }
+
+test "the secrets of all providers are known, and nothing else" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/d")?
+        std.sys.write_text("/d/config.json", "{\"theme\":\"nord\",\"providers\":{\"zai\":{\"apiKey\":\"zai-made-up\"},\"chatgpt\":{\"accessToken\":\"at-made-up\",\"refreshToken\":\"rt-made-up\",\"expires\":5},\"custom\":{\"baseURL\":\"http://x\",\"apiKey\":\"\"}}}")?
+        let keys = Keys { data_dir: "/d", variables: [("OPENAI_API_KEY", "oa-made-up"), ("OPENROUTER_BASE_URL", "http://y"), ("AWS_SHARED_CREDENTIALS_FILE", "/f"), ("AWS_SECRET_ACCESS_KEY", "aws-made-up"), ("AWS_REGION", "eu-west-1")] }
+        assert keys.secrets() == ["oa-made-up", "aws-made-up", "zai-made-up", "at-made-up", "rt-made-up"]
+    }
+}
+
+test "the addresses of all providers are known" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/g")?
+        std.sys.write_text("/g/config.json", "{\"providers\":{\"custom\":{\"baseURL\":\"https://a.test/k3y\"},\"zai\":{\"apiKey\":\"x\"}}}")?
+        assert Keys { data_dir: "/g", variables: [("LMSTUDIO_BASE_URL", "http://b.test"), ("OLLAMA_HOST", "http://c.test"), ("AWS_ENDPOINT_URL_BEDROCK_RUNTIME", "http://d.test"), ("GAMBIT_MODEL", "m")] }.addresses() == ["http://b.test", "http://c.test", "http://d.test", "https://a.test/k3y"]
+    }
+}
+
+test "the logins of other programs are secrets, too" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/h/.codex")?
+        std.sys.Fs.make_dir_all("/h/.aws")?
+        std.sys.write_text("/h/.codex/auth.json", "{\"OPENAI_API_KEY\":\"codex-made-up-key\",\"tokens\":{\"access_token\":\"codex-made-up-at\",\"refresh_token\":\"codex-made-up-rt\",\"account_id\":\"me\"}}")?
+        std.sys.write_text("/h/.aws/credentials", "[default]\naws_access_key_id = AKIAMADEUP\naws_secret_access_key = aws-made-up-1\n[work]\naws_secret_access_key=aws-made-up-2\naws_session_token = aws-made-up-3\nregion = eu-west-1\n")?
+        let found = Keys { home: "/h" }.secrets()
+        for wanted in ["codex-made-up-key", "codex-made-up-at", "codex-made-up-rt", "AKIAMADEUP", "aws-made-up-1", "aws-made-up-2", "aws-made-up-3"] {
+            assert found.contains(wanted)
+        }
+        // Without a home folder, when a variable says where they are.
+        assert Keys { variables: [("AWS_CONFIG_FILE", "/h/.aws/credentials")] }.secrets().contains("aws-made-up-1")
+        assert !found.contains("me") && !found.contains("eu-west-1") && Keys {}.secrets().is_empty()
+    }
+}
