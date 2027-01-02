@@ -608,6 +608,30 @@ test "a rule about a skill that is a link holds for the real folder" {
     }
 }
 
+test "rules and paths may end in any letter" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/w")?
+        for name in ["ü", "menü", "é", "日本", "😀", "a😀"] {
+            for (pattern, path) in [
+                (name.clone(), "x/${name}"), ("notes/${name}", "notes/${name}"), ("${name}/", "x/${name}/a"), ("${name}*", "x/${name}.md"), ("notes/${name}*", "notes/${name}b"), ("${name}/**", "${name}/a/b"), ("notes/${name}/**", "notes/${name}/a"),
+                ("**/${name}", "x/y/${name}"), ("./${name}", name.clone()), ("../${name}", "/${name}"), ("~/${name}", "/home/u/${name}"), ("~/${name}/**", "/home/u/${name}/a"), ("/w/${name}", name.clone()), ("/w/*${name}", "a${name}"),
+            ] {
+                let call = gambit.tools.CallFacts { tool: "read", paths: [path.clone()] }
+                for action in [Action.Deny, .Ask, .Allow] {
+                    let rules: Vec<Rule> = [Rule { action, text: "Read(${pattern})", source: .Here }]
+                    // What begins with `../` allows nothing.
+                    assert (evaluate(here(), rules, call) == .Some(Ruling { action, rule: "Read(${pattern})" })) == (action != Action.Allow || !pattern.starts_with("../"))
+                    let _ = ReadGuard.new(here(), rules, "read").allows(path, path)
+                }
+                assert evaluate(here(), [Rule { action: .Deny, text: "Read(${pattern})", source: .Here }], gambit.tools.CallFacts { tool: "read", paths: ["other.md"] }).is_none()
+            }
+            for (pattern, command) in [(name.clone(), name.clone()), ("echo ${name}:*", "echo ${name} x"), ("echo *${name}", "echo a${name}"), ("echo ${name} *", "ls && \"echo\" ${name} \"\\${name}\"")] {
+                assert evaluate(here(), [Rule { action: .Deny, text: "Bash(${pattern})", source: .Here }], bash(command)) is .Some(_)
+            }
+        }
+    }
+}
+
 test "a rule holds for a file whose real name has a backslash" {
     // On Windows that is not a letter of a name.
     if std.os.target() is .Windows {
