@@ -23,6 +23,7 @@ const LETTERS: u64 = 4
 pub const IMAGE_TOKENS: u64 = 1_500
 
 const PREFIX: str = "[Context compaction] The following is a summary of the earlier conversation:\n\n"
+const STILL_VALID: str = "still_valid"
 const SUFFIX: str = "\n\n--- End of summary. The recent messages follow verbatim. ---"
 
 /// What a model needs to write the note.
@@ -92,6 +93,15 @@ fn summary_body(message: gambit.providers.Message) -> Option<str> {
     .Some(text[PREFIX.len()..end].trim().clone())
 }
 
+/// The part of a summary that Gambit wrote itself: what holds for the whole conversation. Empty for any other
+/// message.
+pub fn still_valid(message: gambit.providers.Message) -> str {
+    let body = summary_body(message) ?? return ""
+    // The last part.
+    let at = body.rfind("<${STILL_VALID}>\n") ?? return ""
+    read_section(body[at..].clone(), STILL_VALID)
+}
+
 /// What the latest summary says about the state of the work, or empty.
 pub fn last_state(messages: Vec<gambit.providers.Message>) -> str {
     for i in 0..messages.len() {
@@ -108,7 +118,7 @@ pub fn is_summary(message: gambit.providers.Message) -> bool { summary_body(mess
 /// Whether the user wrote a message. Skills and notices of Gambit also arrive in their role.
 pub fn is_request(message: gambit.providers.Message) -> bool {
     let text = message.content ?? ""
-    message.role == "user" && !text.starts_with(PREFIX) && !text.trim_start().starts_with("<skill_content ") && !text.starts_with("[Gambit status notice")
+    message.role == "user" && !text.starts_with(PREFIX) && !text.trim_start().starts_with("<skill_content ") && !text.starts_with("<loaded_tools ") && !text.starts_with("[Gambit status notice")
 }
 
 /// Where the messages that stay start: as many as fit, never beginning with the result of a tool.
@@ -136,8 +146,40 @@ fn keep_from(messages: Vec<gambit.providers.Message>, room: u64) -> u64 {
     start
 }
 
+/// Begins every note of Gambit about what has changed. Behind it come lines with a + or - in front.
+pub const CHANGED: str = "[Gambit status notice, not written by the user]\nSomething is different from what you were told before. What has a + holds from now on, what has a - does not hold any more."
+
+/// Whether `cut_middle` has taken something out of a text.
+pub fn is_cut(text: str) -> bool { whole_part(text).len() < text.len() }
+
+/// The whole lines of a text in front of what was taken out.
+pub fn whole_part(text: str) -> str {
+    let at = text.find("\n[... ") ?? return text.clone()
+    let end = text.find_from(" characters removed ...]\n", at) ?? return text.clone()
+    if text[at + 1..end].contains("\n") { text.clone() } else { text[0..text[0..at].rfind("\n") ?? 0].clone() }
+}
+
+/// As many whole lines of a note about changes as fit. Half a line would say something else, such as that a thing
+/// is gone that was added.
+fn cut_note(text: str, max: u64) -> str {
+    let out = ""
+    let left: u64 = 0
+    for line in text.lines() {
+        if left > 0 || out.len() + line.len() > max {
+            left += 1
+        } else {
+            out.push("${line}\n")
+        }
+    }
+    "${out}[${left} more lines are left out here, which says nothing about them.]"
+}
+
 /// A message cut to about `max` tokens.
 fn shrink(message: gambit.providers.Message, max: u64) -> gambit.providers.Message {
+    if message.role == "user" && text_of(message).starts_with(CHANGED) {
+        let text = text_of(message)
+        return if text.len() <= max * LETTERS { message.clone() } else { gambit.providers.Message { content: .Some(cut_note(text, max * LETTERS)), ..message.clone() } }
+    }
     let half = max * LETTERS / 2
     let calls: Vec<gambit.providers.ToolCall> = []
     for call in message.tool_calls {
@@ -161,7 +203,7 @@ fn shrink(message: gambit.providers.Message, max: u64) -> gambit.providers.Messa
 }
 
 /// The parts of a summary.
-const SECTIONS: [str; 6] = ["summary", "user_requests", "recently_changed_files", "recently_read_files", "active_skills", "session_state"]
+const SECTIONS: [str; 7] = ["summary", "user_requests", "recently_changed_files", "recently_read_files", "active_skills", "session_state", "still_valid"]
 
 /// One part. What a model or a file says must not pass for another part, such as for requests of the user.
 fn section(name: str, content: str) -> str {
@@ -207,10 +249,10 @@ pub fn state_room(limit: u64) -> u64 { std.num.min(limit * STATE_SHARE / 100 * L
 
 /// Makes a conversation fit into `limit` tokens, or shorter when `now` says the user wants that
 /// before it is full. `write_note` asks a model for the note; without one, a plainer one is put
-/// together. `state` tells what lives outside the messages, such as the plan. `.None` when there is nothing to
-/// remove.
-pub fn compact(messages: Vec<gambit.providers.Message>, limit: u64, now: bool, focus: str, state: str, write_note: |NoteRequest| -> Option<str>) -> Option<Compacted> {
-    compact_for(messages, limit, now, focus, state, { => .Some(Reader {}) }, { request => write_note(request) })
+/// together. `state` tells what lives outside the messages, such as the plan, and `loaded` is what the model
+/// was given for the whole conversation, such as tools; it is not cut. `.None` when there is nothing to remove.
+pub fn compact(messages: Vec<gambit.providers.Message>, limit: u64, now: bool, focus: str, state: str, loaded: str, write_note: |NoteRequest| -> Option<str>) -> Option<Compacted> {
+    compact_for(messages, limit, now, focus, state, loaded, { => .Some(Reader {}) }, { request => write_note(request) })
 }
 
 /// Who writes a note: how many tokens it takes in, when that is more than the limit, and what it is to keep besides
@@ -228,6 +270,7 @@ pub fn compact_for(
     now: bool,
     focus: str,
     state: str,
+    loaded: str,
     find_reader: || -> Option<Reader>,
     write_note: |NoteRequest| -> Option<str>,
 ) -> Option<Compacted> {
@@ -298,6 +341,8 @@ pub fn compact_for(
         section("recently_read_files", collect_files(read_section(before, "recently_read_files"), older, { call => read_files(call) }, changed)),
         section("active_skills", collect_skills(read_section(before, "active_skills"), older, room * SKILLS_SHARE / 100 * LETTERS)),
         section("session_state", cut_middle(state, state_room(room))),
+        // Last, behind what a model or a file says: those could hold the same words.
+        section(STILL_VALID, loaded),
     ]
     let summary = "${PREFIX}${std.text.join(parts.filter { part => !part.is_empty() }, "\n\n")}${SUFFIX}"
     let out: Vec<gambit.providers.Message> = [gambit.providers.user_message(summary.clone())]
