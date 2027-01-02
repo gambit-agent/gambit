@@ -1,0 +1,69 @@
+/// What the model is told of the permission mode, and with a refusal. Gambit decides about every call
+/// itself. The model is told what it cannot know, and when it matters.
+namespace gambit.agent
+
+/// A mode as the model reads it.
+pub fn mode_name(mode: gambit.permissions.Mode) -> str {
+    match mode {
+        .Normal => "Normal",
+        .Plan => "Plan",
+        .AcceptEdits => "Accept edits",
+        .AutoAccept => "Auto",
+    }
+}
+
+/// Modes by their names in Claude Code, which hooks look for.
+pub fn hook_mode(mode: gambit.permissions.Mode) -> str {
+    match mode {
+        .Normal => "default",
+        .Plan => "plan",
+        .AcceptEdits => "acceptEdits",
+        .AutoAccept => "bypassPermissions",
+    }
+}
+
+/// What a mode means. Beside the mode in every message and not in the instructions, where a change of it
+/// would cost everything that is cached.
+pub fn mode_meaning(mode: gambit.permissions.Mode) -> str {
+    match mode {
+        .Normal => "edits, commands and delegation ask the user",
+        .Plan => "read-only research, plus writing the plan file",
+        .AcceptEdits => "file edits and read-only commands run, anything else asks the user",
+        .AutoAccept => gambit.prompt.UNREVIEWED.clone(),
+    }
+}
+
+/// The mode as it is at this moment, by its name for hooks. In a run without a user nobody changes it, and
+/// nobody keeps the board up to date.
+fn mode_now(cfg: AgentConfig, board: Option<Board>) -> str {
+    let .Some(shared) = board else { return cfg.hooks.mode.clone() }
+    if cfg.unattended.is_some() { cfg.hooks.mode.clone() } else { hook_mode(shared.state.with { mut state => state.mode }) }
+}
+
+/// Tells a run that the user has changed the mode while it works. `told` is the one it knows of.
+fn hear_mode(cfg: AgentConfig, board: Option<Board>, mut told: str) -> Option<str> {
+    if cfg.start is .Full || cfg.side || mode_now(cfg, board) == told {
+        return .None
+    }
+    told = mode_now(cfg, board)
+    for mode in [gambit.permissions.Mode.Normal, gambit.permissions.Mode.Plan, gambit.permissions.Mode.AcceptEdits, gambit.permissions.Mode.AutoAccept] {
+        if hook_mode(mode) == told {
+            return .Some("${NOTICE}The permission mode is now ${mode_name(mode)}: ${mode_meaning(mode)}.")
+        }
+    }
+    .None
+}
+
+const NO_WAY_AROUND: str = "Do not retry it or reach the same result another way: adjust your approach, or explain what you need."
+const RULES_ARE_THEIRS: str = "Only the user changes the mode and the rules: suggest `/permissions`, and do not edit their files."
+
+/// A refusal as the model reads it: why, and what follows from it.
+fn refusal_text(cfg: AgentConfig, reason: str) -> str {
+    // Whoever stopped the turn refused nothing, and a side conversation can do nothing about it. The sandbox
+    // says itself how a command can still run.
+    if cfg.start is .Full || cfg.side || reason == CANCELLED_RESULT || reason.contains("unsandboxed: true") {
+        return reason.clone()
+    }
+    // On a line of its own: the user sees the first.
+    "${reason.trim_end()}\n${NO_WAY_AROUND} ${RULES_ARE_THEIRS}"
+}

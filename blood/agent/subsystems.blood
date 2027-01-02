@@ -18,6 +18,7 @@ struct Subsystem {
     tools: str,
     /// What the descriptions of its tools do not say.
     guide: str = "",
+    words: str = "",
 }
 
 /// How a swarm is led. Kept in the conversation, so it still holds when the reports of the agents arrive
@@ -68,6 +69,7 @@ In Plan mode, only look around and write the plan file: what to change and where
 """
 
 const SKILLS_GUIDE: str = """
+Asked what you can do, answer in a few lines from your tools and what `findTools` names, and offer to say more. Load `gambit` only for how something works.
 Read the other files of a skill only when you need them, by the full path shown. A skill with `allowed-tools` limits you to those tools until the turn ends.
 """
 
@@ -75,26 +77,30 @@ const SERVERS_GUIDE: str = """
 For a server that was added a moment ago, use `list-mcp-tools` and `call-mcp-tool`. From the next message on, its tools are there by their own names.
 """
 
-const SUBSYSTEMS: [(str, str, str, str); 11] = [
-    ("agents", "others that work for you, one or many at once", "spawnAgent runAgents runForEach sendMessage listTasks getTaskStatus", AGENTS_GUIDE),
-    ("teams", "agents that share tasks and write to each other", "startTeam teamTasks messageTeam", TEAMS_GUIDE),
-    ("workflows", "a script that has many agents work", "workflow", WORKFLOWS_GUIDE),
-    ("loops", "a prompt later, or again and again", "schedule", LOOPS_GUIDE),
-    ("scripts", "many tool calls in one Lua script that returns only what matters", "runScript", ""),
-    ("memory", "remember or forget something for later conversations", "writeMemory deleteMemory", gambit.memory.POLICY),
-    ("skills", "how Gambit works, and changes of its setup", "activateSkill", SKILLS_GUIDE),
-    ("plan", "have a plan approved before you change anything", "enterPlanMode exitPlanMode", PLAN_GUIDE),
-    ("mcp", "add, list and manage MCP servers", "list-mcp-servers add-mcp-server remove-mcp-server toggle-mcp-server list-mcp-tools call-mcp-tool list-mcp-resources list-mcp-resource-templates read-mcp-resource list-mcp-prompts get-mcp-prompt", SERVERS_GUIDE),
-    ("terminal", "type into a command that runs in the background", "writeStdin", ""),
-    ("patches", "apply a diff to files", "patchFile", ""),
+/// Each with the words that lead to it, besides its name and those of its tools. People do not say `schedule`.
+const SUBSYSTEMS: [(str, str, str, str, str); 11] = [
+    ("agents", "others that work for you, one or many at once", "spawnAgent runAgents runForEach sendMessage listTasks getTaskStatus", AGENTS_GUIDE,
+        "agent subagent subagents parallel delegate delegation explorer reviewer worker workers"),
+    ("teams", "agents that share tasks and write to each other", "startTeam teamTasks messageTeam", TEAMS_GUIDE, "team teammates"),
+    ("workflows", "a script that has many agents work", "workflow", WORKFLOWS_GUIDE, "workflow pipeline orchestrate"),
+    ("loops", "reminders, and a prompt at a time or every few minutes", "schedule", LOOPS_GUIDE,
+        "loop schedule scheduled remind reminder reminders timer timers alarm cron repeat hour hours hourly daily minutes later"),
+    ("scripts", "many tool calls in one Lua script that returns only what matters", "runScript", "", "script lua"),
+    ("memory", "remember or forget something for later conversations", "writeMemory deleteMemory", gambit.memory.POLICY, "memories remember forget"),
+    ("skills", "how Gambit works, and changes of its setup: hooks for what has to happen every time, permissions, own commands, models", "activateSkill", SKILLS_GUIDE,
+        "skill gambit hook hooks setting settings config configuration setup theme themes permission permissions model models keys help"),
+    ("plan", "have a plan approved before you change anything", "enterPlanMode exitPlanMode", PLAN_GUIDE, "plans planning"),
+    ("mcp", "add, list and manage MCP servers", "list-mcp-servers add-mcp-server remove-mcp-server toggle-mcp-server list-mcp-tools call-mcp-tool list-mcp-resources list-mcp-resource-templates read-mcp-resource list-mcp-prompts get-mcp-prompt", SERVERS_GUIDE, "server servers"),
+    ("terminal", "type into a command that runs in the background", "writeStdin", "", "tty stdin interactive"),
+    ("patches", "apply a diff to files", "patchFile", "", "patch diff"),
 ]
 
 fn has_word(words: str, word: str) -> bool { words.split(" ").any { one => one == word } }
 
 fn subsystems() -> Vec<Subsystem> {
     let out: Vec<Subsystem> = []
-    for (name, about, tools, guide) in SUBSYSTEMS {
-        out.push(Subsystem { name: name.clone(), about: about.clone(), tools: tools.clone(), guide: guide.trim().clone() })
+    for (name, about, tools, guide, words) in SUBSYSTEMS {
+        out.push(Subsystem { name: name.clone(), about: about.clone(), tools: tools.clone(), guide: guide.trim().clone(), words: words.clone() })
     }
     out
 }
@@ -115,9 +121,9 @@ fn front_guides(tools: Vec<gambit.providers.ToolDef>, waiting: Vec<gambit.provid
 }
 
 fn subsystem_of(tool: str) -> Option<Subsystem> {
-    for (name, about, tools, guide) in SUBSYSTEMS {
-        if has_word(tools, tool) {
-            return .Some(Subsystem { name: name.clone(), about: about.clone(), tools: tools.clone(), guide: guide.trim().clone() })
+    for one in subsystems() {
+        if has_word(one.tools, tool) {
+            return .Some(one.clone())
         }
     }
     .None
@@ -138,7 +144,7 @@ fn hold_back(cfg: AgentConfig, tools: Vec<gambit.providers.ToolDef>) -> (Vec<gam
         let is_usual = cfg.named.contains(name) || (name == "spawnAgent" && cfg.start is .WithAgent) || (name == "activateSkill" && has_own_skills(tool.function.description))
         let can_wait = if subsystem_of(name) is .Some(one) { there.contains(one.name) } else { false }
         if (can_wait && !is_usual) || (has_many && !server_prefix(name).is_empty()) {
-            waiting.push(tool.clone())
+            waiting.push(said_once(tool))
         } else {
             direct.push(said_once(tool))
         }
@@ -149,6 +155,10 @@ fn hold_back(cfg: AgentConfig, tools: Vec<gambit.providers.ToolDef>) -> (Vec<gam
 /// Those that wait. Never by half, except for `spawnAgent`, which can be sent in full alone.
 fn held_in(waiting: Vec<gambit.providers.ToolDef>) -> Vec<Subsystem> { subsystems().filter { one => waiting.any { tool => has_word(one.tools, tool.function.name) } } }
 
+/// Letters that the list of skills may take, and the least for one description.
+const MAX_CATALOG: u64 = 2_000
+const MIN_DESCRIPTION: u64 = 100
+
 const ASK: str = "Ask the user 1 to 4 questions with choices, when you cannot go on without a decision that is theirs. Not for what you can look up, or where one answer is usual: take that and say so. Each question must make sense alone, because the user may not have read what you wrote before: name what you found and what it is about. Put the choice you recommend first, with \"(Recommended)\" at its end. The user can always write an answer of their own, and add notes to a choice, which you find in annotations. Use `preview` only for something to compare by eye, such as a layout or code, and only without multiSelect."
 
 /// A tool with what the full instructions say about it besides its description.
@@ -157,6 +167,8 @@ fn said_once(tool: gambit.providers.ToolDef) -> gambit.providers.ToolDef {
     let better = match tool.function.name {
         "askUserQuestion" => ASK.clone(),
         "webSearch" => "${text} Put versions and exact error messages in the query, never secrets or private code.",
+        // When to use it stands in the guide.
+        "enterPlanMode" => "Begin Plan mode: research the task, write a plan to the plan file, and have the user approve it with exitPlanMode before you change code.",
         "updateTodos" => "${text} The user always sees the current list, so do not repeat it in your answers.",
         _ => return tool.clone(),
     }
@@ -181,19 +193,35 @@ fn load_defs(waiting: Vec<gambit.providers.ToolDef>) -> Vec<gambit.providers.Too
 
 fn can_swarm(waiting: Vec<gambit.providers.ToolDef>) -> bool { waiting.any { tool => tool.function.name == "startTeam" } }
 
-/// The subsystem someone means: `team`, `Teams` and `startTeam` are all the same. Tools for MCP servers are
-/// many and have little to do with each other, so one of them alone is no reason for all.
-fn meant(waiting: Vec<gambit.providers.ToolDef>, name: str) -> Option<str> {
+/// The subsystem called `name`, also in the singular.
+fn subsystem_called(waiting: Vec<gambit.providers.ToolDef>, name: str) -> Option<str> {
     let word = std.text.lower(name.trim())
     if (word == SWARM || word == "swarms") && can_swarm(waiting) {
         return .Some(SWARM.clone())
     }
     for one in held_in(waiting) {
-        if one.name == word || one.name == "${word}s" || one.name == "${word}es" || (one.name != "mcp" && one.tools.split(" ").any { tool => std.text.lower(tool) == word }) {
+        if one.name == word || one.name == "${word}s" || one.name == "${word}es" {
             return .Some(one.name.clone())
         }
     }
     .None
+}
+
+/// The subsystems that the words of a text lead to, each once.
+fn meant_by(waiting: Vec<gambit.providers.ToolDef>, text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for word in words_in(text) {
+        let found = subsystem_called(waiting, word)
+        for one in held_in(waiting) {
+            if found.is_none() && has_word(one.words, word) {
+                found = .Some(one.name.clone())
+            }
+        }
+        if found is .Some(name) && !out.contains(name) {
+            out.push(name.clone())
+        }
+    }
+    out
 }
 
 /// Everything about these subsystems that is not loaded anyway. `names` are those of `meant`.
@@ -201,7 +229,7 @@ pub fn load_text(waiting: Vec<gambit.providers.ToolDef>, names: Vec<str>) -> str
     let wanted = names.clone()
     let parts: Vec<str> = []
     if wanted.contains(SWARM) {
-        parts.push("${LOADED}${SWARM}\">\n${LEAD_A_SWARM.trim()}\n</loaded_tools>")
+        parts.push("${LOADED}${SWARM}\">\n${LEAD_A_SWARM.trim()}${LOADED_END}")
         for needed in ["agents", "teams"] {
             if !wanted.contains(needed) {
                 wanted.push(needed.clone())
@@ -211,69 +239,132 @@ pub fn load_text(waiting: Vec<gambit.providers.ToolDef>, names: Vec<str>) -> str
     for one in held_in(waiting) {
         if wanted.contains(one.name) {
             let defs: Vec<str> = waiting.filter({ tool => has_word(one.tools, tool.function.name) }).map { tool => std.json.encode(tool.function) }
-            parts.push("${LOADED}${one.name}\">\n${if one.guide.is_empty() { "" } else { "${one.guide}\n\n" }}${std.text.join(defs, "\n")}\n</loaded_tools>")
+            parts.push("${LOADED}${one.name}\">\n${if one.guide.is_empty() { "" } else { "${one.guide}\n\n" }}${std.text.join(defs, "\n")}${LOADED_END}")
         }
     }
     std.text.join(parts, "\n")
 }
 
-/// Which subsystems were loaded in this conversation, also before it was summarized.
-fn loaded_in(messages: Vec<gambit.providers.Message>) -> Vec<str> {
-    let out: Vec<str> = []
+const LOADED_END: str = "\n</loaded_tools>"
+
+/// A single tool, such as one of a server. It cannot look like something else that was loaded.
+fn load_single(tool: gambit.providers.ToolDef) -> str { "${LOADED}${tool.function.name}\">\n${std.json.encode(tool.function).replace("loaded_tools", "loaded-tools")}${LOADED_END}" }
+
+/// What was loaded in this conversation, by name and as it was last read, also before a summary. Only what
+/// Gambit wrote counts: what comes with a prompt, an answer of `findTools`, and its part of a summary.
+fn loaded_in(messages: Vec<gambit.providers.Message>) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let searches: Vec<str> = []
     for message in messages {
-        let text = message.content ?? ""
-        if message.role == "assistant" || !text.contains(LOADED) {
-            continue
-        }
-        let names: Vec<str> = subsystems().map { one => one.name.clone() }
-        names.push(SWARM.clone())
-        for name in names {
-            if !out.contains(name) && text.contains("${LOADED}${name}\">") {
-                out.push(name.clone())
+        for call in message.tool_calls {
+            if call.function.name == FIND_TOOLS {
+                searches.push(call.id.clone())
             }
+        }
+        let text = message.content ?? ""
+        let own = if message.role == "tool" {
+            if searches.contains(message.tool_call_id ?? "") { text.clone() } else { "" }
+        } else if message.role != "user" {
+            ""
+        } else if text.starts_with(LOADED) {
+            text.clone()
+        } else {
+            gambit.compaction.still_valid(message)
+        }
+        let rest = own
+        loop {
+            let at = rest.find(LOADED) ?? break
+            let end = rest.find_from(LOADED_END, at) ?? break
+            let block = rest[at..end + LOADED_END.len()].clone()
+            let name = block[LOADED.len()..block.find("\">") ?? LOADED.len()].clone()
+            out.retain { one => one.0 != name }
+            out.push((name, block))
+            rest = rest[end + LOADED_END.len()..].clone()
         }
     }
     out
 }
 
-/// What `findTools` answers: whole subsystems by their names, those of their tools or by words, and single
-/// tools of servers.
+/// What `findTools` answers: whole subsystems by their names, those of their tools or everyday words, and
+/// single tools of servers. What servers have is always looked through as well, and named when it is not shown.
 fn load_tools(waiting: Vec<gambit.providers.ToolDef>, args: FindToolsArgs) -> str {
-    let (loads, singles): (Vec<str>, Vec<str>) = ([], [])
+    let of_servers = waiting.filter { tool => subsystem_of(tool.function.name).is_none() }
+    let loads: Vec<str> = []
+    let singles: Vec<gambit.providers.ToolDef> = []
+    let notes: Vec<str> = []
     for name in args.names ?? [] {
-        if meant(waiting, name) is .Some(found) {
-            if !loads.contains(found) {
-                loads.push(found)
+        let wanted: Vec<str> = if subsystem_called(waiting, name) is .Some(found) { [found] } else if resolve_tool(waiting, name) is .Some(tool) {
+            // Those for servers are many and have little to do with each other.
+            let of = subsystem_of(tool.function.name)
+            if of is .Some(one) && one.name != "mcp" { [one.name.clone()] } else {
+                singles.push(tool)
+                []
             }
         } else {
-            singles.push(name.clone())
+            let found = meant_by(waiting, name)
+            if found.is_empty() {
+                notes.push("There is no tool \"${name}\".")
+            }
+            found
         }
+        loads.append_move(wanted)
     }
     let query = (args.query ?? "").trim().clone()
-    let rest: Option<str> = .None
+    let matches = if query.is_empty() { [] } else { search_tools(of_servers, query) }
     if !query.is_empty() {
-        let named: Vec<str> = []
-        for word in words_in(query) {
-            if meant(waiting, word) is .Some(found) && !loads.contains(found) {
-                named.push(found)
+        let named = meant_by(waiting, query)
+        // Who names a server means its tools, whatever else the words could say.
+        let words = words_in(query)
+        let is_server = of_servers.any { tool => words_in(server_prefix(tool.function.name)).any { word => word != "mcp" && words.contains(word) } }
+        if !is_server {
+            loads.append_move(named.clone())
+        } else if !named.is_empty() {
+            notes.push("There is also, by these names: ${std.text.join(named, ", ")}.")
+        }
+        if matches.is_empty() && named.is_empty() {
+            notes.push("Nothing matches \"${query}\".")
+        }
+        if is_server || named.is_empty() {
+            for i in 0..std.num.min(matches.len(), MAX_FOUND) {
+                singles.push(matches[i].clone())
             }
         }
-        let best = search_tools(waiting, query)
-        // Only the best match is reason enough to load a whole subsystem.
-        if named.is_empty() && loads.is_empty() && !best.is_empty() && meant(waiting, best[0].function.name) is .Some(found) {
-            named.push(found)
+    }
+    let unique: Vec<str> = []
+    for name in loads {
+        if !unique.contains(name) {
+            unique.push(name.clone())
         }
-        if named.is_empty() {
-            rest = .Some(query)
-        }
-        loads.append_move(named)
     }
     let out: Vec<str> = []
-    if !loads.is_empty() {
-        out.push("${load_text(waiting, loads)}\nCall these tools with ${USE_TOOL}.")
+    if !unique.is_empty() {
+        out.push(load_text(waiting, unique))
     }
-    if !singles.is_empty() || rest.is_some() || loads.is_empty() {
-        out.push(find_tools(waiting, FindToolsArgs { names: .Some(singles), query: rest }))
+    let size: u64 = 0
+    let left: Vec<gambit.providers.ToolDef> = []
+    for tool in singles {
+        let text = load_single(tool)
+        size += text.len()
+        if size > MAX_FOUND_CHARS && !out.is_empty() {
+            left.push(tool.clone())
+        } else if !out.contains(text) {
+            out.push(text)
+        }
     }
-    std.text.join(out, "\n\n")
+    let loaded = !out.is_empty()
+    for tool in matches {
+        if left.len() < MAX_SUGGESTED && !singles.any({ one => one.function.name == tool.function.name }) {
+            left.push(tool.clone())
+        }
+    }
+    let answer = if loaded { "${std.text.join(out, "\n")}\nCall these tools with ${USE_TOOL}." } else { "" }
+    if !left.is_empty() {
+        notes.push("Also matching, by these names: ${names_of(left)}")
+    }
+    if !loaded {
+        let there: Vec<str> = held_in(waiting).map { one => "${one.name} (${one.about})" }
+        notes.push("There are: ${std.text.join(there, ", ")}.${if of_servers.is_empty() { "" } else { " And single tools:\n${list_names(of_servers)}" }}")
+    }
+    let parts: Vec<str> = [answer, std.text.join(notes, "\n")]
+    std.text.join(parts.filter { part => !part.is_empty() }, "\n\n")
 }

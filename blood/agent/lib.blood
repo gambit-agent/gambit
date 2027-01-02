@@ -442,7 +442,7 @@ fn clear_call(cfg: AgentConfig, board: Option<Board>, active: Vec<gambit.tools.A
         advice.reason = advice.leaves.clone()
     }
     if Frontend.authorize(call, bounds, advice) is .Deny(reason) {
-        return .Err((plain_result(reason, false), .Failed))
+        return .Err((plain_result(refusal_text(cfg, reason), false), .Failed))
     }
     // The user may have stopped the turn instead of answering.
     if Frontend.stopped() {
@@ -779,6 +779,9 @@ pub fn offered_tools(cfg: AgentConfig, outside: Vec<gambit.providers.ToolDef>, w
         tools.retain { tool => tool.function.name != "viewImage" }
     }
     let is_full = cfg.start is .Full
+    if !is_full && tools.find_index({ tool => tool.function.name == "activateSkill" }) is .Some(at) {
+        tools[at].function.description = gambit.skills.short_catalog_on(cfg.workspace.shelves, MAX_CATALOG, MIN_DESCRIPTION)
+    }
     let (direct, waiting) = if is_full { split_tools(tools, cfg.direct_tools) } else { hold_back(cfg, tools) }
     if !waiting.is_empty() {
         direct.append_move(if is_full { demand_defs(waiting) } else { load_defs(waiting) })
@@ -787,13 +790,15 @@ pub fn offered_tools(cfg: AgentConfig, outside: Vec<gambit.providers.ToolDef>, w
 }
 
 /// What is sent of the system prompt `text` to someone with `tools`, and `waiting` that are only named. It is
-/// the same for every step, or the provider would cache nothing.
-pub fn sent_prompt(cfg: AgentConfig, text: str, tools: Vec<gambit.providers.ToolDef>, waiting: Vec<gambit.providers.ToolDef>) -> str {
+/// the same for every step, or the provider would cache nothing. `unreviewed` says that everything runs
+/// without asking.
+pub fn sent_prompt(cfg: AgentConfig, text: str, tools: Vec<gambit.providers.ToolDef>, waiting: Vec<gambit.providers.ToolDef>, unreviewed: bool = false) -> str {
     let names: Vec<str> = tools.map { tool => tool.function.name.clone() }
     if !(cfg.start is .Full) {
         return gambit.prompt.write_lean(text, gambit.prompt.Facts {
             tools: names, is_agent: !cfg.me.is_empty() && !cfg.side, alone: cfg.unattended.clone(), has_sandbox: cfg.workspace.sandbox.is_some(),
             has_hooks: !cfg.hooks.list.is_empty() || !cfg.hooks.plugins.is_empty(), guides: front_guides(tools, waiting),
+            unreviewed,
             can_remember: find_tool(waiting, "writeMemory").is_some(),
         })
     }
@@ -943,6 +948,7 @@ pub fn run_prompt(
     let tools_have_view = tools.any { tool => tool.function.name == "viewImage" }
     let view_tool: Option<gambit.providers.ToolDef> = .None
     let view_checked = false
+    let told_mode = mode_now(cfg, board)
     while !Frontend.stopped() {
         if steps - first_step >= cfg.max_steps {
             cut_off = true
@@ -962,6 +968,9 @@ pub fn run_prompt(
         }
         steps += 1
         let has_mail = read_mail(cfg, board, mut messages)
+        if hear_mode(cfg, board, mut told_mode) is .Some(text) {
+            messages.push(hear_hook(text))
+        }
         // The model has answered, and is only asked whether it needs work it would lose. Something new
         // to read makes it a step like any other.
         let is_aside = is_told && !has_mail
