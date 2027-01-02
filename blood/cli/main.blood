@@ -33,6 +33,23 @@ fn pause_before(tries: u64) -> u64 {
     minutes
 }
 
+/// Looks up the model's window for `/context`, which shows it. A turn does so itself, when it needs it.
+fn learn_window(mut agent: gambit.agent.AgentConfig, typed: str) needs {
+    crypto.Crypto,
+    http.Tls,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    http.HostLookup,
+    std.sys.Fs,
+} {
+    if typed == "/context" && agent.window == 0 {
+        agent.window = agent.keys.window(agent.model)
+        // What the user set is in there already, as far as the model can take it.
+        agent.window_most = agent.window
+    }
+}
+
 /// Goes on with what has arrived, and adds up what both turns came to.
 fn go_on(ready: gambit.launch.Ready, board: gambit.agent.Board, outcome: gambit.agent.RunOutcome) -> gambit.agent.RunOutcome needs {
     gambit.agent.Frontend,
@@ -89,7 +106,7 @@ fn run_turns(
         }
         if focus is .Some(text) {
             let done = gambit.agent.compact_now(ready.agent, .Some(board), history, text)
-            return answered(settings.format, if done.done { "Compacted the conversation." } else { gambit.launch.not_compacted(done) }, true, done.usage)
+            return answered(settings.format, if done.done { "Compacted the conversation." } else { gambit.launch.not_compacted(done) }, done.trouble.is_none(), done.usage)
         }
         let outcome = gambit.agent.run_turn(ready.agent, board, history, prompt.clone(), review)
         let told = false
@@ -202,6 +219,7 @@ fn run_with_agents(
     let lsp = gambit.lsp.Hub { state: lsp_state, queue: lsp_calls, changed: lsp_changed }
     let outer = gambit.agent.Outer { mcp, lsp }
     let outcome = scope {
+        let seeker = fork { ready.agent.workspace.vault.search() }
         let keeper = fork { gambit.agent.keep_servers(links, calls, linked, variables, ready.agent.hooks) }
         let linguist = fork { gambit.lsp.keep_servers(lsp_state, lsp_calls, lsp_changed) }
         let dispatcher = fork { gambit.agent.dispatch(state, queue, changed, trees, tally, news, asks, outer) }
@@ -224,11 +242,19 @@ fn run_with_agents(
         board.outer.lsp.close()
         std.sync.Channel.close(lsp_calls)
         std.tasks.Task.join_ok(move clerk)
+        std.tasks.Task.cancel(move seeker)
         std.tasks.Task.join_ok(move keeper)
         std.tasks.Task.join_ok(move linguist)
         std.sync.Channel.close(news)
         std.tasks.Task.join_ok(move printer)
         outcome
+    }
+    let (traced, problem) = gambit.agent.Board { state, queue, changed, trees, tally, news, asks, outer }.traced()
+    if !problem.is_empty() {
+        std.sys.Stdio.eprintln("\nWarning: ${problem}")
+    }
+    if traced > 0 {
+        std.sys.Stdio.eprintln("\n${traced} ${if traced == 1 { "request was" } else { "requests were" }} recorded. To see them: gambit trace ${session.id}")
     }
     let _ = std.sync.Mutex.into_inner(move state)
     let _ = std.sync.Mutex.into_inner(move review_state)
@@ -245,7 +271,7 @@ fn run_with_agents(
 }
 
 /// Runs the prompt. Failures come back as the message to print.
-fn execute(options: Options, gone_ns: u64) -> u8 needs {
+fn execute(options: Options, args: Vec<str>, gone_ns: u64) -> u8 needs {
     crypto.Crypto,
     http.Client,
     gambit.agent.Archive,
@@ -265,7 +291,8 @@ fn execute(options: Options, gone_ns: u64) -> u8 needs {
     std.sys.ProcSys,
 } fails { BadOption, gambit.launch.LaunchError, gambit.session.SessionError, gambit.memory.MemoryError, gambit.tools.ToolError, gambit.launch.HeldBack } {
     let format = options.format()?
-    let prompt = options.text()?
+    let start = options.start()?
+    let prompt = options.text(args)?
     let ready = gambit.launch.prepare(options.model, options.verbose)?
     if options.trust {
         ready.trust()
@@ -283,6 +310,9 @@ fn execute(options: Options, gone_ns: u64) -> u8 needs {
     apply_prompt_options(options, mut ready.briefing)?
     if options.mcp_config is .Some(path) {
         ready.agent.mcp_file = gambit.paths.resolve(gambit.paths.working_dir(), path)
+        ready.agent.workspace.vault.watch(gambit.secrets.Place { path: ready.agent.mcp_file.clone(), kind: .Json })
+        // Its servers can have keys in it, as those in the usual file.
+        ready.agent.workspace.key_files.push(ready.agent.mcp_file.clone())
     }
     options.limit(mut ready.agent, std.perf.now_ns(), gone_ns)?
     options.leave_tools(mut ready.agent)
@@ -307,13 +337,17 @@ fn execute(options: Options, gone_ns: u64) -> u8 needs {
         data_dir: ready.data_dir.clone(),
         max_cost: ready.agent.max_cost,
     }
-    let (session, records) = gambit.launch.open_session(ready, options.start())?
+    let (session, records) = gambit.launch.open_session(ready, start)?
     ready.brief(session, settings.mode)
+    // Only now there is one, and Plan mode lets it be written.
+    settings.workspace.plan = ready.agent.workspace.plan.clone()
     ready.agent.ends_with_turn = true
+    ready.agent.unattended = .Some(settings.audience())
     settings.count_from_here(session.id)
     ready.agent.spent_before = settings.spent_before
     if format is .Stream {
-        print_line(InitEvent {
+        ready.agent.workspace.vault.look()
+        print_line(settings.workspace.vault, InitEvent {
             session_id: session.id.clone(),
             model: ready.agent.model.clone(),
             cwd: ready.agent.workspace.root.clone(),
@@ -321,15 +355,16 @@ fn execute(options: Options, gone_ns: u64) -> u8 needs {
             agent: if ready.runs_as.is_empty() { .None } else { .Some(ready.runs_as.clone()) },
             tools: ready.agent.tools.clone(),
         })
-        print_line(UserEvent { session_id: session.id.clone(), message: UserText { content: prompt.clone() } })
+        print_line(settings.workspace.vault, UserEvent { session_id: session.id.clone(), message: UserText { content: prompt.clone() } })
     }
     let started = std.sys.Clock.now()
     let typed = undo_path(prompt.trim())
+    learn_window(mut ready.agent, typed)
     let input = gambit.launch.rename_nothing(typed, records) ?? provide { gambit.hooks.Asker.Nobody } { gambit.launch.read_typed(ready, mut session, typed, settings.mode, .None, .None, records)? }
     // The prompt may have been a goal.
     ready.brief(session, settings.mode)
     let outcome = match input {
-        .Answered { text, ok } => answered(format, text, ok, gambit.providers.Usage {}),
+        .Answered { text, ok } => answered(format, ready.agent.workspace.vault.hide(text.clone()), ok, gambit.providers.Usage {}),
         .Compact(focus) => {
             if ready.missing() is .Some(why) {
                 fail gambit.launch.LaunchError { message: why.clone() }
@@ -359,13 +394,13 @@ fn execute(options: Options, gone_ns: u64) -> u8 needs {
             }
             let history = gambit.session.to_messages(records)
             let source = if history.is_empty() { "startup" } else { "resume" }
-            let moment = gambit.launch.Moment { mode: settings.mode, source, cut_off: gambit.agent.cut_off_in(ready.data_dir, session.id) }
+            let moment = gambit.launch.Moment { mode: settings.mode, source, cut_off: gambit.agent.cut_off_in(ready.data_dir, session.id, ready.agent.workspace.vault) }
             let begun = provide { gambit.hooks.Asker.Nobody } { gambit.launch.begin_turn(ready, session, start, moment, { => false })? }
             for text in begun.warnings {
                 std.sys.Stdio.eprintln("Warning: ${text}")
             }
             history.append_move(begun.before.clone())
-            ready.agent.given = gambit.agent.Given { active: start.active.clone(), pictures: start.pictures.clone() }
+            ready.agent.given = gambit.agent.Given { active: start.active.clone(), pictures: start.pictures.clone(), loads: start.loads.clone() }
             ready.agent.begin_changes()
             let outcome = run_with_agents(ready, settings, session, history, begun.prompt, start.review, .None, false)
             for text in gambit.launch.end_session(ready, session, settings.mode, "other") {
@@ -404,14 +439,15 @@ fn report(settings: RunSettings, session_id: str, model: str, outcome: gambit.ag
             std.sys.Stdio.eprintln("\nError: ${message}")
         }
         if settings.verbose {
-            std.sys.Stdio.eprintln("steps: ${outcome.steps} tokens: ${outcome.usage.total_tokens} cost: ${std.text.fmt_f64_fixed(outcome.usage.cost, 4)}")
+            let used = outcome.usage
+            std.sys.Stdio.eprintln("steps: ${outcome.steps} tokens: ${used.total_tokens} cost: ${std.text.fmt_f64_fixed(used.cost, 4)} input: ${used.prompt_tokens} cached: ${used.cache_read} output: ${used.completion_tokens}")
         }
         return
     }
     if settings.format is .Stream && !outcome.text.is_empty() {
-        print_line(AssistantEvent { session_id: session_id.clone(), message: AssistantText { content: [TextPart { text: outcome.text.clone() }] } })
+        print_line(settings.workspace.vault, AssistantEvent { session_id: session_id.clone(), message: AssistantText { content: [TextPart { text: outcome.text.clone() }] } })
     }
-    print_line(ResultEvent {
+    print_line(settings.workspace.vault, ResultEvent {
         session_id: session_id.clone(),
         result: outcome.text.clone(),
         is_error: outcome.error.is_some(),
@@ -425,6 +461,7 @@ fn report(settings: RunSettings, session_id: str, model: str, outcome: gambit.ag
             cache_creation_input_tokens: outcome.usage.cache_write,
             output_tokens: outcome.usage.completion_tokens,
         },
+        steps: outcome.steps,
     })
 }
 
@@ -475,8 +512,8 @@ fn run_after(args: Vec<str>, gone_ns: u64) -> u8 needs {
     std.sys.ProcSys,
 } {
     try {
-        let options = cli.parse<Options>(if wants_help(args) { ["--help"] } else { args.clone() })?
-        execute(options, gone_ns)?
+        let options = cli.parse<Options>(if wants_help(args) { ["--help"] } else { gambit.launch.with_empty_id(args) })?
+        execute(options, args, gone_ns)?
     } catch {
         BadOption { message } => complain(message),
         gambit.launch.LaunchError { message } => complain(message),

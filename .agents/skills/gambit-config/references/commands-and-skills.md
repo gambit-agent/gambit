@@ -38,6 +38,8 @@ A folder with a `SKILL.md`, in this order; the first with a name wins:
 4. `~/.agents/skills/<name>/`
 5. Built into Gambit: `gambit`, `gambit-config`
 
+In 3 and 4, `<name>` can be a link to a folder elsewhere: the file tools then read what is in that folder without asking, but not what is around it. In the workspace, the files behind a link that leads out of it count as outside: Normal and Accept-edits ask about them.
+
 ```markdown
 ---
 name: release-notes
@@ -57,6 +59,6 @@ allowed-tools: Read, Grep, Bash(git log:*)
 | `allowed-tools` | The only tools for the rest of the turn. Leave it out unless a limit is wanted |
 | `compatibility` | Shown when the skill is loaded |
 
-- All names and descriptions together get 8,000 characters in every request, so keep descriptions short.
+- All descriptions together get about 2,000 characters in every request. With more, each is shortened, and the last skills are only named, so say the most important thing first.
 - Keep `SKILL.md` short and put details into other files of the folder. Loading a skill lists up to 100 of them, 4 folders deep; the model reads what it needs.
 - Try it with `/skill <name> [task]`. A new skill is found without a restart.

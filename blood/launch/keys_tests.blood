@@ -1,0 +1,109 @@
+/// Keys in what the user brings in, and where Gambit looks for them.
+namespace gambit.launch
+
+const KEY: str = "sk-FAKE-0123456789abcdef"
+const MARK: str = "[hidden: OPENAI_API_KEY]"
+
+test "a prompt with a key goes to the model, to hooks and into the conversation with a mark" {
+    provide { gambit.hooks.Asker.Nobody, std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("gambit-keys")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.sys.Fs.resolve(dir.path())?
+        gambit.files.save(gambit.paths.join(root, "hooks.json"), "{\"hooks\":{\"UserPromptSubmit\":[{\"hooks\":[{\"command\":\"cat > told.txt; echo noted ${KEY}\"}]}]}}")?
+        gambit.files.save(gambit.paths.join(root, ".env"), "OPENAI_API_KEY=${KEY}\n")?
+        let ready = ready_in(root)
+        ready.agent.workspace.vault = gambit.secrets.Vault.open([], [gambit.secrets.Place { path: root.clone(), kind: .Folder }])
+        ready.agent.workspace.bash = gambit.host.bash_program()
+        ready.trust()
+        let session = gambit.session.start(root, root, ready.agent.workspace.vault)?
+        let start = TurnStart { hidden: .Some("SKILL ${KEY}"), ..start_prompt(ready, "use ${KEY} from @.env") }
+        let begun = begin_turn(ready, session, start, Moment { mode: .Normal, told: ["- it printed ${KEY}"] }, { => false })?
+        let all = "${begun.prompt}${begun.before[0].content ?? ""}"
+        assert all.split(MARK).len() == 6 && !all.contains(KEY)
+        let told = std.sys.Fs.read_text(gambit.paths.join(root, "told.txt"))?
+        assert told.contains(MARK) && !told.contains(KEY)
+        // A command of the user, which the model reads later.
+        let result = run_command(ready, session, "cat .env; echo ${KEY}", { => false })?
+        assert result.ok && result.text.contains("OPENAI_API_KEY=${MARK}\n${MARK}") && !result.text.contains(KEY)
+        assert !std.sys.Fs.read_text(session.transcript_path())?.contains(KEY)
+        // One that makes a new file is no exception.
+        let made = run_command(ready, session, "mkdir -p new/deep; printf 'S_TOKEN=late-%s-1a2b3c' 9x8y > new/deep/.env; cat new/*/.e*", { => false })?
+        assert made.text.contains("S_TOKEN=[hidden: S_TOKEN]") && !std.sys.Fs.read_text(session.transcript_path())?.contains("late-9x8y")
+        // And one that was made since is known before what the user types is kept.
+        gambit.files.save(gambit.paths.join(root, "apps/api/.env"), "S_TOKEN=next-9x8y-1a2b3c\n")?
+        let _ = run_command(ready, session, "echo next-9x8y-1a2b3c", { => false })?
+        assert !std.sys.Fs.read_text(session.transcript_path())?.contains("next-9x8y")
+    }
+}
+
+test "an export has no keys, also not those in the changes of files" {
+    provide { gambit.hooks.Asker.Nobody, std.sys.MemFs, std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", "/home/u")])?), std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live } {
+        std.sys.Fs.make_dir_all("/w")?
+        let ready = ready_in("/w")
+        ready.agent.workspace.vault = gambit.secrets.Vault.open([("OPENAI_API_KEY", KEY.clone())], [])
+        let session = gambit.session.start("/w", "/w", ready.agent.workspace.vault)?
+        session.add_user("look at ${KEY}")?
+        let log = gambit.changes.Log { folder: gambit.changes.folder_of("/w", session.id) }
+        std.sys.write_text("/w/.env", "A_TOKEN=new-1234-qwert\nB=${KEY}\n")?
+        // The old one is nowhere else any more.
+        assert log.note("/w/.env", .Some("A_TOKEN=old-1234-qwert\n"), .Some("A_TOKEN=new-1234-qwert\nB=${KEY}\n"), .None)
+        for argument in ["full a.md", "b.md"] {
+            let (said, ok) = export_conversation(ready, session, argument)
+            assert ok && said.contains(".md")
+        }
+        for name in ["/w/a.md", "/w/b.md"] {
+            let text = std.sys.Fs.read_text(name)?
+            assert text.contains("-A_TOKEN=[hidden: A_TOKEN]") && text.contains("+A_TOKEN=[hidden: A_TOKEN]") && text.contains("look at ${MARK}") && !text.contains("1234-qwert") && !text.contains(KEY)
+        }
+    }
+}
+
+test "Gambit looks for keys in its own files, in the project and where other programs keep theirs" {
+    let map = std.sys.EnvMap.from([("HOME", "/home/u"), ("USERPROFILE", "/home/u"), ("GAMBIT_DATA_HOME", "/g"), ("SOME_TOKEN", "env-1234-qwert"), ("AWS_SHARED_CREDENTIALS_FILE", "/home/u/keys-of-aws")])?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(move map), std.sys.Process.Test } {
+        std.sys.Fs.make_dir_all("/repo/.git")?
+        std.sys.Fs.make_dir_all("/repo/app")?
+        for (path, text) in [
+            ("/g/config.json", "{\"providers\":{\"openai\":{\"apiKey\":\"own-1234-qwert\"}}}"), ("/g/mcp-servers.json", "{\"servers\":{\"docs\":{\"auth\":{\"bearerToken\":\"mcp-1234-qwert\"}}}}"),
+            ("/g/mcp-oauth.json", "{\"servers\":{\"https://x.example.com/mcp\":{\"access_token\":\"oau-1234-qwert\"}}}"), ("/home/u/.codex/auth.json", "{\"tokens\":{\"access_token\":\"cod-1234-qwert\"}}"),
+            ("/home/u/keys-of-aws", "[default]\naws_secret_access_key = aws-1234-qwert\n"), ("/repo/.env", "TOP_TOKEN=top-1234-qwert\n"), ("/repo/app/.env.local", "APP_TOKEN=app-1234-qwert\nPORT=3000\n"),
+        ] {
+            gambit.files.save(path, text)?
+        }
+        let ready = prepare_in("/repo/app", .None, false)?
+        let vault = ready.agent.workspace.vault
+        assert vault == ready.agent.keys.vault && vault == ready.agent.hooks.vault
+        assert vault.hide("env-1234-qwert own-1234-qwert mcp-1234-qwert oau-1234-qwert cod-1234-qwert aws-1234-qwert top-1234-qwert app-1234-qwert")
+            == "[hidden: SOME_TOKEN] [hidden: openai apiKey] [hidden: docs bearerToken] [hidden: x.example.com access_token] [hidden: codex access_token] [hidden: AWS_SECRET_ACCESS_KEY] [hidden: TOP_TOKEN] [hidden: APP_TOKEN]"
+        // The provider still gets the key itself.
+        let .Some(known) = ready.agent.keys.address(.OpenAI) else { assert false; return }
+        assert known.contains("openai.com")
+    }
+}
+
+test "a key from the .env of another folder, and files that variables name, are known without a home" {
+    let map = std.sys.EnvMap.from([("GAMBIT_DATA_HOME", "/g"), ("WORKSPACE_ROOT", "/project"), ("CODEX_AUTH_FILE", "/keys/codex.json")])?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(move map), std.sys.Process.Test } {
+        std.sys.Fs.make_dir_all("/project")?
+        gambit.files.save(gambit.paths.join(gambit.paths.working_dir(), ".env"), "OPENAI_API_KEY=${KEY}\n")?
+        let ready = prepare(.None, false)?
+        assert gambit.paths.to_slash(ready.agent.workspace.root).ends_with("/project") && ready.agent.keys.variables.any { one => one.1 == KEY }
+        assert ready.agent.workspace.vault.hide(KEY.clone()) == MARK
+        assert places_of_keys("/g", "", "/project", [("CODEX_AUTH_FILE", "/keys/codex.json")]).filter({ one => one.owner == "codex" || one.kind == gambit.secrets.Kind.Aws }).map({ one => one.path.clone() }) == ["/keys/codex.json"]
+    }
+}
+
+test "a note after # has no key in it, and so has no prompt of a later conversation" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", "/home/u")])?), std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live } {
+        std.sys.Fs.make_dir_all("/w")?
+        let ready = ready_in("/w")
+        ready.agent.workspace.vault = gambit.secrets.Vault.open([("OPENAI_API_KEY", KEY.clone())], [])
+        let session = gambit.session.start("/w", "/w", ready.agent.workspace.vault)?
+        let said = remember(ready, session, "use ${KEY} when calling the shop")?
+        let all = "${said}${describe_memories(ready)}${ready.briefing.memory.describe(ready.briefing.memory.list())}"
+        for memory in ready.briefing.memory.list() {
+            all.push("${memory.name} ${memory.description} ${memory.content}")
+        }
+        assert all.contains("use ${MARK} when calling the shop") && !all.contains("0123456789")
+    }
+}

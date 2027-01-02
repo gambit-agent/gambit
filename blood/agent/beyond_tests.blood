@@ -24,11 +24,12 @@ priv fn outcome_of(name: str, mode: gambit.permissions.Mode, rules: str, tools: 
     std.sys.write_text("/data/permission-rules.json", "{\"everywhere\":${rules}}")?
     let judge = gambit.permissions.Judge.new("/data", "/repo/app")
     let cfg = AgentConfig { workspace: gambit.tools.Workspace { root: "/repo/app", repository: "/repo" }, model: "m", tools: tools.clone(), judge: .Some(judge.clone()) }
-    let call = gambit.providers.ToolCall { id: "1", kind: "function", function: gambit.providers.FunctionCall { name: name.clone(), arguments: "{\"path\":\"${path}\",\"content\":\"x\"}" } }
+    let call = gambit.providers.ToolCall { id: "1", kind: "function", function: gambit.providers.FunctionCall { name: name.clone(), arguments: "{\"path\":\"${path}\",\"content\":\"x\",\"pattern\":\"x\"}" } }
     provide { Frontend.InMode(mode, judge) } {
         match clear_call(cfg, .None, active, call) {
             .Ok(_) => "runs",
-            .Err((result, _)) => result.text.clone(),
+            // The reason. What follows from it stands below.
+            .Err((result, _)) => result.text.lines()[0].clone(),
         }
     }
 }
@@ -61,6 +62,7 @@ test "file tools leave the folder without a question only where commands may" {
 test "pictures outside of the folder are opened without a question only where commands may" {
     provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", "/home/u")])?) } {
         let far = "/tmp/shot.png"
+        gambit.files.save(far, "x")?
         let asked = "asked: ${gambit.permissions.looking_at(far)}"
         assert outcome_of("viewImage", .AutoAccept, "{}", .None, [], far)? == "runs"
         for mode in [gambit.permissions.Mode.Normal, gambit.permissions.Mode.AcceptEdits, gambit.permissions.Mode.Plan] {
@@ -118,5 +120,376 @@ test "a picture outside of the folder reaches the model only as it was permitted
         assert asked.messages[2].pictures.is_empty() && (asked.messages[2].content ?? "").contains(gambit.permissions.looking_at("/out/shot.png"))
         let swapped = provide { Frontend.Swapping } { run_prompt(cfg, .None, [], "look") }
         assert swapped.messages[2].pictures.is_empty() && (swapped.messages[2].content ?? "").starts_with("Access denied")
+    }
+}
+
+/// What becomes of a call when the user's home folder holds both the skills and the project, as most do.
+priv fn at_home(name: str, arguments: str, rules: str, hooks: gambit.hooks.Hooks = gambit.hooks.Hooks {}) -> (str, str) needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
+    let disk = if std.os.target() is .Windows { "C:" } else { "" }
+    std.sys.Fs.make_dir_all("${disk}/home/u/repo/.git")?
+    std.sys.Fs.make_dir_all("${disk}/home/u/repo/app")?
+    gambit.files.save("${disk}/data/permission-rules.json", "{\"everywhere\":${rules}}")?
+    let judge = gambit.permissions.Judge.new("${disk}/data", "${disk}/home/u/repo/app")
+    let workspace = gambit.tools.Workspace { root: "${disk}/home/u/repo/app", home: "${disk}/home/u", repository: "${disk}/home/u/repo" }
+    let cfg = AgentConfig { workspace, model: "m", judge: .Some(judge.clone()), hooks: hooks.clone() }
+    let call = gambit.providers.ToolCall { id: "1", kind: "function", function: gambit.providers.FunctionCall { name: name.clone(), arguments: arguments.clone() } }
+    provide { Frontend.InMode(.AutoAccept, judge) } {
+        match clear_call(cfg, .None, [], call) {
+            .Ok(ready) => {
+                // The hooks after the call and the call itself are about the same file.
+                assert ready.about.arguments == ready.call.function.arguments
+                ("runs", ready.call.function.arguments.clone())
+            }
+            .Err((result, _)) => (result.text.lines()[0].clone(), ""),
+        }
+    }
+}
+
+/// The ways to write a file in the home folder.
+priv fn spellings(below: str) -> Vec<str> {
+    if std.os.target() is .Windows { ["C:/home/u/${below}", "~/${below}", "/c/home/u/${below}", "/C/home/u/${below}"] } else { ["/home/u/${below}", "~/${below}"] }
+}
+
+test "no way to write a path gets past the rules" {
+    let home = if std.os.target() is .Windows { "C:/home/u" } else { "/home/u" }
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", home.clone()), ("USERPROFILE", home.clone())])?) } {
+        for path in spellings(".agents/skills/mine/SKILL.md") {
+            for rule in ["Read(~/.agents/skills/mine/**)", "Read(${home}/.agents/**)", "Read(SKILL.md)"] {
+                for tool in ["read", "grep"] {
+                    assert at_home(tool, "{\"path\":\"${path}\",\"pattern\":\"x\"}", "{\"deny\":[\"${rule}\"]}")?.0.starts_with("Permission denied for ${tool} by the rule")
+                }
+            }
+        }
+        for path in spellings("repo/app/src/a.txt") {
+            let patch = "--- ${path}\\n+++ ${path}\\n@@ -1 +1 @@\\n-a\\n+b"
+            for (tool, arguments) in [("write", "{\"path\":\"${path}\",\"content\":\"x\"}"), ("edit", "{\"path\":\"${path}\",\"oldString\":\"a\",\"newString\":\"b\"}"), ("patchFile", "{\"patch\":\"${patch}\"}")] {
+                // `patchFile` itself refuses a patch that names a file another way, before anything is changed.
+                if tool == "patchFile" && path != spellings("repo/app/src/a.txt")[0] {
+                    gambit.files.save("${home}/repo/app/src/a.txt", "a\n")?
+                    let workspace = gambit.tools.Workspace { root: "${home}/repo/app", home: home.clone() }
+                    let done = provide { gambit.tools.Drafts.Alone, std.sys.Clock.Fixed } { gambit.tools.execute(workspace, tool, arguments, { _, _ => true }, { => false }) }
+                    assert !done.ok && done.text.starts_with("A patch cannot name ${path}. Write ${home}/repo/app/src/a.txt in") && std.sys.Fs.read_text("${home}/repo/app/src/a.txt")? == "a\n"
+                    continue
+                }
+                assert at_home(tool, arguments, "{\"deny\":[\"Edit(src/**)\"]}")?.0.starts_with("Permission denied for ${tool} by the rule")
+                assert at_home(tool, arguments, "{}")?.0 == "runs"
+            }
+        }
+        // Protected files and the rest of the repository are known as such.
+        for path in spellings("repo/.gambit/hooks.json") {
+            assert at_home("write", "{\"path\":\"${path}\",\"content\":\"x\"}", "{}")?.0 == "asked: changes to permission rules, hooks and plugins"
+        }
+        for path in spellings("repo/lib/a.txt") {
+            assert at_home("write", "{\"path\":\"${path}\",\"content\":\"x\"}", "{\"deny\":[\"Bash\"]}")?.0 == "asked: ${gambit.permissions.LEAVING}"
+        }
+        // What a hook makes of the arguments is read the same way.
+        gambit.files.save("${home}/.agents/skills/mine/SKILL.md", "x")?
+        let .Ok(plugin) = gambit.plugins.read("p", "p.lua", "plugin.on('PreToolUse', 'Read', function(event)\n  if event.tool_input.path ~= '${home}/a.md' then return { block = 'seen as ' .. event.tool_input.path } end\n  return { args = { path = '~/.agents/skills/mine/SKILL.md' } }\nend)") else { assert false; return }
+        let hooks = gambit.hooks.Hooks { root: "/w", data_dir: "/d", session: "s1", plugins: [plugin.clone()] }
+        for path in spellings("a.md") {
+            let call = "{\"path\":\"${path}\"}"
+            assert at_home("read", call, "{}", hooks)? == ("runs", "{\"path\":\"${home}/.agents/skills/mine/SKILL.md\"}")
+            assert at_home("read", call, "{\"deny\":[\"Read(~/.agents/**)\"]}", hooks)?.0.starts_with("Permission denied for read by the rule")
+        }
+    }
+}
+
+/// What becomes of reading `path` from `/repo/app`.
+priv fn read_outcome(tool: str, mode: gambit.permissions.Mode, rules: str, tools: Option<Vec<str>>, active: Vec<gambit.tools.Active>, path: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
+    gambit.files.save("/home/u/notes/a.md", "x")?
+    gambit.files.save("/home/u/private/id.pem", "x")?
+    outcome_of(tool, mode, rules, tools, active, path)?
+}
+
+test "reading outside of the folder runs in Auto and Plan, and asks in the other modes" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", "/home/u"), ("USERPROFILE", "/home/u")])?) } {
+        let far = "/home/u/notes"
+        let asked = "asked: ${gambit.permissions.reading_at(far)}"
+        for tool in ["read", "grep", "glob"] {
+            for (mode, wanted) in [(gambit.permissions.Mode.AutoAccept, "runs"), (gambit.permissions.Mode.Plan, "runs"), (gambit.permissions.Mode.Normal, asked.clone()), (gambit.permissions.Mode.AcceptEdits, asked.clone())] {
+                assert read_outcome(tool, mode, "{}", .None, [], far)? == wanted && read_outcome(tool, mode, "{}", .None, [], "a.txt")? == "runs"
+                // The rest of a trusted repository is free.
+                assert read_outcome(tool, mode, "{}", .None, [], FAR)? == "runs"
+            }
+            // A rule that allows reading is about the folder, as for images and edits.
+            assert read_outcome(tool, .Normal, "{\"allow\":[\"Read\",\"Grep\",\"Glob\"]}", .None, [], far)? == asked
+            // Where commands are not free, Auto and Plan ask as well.
+            let limited = gambit.tools.Active { source: "--allowed-tools", allowed: ["Read", "Grep", "Glob", "Bash(pwd)"] }
+            for mode in [gambit.permissions.Mode.AutoAccept, gambit.permissions.Mode.Plan] {
+                assert read_outcome(tool, mode, "{}", .None, [limited.clone()], far)? == asked && read_outcome(tool, mode, "{\"deny\":[\"Bash\"]}", .None, [], far)? == asked
+            }
+        }
+    }
+}
+
+test "rules hold outside in every mode" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", "/home/u"), ("USERPROFILE", "/home/u")])?) } {
+        gambit.files.save("/disk/secret/id.pem", "x")?
+        std.sys.Fs.make_dir_all("/home/u")?
+        std.sys.Fs.symlink("/disk/secret", "/home/u/keys")?
+        std.sys.Fs.symlink("/home/u/private", "/home/u/door")?
+        for mode in [gambit.permissions.Mode.AutoAccept, gambit.permissions.Mode.Normal, gambit.permissions.Mode.AcceptEdits, gambit.permissions.Mode.Plan] {
+            for (rule, path) in [
+                ("Read(~/private/**)", "/home/u/private/id.pem"), ("Read(~/private/**)", "../../home/u/private/id.pem"), ("Read(*.pem)", "/home/u/private/id.pem"), ("Read(~/private)", "/home/u/private"),
+                // Through a link, and by the name a link in the rule stands for.
+                ("Read(~/private/**)", "/home/u/door/id.pem"), ("Read(~/keys/**)", "/disk/secret/id.pem"), ("Read(~/keys/*.pem)", "/disk/secret/id.pem"), ("Read(~/keys/id.pem)", "/disk/secret/id.pem"),
+            ] {
+                assert read_outcome("read", mode, "{\"deny\":[\"${rule}\"]}", .None, [], path)?.starts_with("Permission denied for read by the rule \"${rule}\"")
+                assert read_outcome("read", mode, "{\"ask\":[\"${rule}\"]}", .None, [], path)?.starts_with("asked: ${rule}")
+            }
+        }
+    }
+}
+
+test "an agent without commands is not asked about what is outside, and a missing sandbox frees nothing" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", "/home/u")])?) } {
+        gambit.files.save("/home/u/a.md", "x")?
+        std.sys.Fs.make_dir_all("/w")?
+        let judge = gambit.permissions.Judge.new("/data", "/w")
+        let base = AgentConfig { judge: .Some(judge.clone()), ..config("m") }
+        let missing = gambit.sandbox.Gate { settings: gambit.sandbox.Settings {}, availability: gambit.sandbox.Availability { backend: .None, reason: "none here" } }
+        let call = gambit.providers.ToolCall { id: "1", kind: "function", function: gambit.providers.FunctionCall { name: "read", arguments: "{\"path\":\"/home/u/a.md\"}" } }
+        for (cfg, permitted) in [
+            (base.clone(), "/home/u/a.md"), (AgentConfig { tools: .Some(["read", "bash"]), ..base.clone() }, "/home/u/a.md"),
+            // Such as one that looks at the code of a stranger: the tool refuses, and nobody is asked.
+            (AgentConfig { tools: .Some(["read", "glob", "grep"]), ..base.clone() }, ""),
+        ] {
+            let .Ok(ready) = provide { Frontend.InMode(.AutoAccept, judge) } { clear_call(cfg.clone(), .None, [], call) } else { assert false; return }
+            assert ready.permitted == permitted
+        }
+        let shut = AgentConfig { workspace: gambit.tools.Workspace { sandbox: .Some(missing), ..base.workspace.clone() }, ..base.clone() }
+        let .Err((result, _)) = provide { Frontend.InMode(.AutoAccept, judge) } { clear_call(shut, .None, [], call) } else { assert false; return }
+        assert result.text.lines()[0] == "asked: ${gambit.permissions.reading_at("/home/u/a.md")}"
+    }
+}
+
+test "a script reads outside what was permitted" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", "/home/u")])?), Outside.Nothing } {
+        gambit.files.save("/home/u/a.md", "needle")?
+        std.sys.Fs.make_dir_all("/w")?
+        let judge = gambit.permissions.Judge.new("/data", "/w")
+        let call = gambit.providers.ToolCall { id: "1", kind: "function", function: gambit.providers.FunctionCall { name: "read", arguments: "{\"path\":\"/home/u/a.md\"}" } }
+        let cfg = AgentConfig { judge: .Some(judge.clone()), ..config("m") }
+        provide { Frontend.InMode(.AutoAccept, judge) } {
+            assert !run_plain(cfg, .None, call).ok && run_plain(cfg, .None, call, "/home/u/a.md").text == "needle"
+        }
+    }
+}
+
+test "a home folder and rules that Git Bash has written mean the same files" {
+    if !(std.os.target() is .Windows) {
+        return
+    }
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", "/c/home/u")])?) } {
+        for rule in ["Read(~/repo/app/secret/**)", "Read(/c/home/u/repo/app/secret/**)", "Read(/C/home/u/repo/app/secret)", "Read(C:/home/u/repo/app/secret/**)"] {
+            for path in spellings("repo/app/secret/a.txt") {
+                assert at_home("read", "{\"path\":\"${path}\"}", "{\"deny\":[\"${rule}\"]}")?.0.starts_with("Permission denied for read by the rule")
+                assert at_home("read", "{\"path\":\"${path}\"}", "{\"deny\":[\"${rule.replace("secret", "public")}\"]}")?.0 == "runs"
+            }
+        }
+    }
+}
+
+test "a short name of Windows passes no rule" {
+    if !(std.os.target() is .Windows) {
+        return
+    }
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.with_prefix("gambit-rules-")?
+        let root = gambit.paths.to_slash(gambit.paths.settled(folder.path()))
+        defer std.r#test.TempDir.close_quiet(move folder)
+        for path in ["p/.git/HEAD", "p/in/secret-notes.txt", "p/.gambit/permissions.json"] {
+            gambit.files.save("${root}/${path}", "{}")?
+        }
+        gambit.files.save("${root}/data/permission-rules.json", "{\"everywhere\":{\"deny\":[\"Read(secret-notes.txt)\",\"Edit(in/secret-notes.txt)\"]}}")?
+        if gambit.files.exists("${root}/p/in/SECRET~1.TXT") {
+            let judge = gambit.permissions.Judge.new("${root}/data", "${root}/p")
+            let cfg = AgentConfig { workspace: gambit.tools.Workspace { root: "${root}/p" }, model: "m", judge: .Some(judge.clone()) }
+            for (tool, path, said) in [
+                ("read", "in/SECRET~1.TXT", "Permission denied for read by the rule"), ("read", "${root}/p/in/SECRET~1.TXT", "Permission denied for read by the rule"), ("write", "in/SECRET~1.TXT", "Permission denied for write by the rule"),
+                ("write", "GAMBIT~1/PERMIS~1.JSO", "asked: changes to permission rules"), ("edit", ".gambit/PERMIS~1.JSO", "asked: changes to permission rules"),
+            ] {
+                let call = gambit.providers.ToolCall { id: "1", kind: "function", function: gambit.providers.FunctionCall { name: tool.clone(), arguments: "{\"path\":\"${path}\",\"content\":\"x\",\"oldString\":\"x\",\"newString\":\"y\"}" } }
+                // By the hooks' sight of it, and by the rules alone.
+                let facts = gambit.tools.call_facts(tool, call.function.arguments)
+                assert judge.ruling(facts).is_some()
+                let .Err((result, _)) = provide { Frontend.InMode(.AutoAccept, judge) } { clear_call(cfg, .None, [], call) } else { assert false; return }
+                assert result.text.starts_with(said)
+            }
+        }
+    }
+}
+
+test "a search says which files it left out because a rule asks about them" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", "/home/u"), ("USERPROFILE", "/home/u")])?), Outside.Nothing } {
+        for path in ["/w/a.md", "/w/secrets/b.md", "/w/secrets/c.md", "/w/denied/d.md", "/home/u/mail/e.md", "/home/u/f.md"] {
+            gambit.files.save(path, "needle")?
+        }
+        gambit.files.save("/data/permission-rules.json", "{\"everywhere\":{\"ask\":[\"Read(secrets/**)\",\"Read(~/mail/**)\"],\"deny\":[\"Read(denied/**)\"]}}")?
+        let judge = gambit.permissions.Judge.new("/data", "/w")
+        let cfg = AgentConfig { judge: .Some(judge.clone()), ..config("m") }
+        let note = "(2 files left out, because a rule of the user asks about them. To ask, name one in a call.)"
+        provide { Frontend.Ruled(judge) } {
+            for (arguments, permitted, found) in [
+                ("{\"pattern\":\"needle\"}", "", "a.md:1:needle\n${note}"), ("{\"pattern\":\"needle\",\"path\":\"/home/u\"}", "/home/u", "/home/u/f.md:1:needle\n(1 file left out, because a rule of the user asks about it. To ask, name one in a call.)"),
+                // The user was asked about this folder.
+                ("{\"pattern\":\"needle\",\"path\":\"secrets\"}", "", "secrets/b.md:1:needle\nsecrets/c.md:1:needle"), ("{\"pattern\":\"needle\",\"path\":\"denied\"}", "", "No matches found."),
+            ] {
+                let call = gambit.providers.ToolCall { id: "1", kind: "function", function: gambit.providers.FunctionCall { name: "grep", arguments: arguments.clone() } }
+                let result = do_call(cfg, .None, [], call, permitted, "m", [], 0)
+                assert result.text == found
+            }
+            // A script gets lines, and the model is told at its end.
+            let call = gambit.providers.ToolCall { id: "1", kind: "function", function: gambit.providers.FunctionCall { name: RUN_SCRIPT.clone(), arguments: "{\"description\":\"x\",\"code\":\"return call('grep', { pattern = 'needle' })\"}" } }
+            let said = run_script(cfg, .None, [], ["grep"], call)
+            assert said.text == "a.md:1:needle\ngrep: ${note}"
+        }
+    }
+}
+
+test "a link that has turned since the rules were asked opens nothing" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", "/home/u"), ("USERPROFILE", "/home/u")])?), Outside.Nothing } {
+        for path in ["/w/a.md", "/w/secrets/b.md"] {
+            gambit.files.save(path, "needle")?
+        }
+        std.sys.Fs.symlink("/w/a.md", "/w/link.md")?
+        gambit.files.save("/data/permission-rules.json", "{\"everywhere\":{\"deny\":[\"Read(secrets/**)\"]}}")?
+        let judge = gambit.permissions.Judge.new("/data", "/w")
+        let cfg = AgentConfig { judge: .Some(judge.clone()), ..config("m") }
+        let call = gambit.providers.ToolCall { id: "1", kind: "function", function: gambit.providers.FunctionCall { name: "read", arguments: "{\"path\":\"link.md\"}" } }
+        provide { Frontend.Ruled(judge) } {
+            assert do_call(cfg, .None, [], call, "", "m", [], 0).text.contains("1: needle") && run_plain(cfg, .None, call, "").text == "needle"
+            std.sys.Fs.remove("/w/link.md")?
+            std.sys.Fs.symlink("/w/secrets/b.md", "/w/link.md")?
+            for text in [do_call(cfg, .None, [], call, "", "m", [], 0).text.clone(), run_plain(cfg, .None, call, "").text.clone()] {
+                assert text.starts_with("Access denied: link.md may not be read by a permission rule")
+            }
+        }
+    }
+}
+
+/// Allows everything, and lets a link lead to another file of the project before it does.
+layer Frontend.Turning(judge: view gambit.permissions.Judge): Frontend needs { std.sys.Fs } {
+    fn show(event: Event) {}
+    fn authorize(call: gambit.providers.ToolCall, limits: Vec<Vec<gambit.tools.Active>>, advice: gambit.permissions.Advice) -> Verdict {
+        std.sys.Fs.remove("/w/link.md") ?? ()
+        std.sys.Fs.symlink("/w/secrets/c.md", "/w/link.md") ?? ()
+        .Allow
+    }
+    fn consult(call: gambit.providers.ToolCall) -> gambit.tools.ToolResult { gambit.tools.ToolResult { text: "", ok: true } }
+    fn read_guard(tool: str) -> gambit.permissions.ReadGuard { judge.read_guard(tool) }
+    fn stopped() -> bool { false }
+}
+
+test "an answer is about the file there was when it was asked for, in the project as well" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", "/home/u"), ("USERPROFILE", "/home/u")])?), Outside.Nothing } {
+        for name in ["b", "c"] {
+            gambit.files.save("/w/secrets/${name}.md", "needle ${name}")?
+        }
+        gambit.files.save("/data/permission-rules.json", "{\"everywhere\":{\"ask\":[\"Read(secrets/**)\"]}}")?
+        let judge = gambit.permissions.Judge.new("/data", "/w")
+        let cfg = AgentConfig { judge: .Some(judge.clone()), ..config("m") }
+        for tool in ["read", "grep", gambit.lsp.TOOL.clone()] {
+            for turns in [false, true] {
+                std.sys.Fs.remove("/w/link.md") ?? ()
+                std.sys.Fs.symlink("/w/secrets/b.md", "/w/link.md")?
+                let call = gambit.providers.ToolCall { id: "1", kind: "function", function: gambit.providers.FunctionCall { name: tool.clone(), arguments: "{\"path\":\"link.md\",\"pattern\":\"needle\",\"operation\":\"symbols\"}" } }
+                let cleared = if turns { provide { Frontend.Turning(judge) } { clear_call(cfg, .None, [], call) } } else { provide { Frontend.Ruled(judge) } { clear_call(cfg, .None, [], call) } }
+                let .Ok(ready) = cleared else { assert false; return }
+                provide { Frontend.Ruled(judge) } {
+                    for text in [do_call(cfg, .None, [], ready.call, ready.permitted, "m", [], 0).text.clone(), run_plain(cfg, .None, ready.call, ready.permitted).text.clone()] {
+                        assert text.contains("another") == turns && !text.contains("needle c") && (turns || tool == gambit.lsp.TOOL || text.contains("needle b"))
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "agents are not started for files that a rule asks about, and the model hears of it" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", "/home/u"), ("USERPROFILE", "/home/u")])?) } {
+        for path in ["/w/docs/a.md", "/w/docs/secrets/b.md"] {
+            gambit.files.save(path, "x")?
+        }
+        gambit.files.save("/data/permission-rules.json", "{\"everywhere\":{\"ask\":[\"Read(**/secrets/**)\"]}}")?
+        let note = "(1 file left out, because a rule of the user asks about it. To ask, name one in a call.)"
+        provide { Frontend.Ruled(gambit.permissions.Judge.new("/data", "/w")) } {
+            assert files_for(config("m"), "docs/**/*.md")? == (["docs/a.md"], note.clone())
+            assert (try files_for(config("m"), "docs/secrets/*.md")) is .Err(error) && error.message == "No files match docs/secrets/*.md.\n${note}"
+            let notes: Vec<str> = []
+            let tasks = new_tasks(config("m"), gambit.tools.parse_args<LeadTasksArgs>("{\"action\":\"add\",\"tasks\":[{\"title\":\"{item}\",\"files\":\"docs/**/*.md\"}]}")?.tasks, 0, 0, mut notes)?
+            assert tasks.len() == 1 && notes == [note]
+        }
+    }
+}
+
+/// Allows everything, and shows what the rules let it.
+layer Frontend.Ruled(judge: view gambit.permissions.Judge): Frontend needs { std.sys.Fs } {
+    fn show(event: Event) {}
+    fn authorize(call: gambit.providers.ToolCall, limits: Vec<Vec<gambit.tools.Active>>, advice: gambit.permissions.Advice) -> Verdict { .Allow }
+    fn consult(call: gambit.providers.ToolCall) -> gambit.tools.ToolResult { gambit.tools.ToolResult { text: "", ok: true } }
+    fn read_guard(tool: str) -> gambit.permissions.ReadGuard { judge.read_guard(tool) }
+    fn stopped() -> bool { false }
+}
+
+test "nobody is asked about a file outside that is not there, and a rule says no more than before" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", "/home/u"), ("USERPROFILE", "/home/u")])?) } {
+        for mode in [gambit.permissions.Mode.Normal, gambit.permissions.Mode.AutoAccept] {
+            for tool in ["read", "grep", "glob"] {
+                assert read_outcome(tool, mode, "{}", .None, [], "/home/u/notes/gone.md")? == "File not found: /home/u/notes/gone.md"
+                for path in ["/home/u/private/gone.pem", "/home/u/private/id.pem"] {
+                    assert read_outcome(tool, mode, "{\"deny\":[\"Read(~/private/**)\"]}", .None, [], path)?.starts_with("Permission denied for ${tool} by the rule")
+                    assert read_outcome(tool, mode, "{\"ask\":[\"Read(~/private/**)\"]}", .None, [], path)?.starts_with("asked: Read(~/private/**)")
+                }
+            }
+        }
+        // By the name in the call: where a link leads is not told. And nobody decides about a picture that is not there.
+        std.sys.Fs.make_dir_all("/repo/app")?
+        std.sys.Fs.make_dir_all("/home/u/private")?
+        std.sys.Fs.symlink("/home/u/private", "/repo/app/link")?
+        for (tool, path) in [("read", "link/gone.md"), ("viewImage", "link/gone.png"), ("viewImage", "/home/u/gone.png")] {
+            assert read_outcome(tool, .Normal, "{}", .None, [], path)?.starts_with("File not found: ${path}")
+        }
+        // Whoever stays in the folder is not told what is outside.
+        for path in ["/home/u/notes/gone.md", "/home/u/notes/a.md"] {
+            assert read_outcome("read", .AutoAccept, "{}", .Some(["read"]), [], path)? == "runs"
+        }
+    }
+}
+
+test "the language server shows no file with keys" {
+    provide { std.sys.MemFs } {
+        for path in ["/w/servers.json", "/w/other.json"] {
+            gambit.files.save(path, "{}")?
+            let guard = gambit.permissions.ReadGuard.open()
+            assert may_show(guard, "/w", ["/w/servers.json"], "x", path) == (path == "/w/other.json") && !may_show(gambit.permissions.ReadGuard.shut(), "/w", [], "x", path)
+        }
+    }
+}
+
+/// Leaves the file `/asked` when somebody looks for the folder `~`.
+layer std.sys.Fs.Asked: std.sys.Fs needs { std.sys.Fs } {
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } {
+        if path.contains("~") {
+            std.sys.Fs.write("/asked", [])?
+        }
+        std.sys.Fs.stat(path)?
+    }
+    ..
+}
+
+test "nobody looks at the path of a tool that was not given" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", "/home/u")])?) } {
+        std.sys.Fs.make_dir_all("/w")?
+        let judge = gambit.permissions.Judge.new("/data", "/w")
+        let call = gambit.providers.ToolCall { id: "1", kind: "function", function: gambit.providers.FunctionCall { name: "read", arguments: "{\"path\":\"~/a.md\"}" } }
+        for (tools, is_asked) in [(["grep"].to_vec(), false), (["read"].to_vec(), true)] {
+            let cfg = AgentConfig { workspace: gambit.tools.Workspace { root: "/w", home: "/home/u" }, model: "m", judge: .Some(judge.clone()), tools: .Some(tools.clone()) }
+            provide { std.sys.Fs.Asked } {
+                let _ = cfg.plain_arguments("read", call.function.arguments)
+                assert provide { Frontend.InMode(.AutoAccept, judge) } { clear_call(cfg, .None, [], call) }.is_ok() == is_asked
+            }
+            assert std.sys.Fs.exists("/asked")? == is_asked
+        }
     }
 }

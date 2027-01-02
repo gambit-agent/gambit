@@ -34,25 +34,6 @@ pub struct Begun {
     pub id: str = "",
 }
 
-/// Modes by their names in Claude Code, which hooks look for.
-fn hook_mode(mode: gambit.permissions.Mode) -> str {
-    match mode {
-        .Normal => "default",
-        .Plan => "plan",
-        .AcceptEdits => "acceptEdits",
-        .AutoAccept => "bypassPermissions",
-    }
-}
-
-fn mode_name(mode: gambit.permissions.Mode) -> str {
-    match mode {
-        .Normal => "Normal",
-        .Plan => "Plan",
-        .AcceptEdits => "Accept edits",
-        .AutoAccept => "Auto",
-    }
-}
-
 fn two(n: i64) -> str { if n < 10 { "0${n}" } else { "${n}" } }
 
 /// The time where the user is, as in `2026-12-26 08:55 (UTC-06:00)`.
@@ -67,7 +48,7 @@ fn time_text() -> str needs { std.sys.Clock } {
 /// What the model is told with a prompt. It is saved with the prompt instead of being in the system
 /// prompt, where a clock would cost the provider's cache with every request.
 fn moment_text(ready: Ready, moment: Moment, changed: Vec<str>) -> str needs { std.sys.Clock } {
-    let lines: Vec<str> = ["Time: ${time_text()}", "Permission mode: ${mode_name(moment.mode)}"]
+    let lines: Vec<str> = ["Time: ${time_text()}", "Permission mode: ${gambit.agent.mode_name(moment.mode)} (${gambit.agent.mode_meaning(moment.mode, ready.agent.unattended.is_some())})"]
     if moment.mode is .Plan {
         lines.push("Plan file: ${ready.agent.workspace.plan}")
     }
@@ -84,7 +65,7 @@ fn moment_text(ready: Ready, moment: Moment, changed: Vec<str>) -> str needs { s
         }
     }
     if !moment.cut_off.is_empty() {
-        lines.push("Stopped when Gambit was closed. An agent goes on with everything it knew when you write to it with sendMessage; ask the user first if it is not clear that they still want it:")
+        lines.push("Stopped when Gambit was closed. An agent goes on with everything it knew when you write to it with sendMessage; ask the user first if it is not clear that they still want it (findTools loads `agents`):")
         for line in moment.cut_off {
             lines.push(line.clone())
         }
@@ -107,8 +88,11 @@ pub fn begin_turn(ready: Ready, session: gambit.session.Session, start: TurnStar
     std.sys.Random,
 } fails { gambit.session.SessionError, HeldBack } {
     let hooks = ready.agent.hooks.clone()
-    hooks.mode = hook_mode(moment.mode)
+    hooks.mode = gambit.agent.hook_mode(moment.mode)
     let judge: Option<gambit.permissions.Judge> = .Some(ready.judge.clone())
+    let vault = ready.agent.workspace.vault
+    // Whatever the user brings in goes to hooks, to the model and into the conversation without keys.
+    let (prompt, hidden): (str, Option<str>) = (vault.hide(start.prompt.clone()), if start.hidden is .Some(text) { .Some(vault.hide(text.clone())) } else { .None })
     let context: Vec<str> = []
     let warnings: Vec<str> = []
     if !moment.source.is_empty() {
@@ -118,8 +102,8 @@ pub fn begin_turn(ready: Ready, session: gambit.session.Session, start: TurnStar
         context.append_move(opened.context.clone())
         warnings.append_move(opened.warnings.clone())
     }
-    let told: Vec<(str, std.json.Value)> = [("prompt", gambit.hooks.text_value(start.prompt))]
-    if start.hidden is .Some(text) {
+    let told: Vec<(str, std.json.Value)> = [("prompt", gambit.hooks.text_value(prompt))]
+    if hidden is .Some(text) {
         told.push(("hidden_context", gambit.hooks.text_value(text)))
     }
     let said = hooks.run(judge, gambit.hooks.Occasion { event: "UserPromptSubmit", data: told }, stopped)
@@ -130,7 +114,7 @@ pub fn begin_turn(ready: Ready, session: gambit.session.Session, start: TurnStar
     warnings.append_move(said.warnings.clone())
 
     let before: Vec<gambit.providers.Message> = []
-    if start.hidden is .Some(text) {
+    if hidden is .Some(text) {
         session.add_hidden(text)?
         before.push(gambit.providers.user_message(text.clone()))
     }
@@ -140,11 +124,15 @@ pub fn begin_turn(ready: Ready, session: gambit.session.Session, start: TurnStar
         .None => [],
     }
     let notes = moment_text(ready, moment, changed)
+    if !moment.source.is_empty() {
+        notes = "${notes}\n${ready.briefing.git_state()}".trim_end().clone()
+    }
     if !context.is_empty() {
         notes = "${notes}\n\n${gambit.hooks.context_text(context)}"
     }
-    let id = session.add_prompt(start.prompt, notes, start.pictures)?
-    Begun { before, prompt: gambit.session.with_context(start.prompt, notes), warnings, id }
+    notes = vault.hide(notes)
+    let id = session.add_prompt(prompt, notes, start.pictures)?
+    Begun { before, prompt: gambit.session.with_context(prompt, notes), warnings, id }
 }
 
 /// Tells the hooks that a conversation is over for now, and answers with their warnings. Call it
@@ -157,13 +145,13 @@ pub fn end_session(ready: Ready, session: gambit.session.Session, mode: gambit.p
     let hooks = ready.agent.hooks.clone()
     hooks.session = session.id.clone()
     hooks.transcript = session.transcript_path()
-    hooks.mode = hook_mode(mode)
+    hooks.mode = gambit.agent.hook_mode(mode)
     provide { gambit.hooks.Asker.Nobody } { hooks.run(.Some(ready.judge.clone()), gambit.hooks.Occasion { event: "SessionEnd", subject: reason.clone(), data: [("reason", gambit.hooks.text_value(reason))] }, { => false }).warnings.clone() }
 }
 
 /// What the user is told when a conversation was not compacted.
 pub fn not_compacted(done: gambit.agent.CompactOutcome) -> str {
-    if done.held_back is .Some(why) { "A hook kept the conversation from being compacted: ${why}" } else { NOTHING_TO_COMPACT.clone() }
+    if done.trouble is .Some(why) { "The conversation could not be summarized and is kept as it was. ${why}" } else if done.held_back is .Some(why) { "A hook kept the conversation from being compacted: ${why}" } else { NOTHING_TO_COMPACT.clone() }
 }
 
 /// Notes how a turn leaves the repository, so that the next message can say what changed since.
@@ -183,17 +171,20 @@ pub fn Ready.trust(mut ready: Ready) needs { std.sys.Fs, std.sys.Env } {
     ready.agent.workspace.commands = gambit.commands.shelves(ready.agent.workspace.root, ready.data_dir)
     open_repository(mut ready.agent.workspace, ready.data_dir)
     ready.briefing.trust()
-    ready.agent.hooks = gambit.hooks.load(ready.data_dir, ready.agent.workspace.root, ready.agent.workspace.bash, true)
+    ready.agent.hooks = gambit.hooks.load(ready.data_dir, ready.agent.workspace.root, ready.agent.workspace.bash, true, ready.agent.workspace.vault)
 }
 
 /// Files with commands that would run if the folder were trusted.
 pub fn untrusted_files(ready: Ready) -> Vec<str> needs { std.sys.Fs } {
     let out: Vec<str> = []
-    if gambit.files.exists(gambit.paths.resolve(ready.judge.store.project, gambit.permissions.PROJECT_HOOKS)) {
+    let project = ready.judge.store.project.clone()
+    if gambit.paths.stays_here(project, gambit.permissions.PROJECT_HOOKS) && gambit.files.exists(gambit.paths.resolve(project, gambit.permissions.PROJECT_HOOKS)) {
         out.push(gambit.permissions.PROJECT_HOOKS.clone())
     }
-    for name in gambit.plugins.files_in(gambit.paths.resolve(ready.judge.store.project, gambit.plugins.PROJECT_FOLDER)) {
-        out.push("${gambit.plugins.PROJECT_FOLDER}/${name}")
+    if gambit.paths.stays_here(project, gambit.plugins.PROJECT_FOLDER) {
+        for name in gambit.plugins.files_in(gambit.paths.resolve(project, gambit.plugins.PROJECT_FOLDER)) {
+            out.push("${gambit.plugins.PROJECT_FOLDER}/${name}")
+        }
     }
     out
 }

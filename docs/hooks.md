@@ -102,6 +102,9 @@ has sent the model back 8 times for one message, Gambit finishes anyway.
 - **Notes of `PreModel`** stay in the conversation, because taking them out again
   would cost what the provider has cached. Another model has nothing cached yet, so
   switching back and forth makes requests dearer.
+- **`Notification`** takes the place of Gambit's own [notification](guide.md#what-you-see): with
+  a hook for `permission_prompt`, Gambit does not call you for permissions and plans, and
+  with one for `question` not for questions.
 - **A held-back automatic compaction** is asked about again with the next request.
   If the conversation gets too long meanwhile, the provider refuses it.
 - **Connections** are made once for all agents, and again after a change of the
@@ -123,7 +126,7 @@ has sent the model back 8 times for one message, Gambit finishes anyway.
 | `command` | Runs with `bash`, in the project folder. On Windows this is Git Bash. |
 | `shell` | `powershell` runs it there instead. |
 | `args` | A list. Starts `command` directly with these arguments, without a shell. |
-| `if` | Only for the three tool events: a [permission rule](permissions.md#rules) the call has to fit. `Bash(git commit:*)` also finds the command inside a chain. |
+| `if` | Only for the three tool events: a [permission rule](permissions.md#rules) the call has to fit. `Bash(git commit:*)` also finds the command inside a chain. `Read(.env)` fits only tools for files here, not commands that name the file. |
 | `timeout` | Seconds. 600 by default, 30 for `SessionStart`, `UserPromptSubmit`, `PreModel`, `PreConnect`, `PostConnect` and `Notification`, and 10 for `PostModel`, `StopFailure`, `SubagentStopFailure` and `SessionEnd`. |
 | `async` | `true` does not wait for it. It cannot change anything then. |
 | `onFailure` | `block` counts a crash or timeout as a no, on events that can refuse the request. By default, and on events that cannot block, Gambit warns you and goes on. |
@@ -172,8 +175,14 @@ Depending on the event there are also `tool_response`, `error`, `prompt`,
 | `SessionEnd` | `reason` |
 
 In an agent there are `agent_id` and
-`agent_type`. File tools have their path as `path` and as `file_path`.
+`agent_type`. File tools have their path as `path` and as `file_path`. When the model
+writes `~/x`, or `/c/x` on Windows, the hook gets the full path, such as `/home/me/x` or
+`C:/x`. So does the `workdir` of `bash`. Commands and patches stay as they are.
 `GAMBIT_PROJECT_DIR` and `CLAUDE_PROJECT_DIR` are the project folder.
+
+Keys that Gambit knows are [hidden](permissions.md#hidden-keys): a hook gets a mark
+such as `[hidden: STRIPE_API_KEY]`. When it gives a mark back in `updatedInput`, the
+call has the key again. A hook that needs a key itself reads it from its variable or file.
 
 With `UserPromptSubmit`, `hidden_context` is text sent to the model without
 being shown as the user's message: the instruction and mentioned files of

@@ -24,7 +24,7 @@
 | `command` | Needed. Runs in `bash`, on Windows the one of Git |
 | `args` | A list: the command is then started directly, without a shell |
 | `shell` | `bash` or `powershell` |
-| `if` | Only for tool events: a permission rule the call has to fit |
+| `if` | Only for tool events: a permission rule the call has to fit. `Read(...)` fits only file tools here, not commands |
 | `timeout` | Seconds. Otherwise 600, 30 for `SessionStart`, `UserPromptSubmit`, `PreModel`, `PreConnect`, `PostConnect` and `Notification`, and 10 for `PostModel`, `StopFailure`, `SubagentStopFailure` and `SessionEnd` |
 | `async` | `true`: nobody waits for it, so it can change nothing |
 | `onFailure` | `"block"`: a failure counts as a no |
@@ -59,7 +59,7 @@
 
 ## What a hook gets
 
-JSON on standard input: `session_id`, `transcript_path`, `cwd`, `permission_mode` (`default`, `plan`, `acceptEdits` or `bypassPermissions`), `hook_event_name`, inside an agent `agent_id` and `agent_type`, and for tools `tool_name` (as in Claude Code), `gambit_tool` and `tool_input` (paths also as `file_path`, edits also as `old_string` and `new_string`). Events add what they are about, such as `prompt`, `tool_response`, `error`, `source` or `last_assistant_message`; `PreModel` has `purpose` (`step`, `summary` or `recap`), `model`, `effort`, `context_tokens` and `turn_cost_usd`, and `PostModel` has `usage` with tokens and `cost_usd`; `PreConnect` and `PostConnect` have `server`, `transport` and `command` or `url`, and `PostConnect` also `tools` or `error`. `GAMBIT_PROJECT_DIR` and `CLAUDE_PROJECT_DIR` hold the folder.
+JSON on standard input: `session_id`, `transcript_path`, `cwd`, `permission_mode` (`default`, `plan`, `acceptEdits` or `bypassPermissions`), `hook_event_name`, inside an agent `agent_id` and `agent_type`, and for tools `tool_name` (as in Claude Code), `gambit_tool` and `tool_input` (paths also as `file_path`, and in full where the model wrote `~/x` or, on Windows, `/c/x`; edits also as `old_string` and `new_string`). Events add what they are about, such as `prompt`, `tool_response`, `error`, `source` or `last_assistant_message`; `PreModel` has `purpose` (`step`, `summary` or `recap`), `model`, `effort`, `context_tokens` and `turn_cost_usd`, and `PostModel` has `usage` with tokens and `cost_usd`; `PreConnect` and `PostConnect` have `server`, `transport` and `command` or `url`, and `PostConnect` also `tools` or `error`. `GAMBIT_PROJECT_DIR` and `CLAUDE_PROJECT_DIR` hold the folder. Keys that Gambit knows are marks such as `[hidden: NAME]`; a hook that needs a key reads it from its variable or file.
 
 ## What it answers
 

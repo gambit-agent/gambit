@@ -14,9 +14,11 @@ gambit --agent <name>        # run the conversation as an agent
 
 ![The list of saved conversations, newest first](images/resume.png)
 
-`gambit -r` and `/resume` show this list. Type to search it.
+`gambit -r` and `/resume` show this list. Type to search it. From three letters on, that also finds what you, Gambit and its agents said: conversations in which one message has all the words come below those with a fitting title, with the sentence that was found. Thinking, the output of tools and attached files are not searched.
 
-Other entry points: `gambit acp` serves [ACP](acp.md) over stdio, `gambit install [--install-dir PATH] [--no-modify-path]` copies the running binary into the user bin directory, and `gambit update [latest|VERSION]` updates from GitHub Releases. If you have Gambit from Homebrew or Scoop, it tells you how to [update it there](../INSTALL.md#package-managers).
+![Two conversations in which "whole cents" was said, each with the sentence](images/resume-search.png)
+
+Other entry points: `gambit acp` serves [ACP](acp.md) over stdio, `gambit install [--install-dir PATH] [--no-modify-path]` copies the running binary into the user bin directory, `gambit trace` shows [what was sent to the model](#what-was-sent-to-the-model), and `gambit update [latest|VERSION]` updates from GitHub Releases. If you have Gambit from Homebrew or Scoop, it tells you how to [update it there](../INSTALL.md#package-managers).
 
 ## Commands
 
@@ -141,6 +143,8 @@ A **prompt template** is a Markdown file in `~/.gambit/prompts/` or `.gambit/pro
 - **Pasting.** Long text appears as `[Pasted text #1 +120 lines]` where the cursor is. It moves and deletes as one piece. `Ctrl+Y` shows what is in it.
 - **Files.** A file of the project that you drop on the terminal is mentioned with `@`, an image is attached. See [Images](#images).
 - **Copying.** Drag over text to copy it. Over SSH the terminal puts it on the clipboard of your own computer, if it allows that (OSC 52).
+- **Notifications.** While the window of your terminal is not in front, Gambit calls you when it asks something, and when work of 10 seconds or more is done or has failed. A [loop](#loops) only calls when it fails. The notification names the folder, but no command or question. It needs a terminal that tells whether it is in front. In tmux, set `focus-events on` and use `/settings notifications bell`. `/settings notifications off` ends the calls. When you have a [hook](hooks.md#events) for `Notification`, Gambit leaves to it what it is for.
+- **Status for the terminal.** Terminals that know OSC 7501 can show in a tab or a list of panes whether Gambit is idle, at work, waiting for you, done or stopped with an error. They are told nothing else.
 - **Questions.** When a decision is yours, Gambit asks. Pick an answer, add to it, or write your own.
 
   ![A question with three answers and a preview of the first](images/question.png)
@@ -195,7 +199,7 @@ The answer comes in a view of its own, marked `SIDE`. It knows the conversation 
 | `/export notes/login.md` | This file. A path outside the project works, too |
 | `/export full ~/login.md` | Also thinking and the output of tools |
 
-It never replaces a file. **Look through it before you share it**: what Gambit has read is in there, and that can include secrets.
+It never replaces a file. **Look through it before you share it**: what Gambit has read is in there. Keys that it knows are [hidden](permissions.md#hidden-keys), but there can be other secrets.
 
 ## Undo
 
@@ -244,11 +248,31 @@ For a rule everyone on a repository should follow, use `AGENTS.md` instead.
 
 ![What fills the window: instructions, project docs, tools, messages, replies and tool results](images/context.png)
 
-`/context` shows what fills the context window: instructions, project docs, memory, tools, your messages and attached files, replies and tool results. Below that are the largest single items and tool definitions, and what would free up room. Sizes are estimates; after a request, the provider's own count is shown as well. All of it is sent with every request, so a smaller context also costs less.
+`/context` shows what fills the context window: instructions, project docs, memory, tools, your messages and attached files, replies and tool results. Below that are the largest single items and tool definitions, and what would free up room. Sizes are estimates; after a request, the provider's own count is shown as well. It also says how large the window is and who says so, from when on older messages are summarized, and what a [small window](#small-windows) has no room for. All of it is sent with every request, so a smaller context also costs less.
+
+## Small windows
+
+Models on your own computer often have a small window. With less than 40,000 tokens, a conversation begins with less, so that there is room for the work:
+
+- **Tools:** only those that read, write, edit and search files and run commands. The model loads others when it needs them, also skills and the tools of MCP servers.
+- **Large groups of tools**, such as those for agents, are not offered to the model. A command such as `/team` still loads them, and Gambit says how much of the window they take. A group that would take more than 15% of the window cannot be loaded. The command then goes on without it, and Gambit says so.
+- **Instructions:** only the most important rules. Of a long `AGENTS.md` and of many memories, the model gets the beginning and the headings or names of the rest, and is told where to read all of it. So put what matters most first.
+
+With 40,000 to 128,000 tokens, a conversation begins as usual. Only when that takes more than a fifth of the window is something shortened or left out, such as a long `AGENTS.md`.
+
+With less than 128,000 tokens, results are shorter, too: one takes at most about a tenth of the window, and all of one step about a quarter. A search says how many hits there are, and the model can read the rest from a file.
+
+`/context` lists what was left out. When there is no room to work at all, Gambit sends nothing and says how large the window has to be. [Settings](configuration.md#settings) has how to set the window by hand.
 
 ## Long conversations
 
-When a conversation fills 85% of the model's context window, Gambit replaces the older part with a summary written by the model. It keeps your requests in your own words, along with active skills, recently changed files, the plan and running tasks. This also happens in the middle of a long turn and inside subagents. `/compact` does it right away, and `/compact <focus>` says what to concentrate on. Set `"compactionModel": "<model-id>"` in `~/.gambit/config.json` to have a cheaper model write the summaries.
+When a conversation fills 85% of the model's context window, Gambit replaces the older part with a summary written by the model. It keeps your requests and your answers to questions in your own words, along with active skills, the files it changed and read last, the todo list, the plan and running tasks. This also happens in the middle of a long turn and inside subagents. `/compact` does it right away, and `/compact <focus>` says what to concentrate on.
+
+`/settings compactAt 180k`, or a share such as `70%`, summarizes [earlier](configuration.md#settings). That costs less, but less is kept word for word. Set `"compactionModel": "<model-id>"` in `~/.gambit/config.json` to have a cheaper model write the summaries.
+
+When the model still turns a request down as too long, Gambit summarizes and asks again, up to three times in a row. Until you close Gambit, it remembers that this model takes in less. When your own message is too long, its middle is left out, and Gambit says so.
+
+When the summary cannot be written, for example because the provider cannot be reached, the conversation stays as it is. Gambit goes on while there is room. Otherwise the turn ends and says why, and you can send a message later to try again.
 
 ## Costs
 
@@ -266,13 +290,32 @@ With OpenRouter, these are the amounts it charged. For Anthropic, OpenAI and Ama
 
 At the limit, everything waits before its next request, background agents included, until you raise it or stop. A request that is already on its way is finished, so the final amount can be a little higher. `gambit -p` has nobody to ask and stops; `--max-cost 0.50` limits a single run, and the JSON output has `total_cost_usd`. Refused or incomplete answers count when the provider reports usage.
 
+## What was sent to the model
+
+`gambit trace` makes a page about a conversation and opens it in the browser: each request with its messages, what changed since the one before, what came from the provider's cache, how long it took and what it cost.
+
+![The page of a recorded conversation: its steps on the left, and the prompt of the last one on the right](images/trace.png)
+
+| Command | Shows |
+|---|---|
+| `gambit trace` | The newest conversation of this project |
+| `gambit trace <conversation-id>` | This conversation |
+| `gambit trace --list` | The last 20 conversations of this project, as text with their ids, requests and costs |
+| `gambit trace --project`, `--all` | What all conversations of this project, or of all projects, cost |
+
+- **Recording.** Every conversation can be shown as far as it is saved: messages, calls, results, tokens and costs. The system prompt, the tools and the exact requests are only there when they were recorded. `/settings trace on` records from the next message on, and the status line then shows `recording`. `GAMBIT_TRACE=1` in your environment does it for one run. Of side conversations, only the numbers are recorded.
+- **Options.** `-o FILE` writes the page to another file, and `--no-open` does not open it. `--saved` leaves out what was recorded. Of a very large conversation, the page has only the beginning of the longest texts; `--whole` leaves nothing out.
+- **Look at the page before you pass it on.** It holds the whole conversation, with what was read in files. The [keys that Gambit knows](permissions.md#hidden-keys) are left out, and what looks like a key of a well-known service, but not every secret can be known.
+
+The page is one file that loads nothing and sends nothing. Recordings and pages are kept in the [folder of the conversation](configuration.md#files).
+
 ## Images
 
 **Give Gambit an image** with `Ctrl+V`, or drop the file on the terminal. With `-p` it is `--image PATH`. `Ctrl+Y` shows attached images larger.
 
 Some terminals keep `Ctrl+V` for their own paste, which only knows text. Use `Alt+V` there. Over SSH, Gambit cannot reach the images on your clipboard: copy the file to that computer and paste its path.
 
-**Gambit can open images itself** with the tool `viewImage`: "look at `docs/logo.png` and describe it". For an image where `read` may not look, such as in `/tmp`, it [asks first](permissions.md#images-outside-of-the-folder), except in Auto where commands are free. It also sees the images that tools of [MCP servers](mcp.md#results) answer with, such as screenshots. Both need a model that can see images.
+**Gambit can open images itself** with the tool `viewImage`: "look at `docs/logo.png` and describe it". For an image outside of the folder, such as in `/tmp`, it [asks first](permissions.md#images-outside-of-the-folder), except in Auto where commands are free. It also sees the images that tools of [MCP servers](mcp.md#results) answer with, such as screenshots. Both need a model that can see images.
 
 PNG, JPEG, GIF, WebP and BMP work, up to 20 MB each. AVIF cannot be read yet, so convert it first.
 
@@ -316,9 +359,9 @@ The agent can load pages with `webFetch` and search with `webSearch`. Both ask f
 
 | Tool | What it does |
 |---|---|
-| `read` | Read a file or folder, in pages of 2,000 lines |
+| `read` | Read a file or folder, in pages of 2,000 lines. It may [ask first](permissions.md#reading-outside-of-the-folder) about one outside of the folder |
 | `viewImage` | Open an [image](#images) and see it. It may [ask first](permissions.md#images-outside-of-the-folder) about one outside of the folder. Only for models that can see images |
-| `glob`, `grep` | Find files by name; search in them with a regular expression |
+| `glob`, `grep` | Find files by name; search in them with a regular expression. Outside of the folder they may ask first, like `read` |
 | `lsp` | Ask a [language server](lsp.md) for definitions, uses and problems, when one is installed |
 | `edit`, `write`, `patchFile` | Replace exact text, in several places of a file at once; write a whole file; apply a unified diff to one or more files |
 | `bash` | Run a command from the workspace folder. Waits 2 minutes by default (`timeoutMs`, at most 10 minutes), then gives a task ID and keeps running. With `background: true` it returns at once and a positive timeout stops the command. With `tty: true` as well, it runs in [a terminal of its own](#programs-that-ask-for-something) |
@@ -340,12 +383,12 @@ The agent can load pages with `webFetch` and search with `webSearch`. Both ask f
 
 When the model asks for several things in one step, commands, web pages, web searches, tools of MCP servers and agents run at the same time. Changes of files, commands that change git and questions to you come one after the other.
 
-Tools read and change files only inside the workspace, except that `viewImage` can [open images elsewhere](permissions.md#images-outside-of-the-folder) and `read` opens the [saved output](#long-output-of-commands) of commands. They never change what is in `.git`. When you start Gambit in a folder of a repository you trust, they [reach the rest of it](permissions.md#folders-inside-a-repository), too. A few tools, such as those for teams and for managing MCP servers, are only listed by name until the model needs them; see [Tools on demand](mcp.md#tools-on-demand).
+Tools change files only inside the workspace. They can [read elsewhere](permissions.md#reading-outside-of-the-folder), too: Auto and Plan do so without asking, the other modes ask. The [saved output](#long-output-of-commands) of commands, installed [skills](skills.md) and saved memories never ask. A path can begin with `~/`, and on Windows with `/c/`; [some others](permissions.md#paths-on-windows) are refused there. They never change what is in `.git`. When you start Gambit in a folder of a repository you trust, they also [change files in the rest of it](permissions.md#folders-inside-a-repository). A conversation begins with the tools for files, commands, web pages, todos and questions. The others, such as those for agents, memory, Plan mode and MCP servers, are loaded when they are needed; see [Tools on demand](mcp.md#tools-on-demand). In a [small window](#small-windows) it begins with fewer.
 
 ## Long output of commands
 
-The model gets up to 30,000 bytes of what a command prints, and about 100,000 for all commands of one step: the beginning and the end, with repeated blocks shown once. The rest is in a file that the result names, and `read` opens it in parts. It also works after `--continue`, but not in a fork of the conversation.
+The model gets up to 30,000 bytes of what a command prints, and about 100,000 for all commands of one step: the beginning and the end, with repeated blocks shown once. With a window of less than 128,000 tokens it can be [less](#small-windows). The rest is in a file that the result names, and `read` opens it in parts. It also works after `--continue`, but not in a fork of the conversation.
 
-These files are in the `output` folder of the conversation, up to 64 MB for a command, and are deleted with it. They can contain secrets that a command has printed.
+These files are in the `output` folder of the conversation, up to 64 MB for a command, and are deleted with it. Keys that Gambit knows are [hidden](permissions.md#hidden-keys) in them, but they can contain other secrets that a command has printed.
 
 A command in a terminal of its own (`tty: true`) has no such file. The model gets up to 60,000 bytes of it.

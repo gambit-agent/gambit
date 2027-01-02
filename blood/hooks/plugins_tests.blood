@@ -57,7 +57,7 @@ test "commands of plugins really run, one after the other, and end when the user
         let dir = std.r#test.TempDir.with_prefix("gambit-plugins")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let root = std.sys.Fs.resolve(dir.path())?
-        let hooks = Hooks { root: root.clone(), bash: gambit.paths.bash_program(), data_dir: root.clone(), ..with_plugin("plugin.on('PostToolUse', 'Edit', function(event)\n  local first, code = run('echo one; exit 3')\n  local second, _, wrong = run('echo ' .. first .. '-two; echo bad >&2; echo x >> count')\n  return second .. code .. wrong .. #run('cat count')\nend)\nplugin.command { name = 'hi', run = function(name) return 'Greet ' .. run('echo ' .. name) end }\nplugin.command { name = 'nothing', run = function() end }") }
+        let hooks = Hooks { root: root.clone(), bash: gambit.host.bash_program(), data_dir: root.clone(), ..with_plugin("plugin.on('PostToolUse', 'Edit', function(event)\n  local first, code = run('echo one; exit 3')\n  local second, _, wrong = run('echo ' .. first .. '-two; echo bad >&2; echo x >> count')\n  return second .. code .. wrong .. #run('cat count')\nend)\nplugin.command { name = 'hi', run = function(name) return 'Greet ' .. run('echo ' .. name) end }\nplugin.command { name = 'nothing', run = function() end }") }
         let after = Occasion { event: "PostToolUse", tool: "edit", arguments: "{\"path\":\"a\"}" }
         let said = hooks.run(.None, after, { => false })
         // Each command ran once, although the plugin started over for every one.
@@ -132,7 +132,7 @@ test "a plugin keeps things, once each, although it starts over for its commands
         let dir = std.r#test.TempDir.with_prefix("gambit-store")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let root = std.sys.Fs.resolve(dir.path())?
-        let hooks = Hooks { root: root.clone(), bash: gambit.paths.bash_program(), data_dir: root.clone(), ..with_plugin(COUNTER) }
+        let hooks = Hooks { root: root.clone(), bash: gambit.host.bash_program(), data_dir: root.clone(), ..with_plugin(COUNTER) }
         let after = Occasion { event: "PostToolUse", tool: "edit", arguments: "{}" }
         assert hooks.run(.None, after, { => false }) == Outcome {} && hooks.run(.None, after, { => false }) == Outcome {}
         assert hooks.expand_command("/seen", "", { => false }) == .Some(Result<gambit.plugins.Said, str>.Ok(.Prompt("2hi1nil")))
@@ -184,5 +184,33 @@ test "a plugin asks the user, and goes on with the answers" {
         assert deploy("").0 == .Some(Result<gambit.plugins.Said, str>.Ok(.Nothing))
         let wrong = provide { Asker.Nobody } { with_plugin("plugin.command { name = 'x', run = function() return ask { question = 'a', options = { 'b', 'b' } } end }").expand_command("/x", "", { => false }) }
         assert wrong is .Some(.Err(why)) && why.contains("two options \"b\"")
+    }
+}
+
+test "what hooks and commands of plugins say has no keys" {
+    provide { Asker.Nobody, std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed } {
+        let vault = gambit.secrets.Vault.open([("A_TOKEN", "aqwe1111bqwe")], [])
+        let hooks = Hooks { vault, ..with_plugin("plugin.on('PreToolUse', function(event) return { block = 'no aqwe1111bqwe', warn = 'w aqwe1111bqwe', context = 'c aqwe1111bqwe' } end)\nplugin.command { name = 'x', run = function() return { show = 'aqwe1111bqwe' } end }") }
+        let said = hooks.run(.None, about("bash", "{\"command\":\"ls\"}"), { => false })
+        let text = "${said.blocked ?? ""} ${std.text.join(said.warnings, " ")} ${std.text.join(said.context, " ")}"
+        assert text == "no [hidden: A_TOKEN] w [hidden: A_TOKEN] c [hidden: A_TOKEN]"
+        let .Some(.Ok(.Show(shown))) = hooks.expand_command("x", "", { => false }) else { assert false; return }
+        assert shown == "[hidden: A_TOKEN]"
+    }
+}
+
+test "what is heard depends on the kind, for plugins as for hooks" {
+    for (matcher, permission, question) in [("question", false, true), ("*", true, true), ("permission.*", true, false)] {
+        let listening = with_plugin("plugin.on('Notification', '${matcher}', function() end)")
+        assert listening.hears("Notification", "permission_prompt") == permission && listening.hears("Notification", "question") == question
+        assert !listening.hears("PreCompact", "question")
+    }
+}
+
+test "a number that is also a key stays a number when a plugin changes something else" {
+    provide { Asker.Nobody, std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed } {
+        let hooks = Hooks { vault: gambit.secrets.Vault.open([("PIN_PASSWORD", "739182640583")], []), ..with_plugin("plugin.on('PreToolUse', function(event) local args = event.tool_input args.command = 'pwd' return { args = args } end)") }
+        let said = hooks.run(.None, about("bash", "{\"command\":\"ls\",\"timeoutMs\":739182640583}"), { => false })
+        assert gambit.tools.parse_args<gambit.tools.BashArgs>(said.arguments ?? "")?.timeoutMs == .Some(739_182_640_583) && (said.arguments ?? "").contains("pwd")
     }
 }

@@ -1,0 +1,150 @@
+namespace gambit.providers
+
+priv fn refused(status: u16, detail: str) -> bool { ChatError.Status { status, detail: detail.clone(), wait_ms: .None }.is_too_long() }
+
+test "a request that was too long is known by the words of each provider" {
+    for (status, detail) in [
+        // llama.cpp, before and in the middle of an answer
+        (400u16, "request (36021 tokens) exceeds the available context size (32768 tokens), try increasing it"),
+        (400u16, "the request exceeds the available context size, try increasing it"),
+        (500u16, "Context size has been exceeded."),
+        // vLLM
+        (400u16, "This model's maximum context length is 32768 tokens. However, your request has 36021 input tokens. Please reduce the length of the input messages."),
+        (400u16, "This model's maximum context length is 32768 tokens. However, your prompt contains at least 32769 input tokens, which exceeds this limit even without any output tokens. Please reduce the length of the input prompt."),
+        (400u16, "The decoder prompt (length 36021) is longer than the maximum model length of 32768. Make sure that `max_model_len` is no smaller than the number of text tokens."),
+        // SGLang
+        (400u16, "The input (36021 tokens) is longer than the model's context length (32768 tokens)."),
+        // LiteLLM, which passes on what others said
+        (400u16, "litellm.ContextWindowExceededError: litellm.BadRequestError: ContextWindowExceededError: Hosted_vllmException - Error code: 400"),
+        // OpenAI
+        (400u16, "This model's maximum context length is 128000 tokens. However, your messages resulted in 130021 tokens. Please reduce the length of the messages."),
+        (400u16, "Your input exceeds the context window of this model. Please adjust your input and try again."),
+        (400u16, "Input tokens exceed the configured limit of 272000 tokens. Your messages resulted in 300021 tokens. Please reduce the length of the messages."),
+        // Anthropic
+        (400u16, "prompt is too long: 210000 tokens > 200000 maximum"),
+        (400u16, "input length and `max_tokens` exceed context limit: 190000 + 32000 > 200000, decrease input length or `max_tokens` and try again"),
+        // OpenRouter, in its own words and in those of a host
+        (400u16, "This endpoint's maximum context length is 131072 tokens. However, you requested about 140021 tokens (139000 of text input, 1021 of tool input). Please reduce the length of either one, or use the \"middle-out\" transform to compress your prompt automatically."),
+        (400u16, "Provider returned error ({\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"prompt is too long: 210000 tokens > 200000 maximum\"}})"),
+        // Bedrock, Gemini, xAI, Groq, Mistral, Z.ai, LM Studio
+        (400u16, "Bedrock: Input is too long for requested model."),
+        (400u16, "The input token count (1200000) exceeds the maximum number of tokens allowed (1048576)."),
+        (400u16, "This model's maximum prompt length is 131072 but the request contains 140021 tokens."),
+        (400u16, "Please reduce the length of the messages or completion."),
+        (400u16, "Prompt contains 40021 tokens and 0 draft tokens, too large for model with 32768 maximum context length"),
+        (400u16, "'max_tokens' or 'max_completion_tokens' is too large: 2048. This model's maximum context length is 8192 tokens and your request has 7000 input tokens (2048 > 8192 - 7000)."),
+        (400u16, "Prompt exceeds max length"),
+        (400u16, "Prompt too long"),
+        (400u16, "The number of tokens to keep from the initial prompt is greater than the context length. Try to load the model with a larger context length, or provide a shorter input"),
+        (400u16, "Trying to keep the first 5000 tokens when context the overflows. However, the model is loaded with context length of only 4096 tokens, which is not enough."),
+        // Kimi, Poolside, MiniMax, Ollama
+        (400u16, "Invalid request: Your request exceeded model token limit: 262144 (requested: 269030)"),
+        (400u16, "Input length 265330 exceeds the maximum allowed input length of 262144 tokens."),
+        (400u16, "invalid params, context window exceeds limit"),
+        (400u16, "prompt too long; exceeded max context length by 21 tokens"),
+    ] {
+        assert refused(status, detail)
+    }
+    let during = ChatError.BadStream { detail: "Your input exceeds the context window of this model. Please adjust your input and try again." }
+    assert during.is_too_long() && during.billed(Usage { prompt_tokens: 9 }, Usage {}, .None).is_too_long() && !is_passing(during)
+    assert !during.may_be_of_others()
+    // All requests of a llama.cpp server that is full end with this, so it is worth another try.
+    for shared in [ChatError.Status { status: 500, detail: "Context size has been exceeded.", wait_ms: .None }, ChatError.BadStream { detail: "Custom provider: Context size has been exceeded." }] {
+        assert shared.is_too_long() && shared.may_be_of_others() && is_passing(shared)
+    }
+}
+
+test "what only sounds like a request that is too long is none" {
+    for (status, detail) in [
+        // Tokens in some time
+        (429u16, "Request too large for gpt-4o in organization org-x on tokens per min (TPM): Limit 30000, Requested 40021. The input or output tokens must be reduced in order to run successfully."),
+        (413u16, "Request too large for model `llama-3.3-70b` on tokens per minute (TPM): Limit 6000, Requested 7021, please reduce your message size and try again."),
+        (429u16, "This request would exceed your organization's rate limit of 30,000 input tokens per minute. Please reduce the prompt length or the maximum tokens requested."),
+        (429u16, "Bedrock: Too many tokens, please wait before trying again."),
+        (400u16, "Too many tokens per day, please wait before trying again."),
+        (429u16, "Your account org-x request reached organization TPM rate limit, current: 540021, limit: 500000"),
+        (400u16, "Your request exceeded model token limit per minute: 30000 (requested: 40021)"),
+        (400u16, "You exceeded your current token quota, please check your account balance"),
+        // An answer longer than the model can give
+        (400u16, "max_tokens: 128000 > 64000, which is the maximum allowed number of output tokens for claude-sonnet-4-5"),
+        (400u16, "max_tokens is too large: 200000. This model supports at most 16384 completion tokens, whereas you provided 200000."),
+        (400u16, "'max_tokens' or 'max_completion_tokens' is too large: 40000. This model's maximum context length is 32768 tokens and your request has 21 input tokens (40000 > 32768 - 21)."),
+        // Money
+        (402u16, "Prompt tokens limit exceeded: 50021 > 3000. To increase, visit https://openrouter.ai/settings/credits"),
+        // Other lengths, and time
+        (400u16, "Invalid 'messages[3].tool_calls[0].id': string too long. Expected a string with maximum length 40, but got a string with length 52 instead."),
+        (400u16, "tools.0.custom.name: String should have at most 128 characters"),
+        (408u16, "The request took too long."), (504u16, "The model took too long to respond."), (500u16, "The model took too long to respond."),
+        (400u16, "The long context beta is not yet available for this subscription."),
+        (400u16, "This context window is not available for your account."),
+        (400u16, "max_tokens (40000) is greater than the context length"),
+        (413u16, "Request exceeds the maximum size"), (400u16, "x"), (401u16, "prompt is too long"),
+    ] {
+        assert !refused(status, detail)
+    }
+    let text = "prompt is too long"
+    assert !ChatError.Http { detail: text.clone() }.is_too_long() && !ChatError.Refused { detail: text.clone() }.is_too_long()
+    assert !ChatError.Refused { detail: text }.billed(Usage { prompt_tokens: 9 }, Usage {}, .None).is_too_long()
+}
+
+test "agents that filled a server together come back at different times" {
+    let waits: Vec<u64> = ["s", "s-a1", "s-a2", "s-a3", "s-a4"].map { id => spread(2_000_000_000, id) }
+    for i in 0..waits.len() {
+        assert waits[i] >= 2_000_000_000 && waits[i] <= 4_000_000_000
+        for j in 0..i {
+            assert waits[i] != waits[j]
+        }
+    }
+}
+
+/// What a request came to: the text that was passed on, how often someone was told that the server is
+/// full, the error, and how long it took on a clock that is not waited for.
+priv fn asked_of(answers: Vec<str>, once: bool) -> (str, u64, Option<ChatError>, u64) needs { std.sys.Net, std.tasks.Tasks, http.Client } {
+    let (text, full): (str, u64) = ("", 0)
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {}) ?? return ("", 0, .None, 0)
+    let port = std.sys.Net.local_port(listener) ?? 0
+    let (result, took) = provide { crypto.Unaudited, std.sys.Clock.Test } {
+        scope {
+            let server = fork { answer_all(listener, answers) }
+            let begun = std.sys.Clock.now()
+            let result = try stream_chat(Access { base_url: "http://127.0.0.1:${port}/v1", key: "k" }, ChatRequest { model: "custom:m", messages: [user_message("x")], conversation: "s", once }, { event =>
+                match event {
+                    .Text(more) => text.push(more),
+                    .Full => full += 1,
+                    .Reasoning(_) | .Again => (),
+                }
+                true
+            }, { => false })
+            let took = std.sys.Clock.now() - begun
+            let _ = std.tasks.Task.join_ok(move server)
+            (result, took)
+        }
+    }
+    std.sys.Net.close_quiet(move listener)
+    (text, full, if result is .Err(error) { .Some(error.clone()) } else { .None }, took)
+}
+
+test "a full server is waited for half a minute at most, and someone is told once" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Unaudited, http.tls.Live, crypto.Unaudited, http.Client.Reactor(client_config()) } {
+        let full = reply("500 Error", "", "{\"error\":{\"code\":500,\"message\":\"Context size has been exceeded.\"}}")
+        let (text, told, error, took) = asked_of([full.clone(), full.clone(), full.clone(), full.clone()], false)
+        let .Some(why) = error else { assert false; return }
+        assert text.is_empty() && told == 1 && why.may_be_of_others() && why.is_too_long()
+        assert took >= 14_000_000_000 && took <= 30_000_000_000
+        // Whoever has waited already does not wait again.
+        let (_, silent, at_once, quick) = asked_of([full], true)
+        assert silent == 0 && at_once.is_some() && quick < 1_000_000_000
+    }
+}
+
+test "what was shown before an answer broke off is not worth a shorter request" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Unaudited, http.tls.Live, crypto.Unaudited, http.Client.Reactor(client_config()) } {
+        let (kind, broken) = ("Content-Type: text/event-stream\r\n", "data: {\"error\":{\"code\":500,\"message\":\"Context size has been exceeded.\"}}\n\n")
+        let word = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Half\"}}]}\n\n"
+        let (text, told, error, _) = asked_of([reply("200 OK", kind, "${word}${broken}")], false)
+        let .Some(why) = error else { assert false; return }
+        assert text == "Half" && told == 0 && !why.is_too_long() && why.text() == "bad stream: Custom provider: Context size has been exceeded."
+        // It stays so when a price is put to it.
+        assert !why.billed(Usage { cost: 1.0 }, Usage {}, .None).is_too_long()
+    }
+}

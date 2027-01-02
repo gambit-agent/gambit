@@ -1,7 +1,7 @@
 namespace gambit.tools
 
 priv fn workspace(root: str) -> Workspace needs { std.sys.Env, std.sys.Fs } {
-    Workspace { root: root.clone(), bash: gambit.paths.bash_program() }
+    Workspace { root: root.clone(), bash: gambit.host.bash_program() }
 }
 
 /// Sleeps without spinning the CPU. Only checks wait here, never exact times.
@@ -60,35 +60,38 @@ priv fn next_once_request(step: view std.sync.Mutex<u64>) -> Option<StdinRequest
     step.with { mut n =>
         if n == 0 {
             n = 1
-            .Some(StdinRequest { id: 1, text: "", wait_ms: 5_000 })
+            .Some(StdinRequest { id: 1, text: "", wait_ms: 20_000 })
         } else {
             .None
         }
     }
 }
 
-/// Sends Ctrl+C when the program is ready, and again if it still runs after that one was answered.
-priv fn next_ctrl_c(ready: view std.sync.Mutex<bool>, state: view std.sync.Mutex<(u64, u64)>) -> Option<StdinRequest> {
-    if !(ready.with { r => r }) {
+/// Waits for output of a program that has started, and lets it go on only then: it waits for a file `go`
+/// in `root`. How long a shell takes to start is no part of it. `shown` is when the screen last changed,
+/// once the program is ready: what belongs to that must not pass for what is waited for.
+priv fn next_once_ready(root: str, shown: std.sync.Mutex<u64>, step: std.sync.Mutex<u64>) -> Option<StdinRequest> needs { std.sys.Fs } {
+    let at = shown.with { time => time }
+    if at == 0 || std.perf.now_ns() - at < 300_000_000 {
         return .None
     }
-    state.with { mut s =>
-        if s.1 != 0 || s.0 >= 5 {
-            return .None
-        }
-        s.0 += 1
-        s.1 = 1
-        .Some(StdinRequest { id: s.0, text: "\u{3}", wait_ms: 200 })
+    let request = next_once_request(step)
+    if request.is_some() {
+        std.sys.write_text("${root}/go", "x") ?? ()
     }
+    request
+}
+
+/// Sends Ctrl+C once, when the program is ready. It has to be enough: a terminal that lost it would not get another.
+priv fn next_ctrl_c(ready: view std.sync.Mutex<bool>, sent: view std.sync.Mutex<bool>) -> Option<StdinRequest> {
+    if !(ready.with { r => r }) || sent.with({ mut s => std.mem.replace(mut s, true) }) {
+        return .None
+    }
+    .Some(StdinRequest { id: 1, text: "\u{3}", wait_ms: 200 })
 }
 
 priv fn keep_reply(replies: view std.sync.Mutex<Vec<StdinReply>>, id: u64, reply: StdinReply) {
     replies.with { mut all => all.push(reply.clone()) }
-}
-
-priv fn keep_reply_and_free(replies: view std.sync.Mutex<Vec<StdinReply>>, state: view std.sync.Mutex<(u64, u64)>, id: u64, reply: StdinReply) {
-    keep_reply(replies, id, reply)
-    state.with { mut s => s.1 = 0 }
 }
 
 test "a command in a terminal prints plain text and ends" {
@@ -132,30 +135,30 @@ test "an escape sequence and a redraw cut across reads are folded" {
 test "a repeated prompt appears again exactly once" {
     let p = Plain.new()
     p.feed(std.bytes.of_str("Name:"))
-    assert p.take_new() == "Name:"
+    assert p.take_new(gambit.secrets.Vault {}) == "Name:"
     p.feed(std.bytes.of_str(" Ada\r\nHello Ada\r\nName:"))
-    assert p.take_new() == "Name: Ada\nHello Ada\nName:"
-    assert p.take_new().is_empty()
+    assert p.take_new(gambit.secrets.Vault {}) == "Name: Ada\nHello Ada\nName:"
+    assert p.take_new(gambit.secrets.Vault {}).is_empty()
 }
 
 test "a prompt that begins with a carriage return appears once" {
     let p = Plain.new()
     p.feed(std.bytes.of_str("\rName:"))
-    assert p.take_new() == "Name:"
-    assert p.take_new().is_empty()
+    assert p.take_new(gambit.secrets.Vault {}) == "Name:"
+    assert p.take_new(gambit.secrets.Vault {}).is_empty()
     let q = Plain.new()
     q.feed(std.bytes.of_str("\x1b[32m\rName:"))
-    assert q.take_new() == "Name:"
-    assert q.take_new().is_empty()
+    assert q.take_new(gambit.secrets.Vault {}) == "Name:"
+    assert q.take_new(gambit.secrets.Vault {}).is_empty()
 }
 
 test "a prompt that takes the place of a progress bar is told" {
     let p = Plain.new()
     p.feed(std.bytes.of_str("loading 90%"))
-    assert p.take_new() == "loading 90%"
+    assert p.take_new(gambit.secrets.Vault {}) == "loading 90%"
     p.feed(std.bytes.of_str("\r\x1b[KName: "))
-    assert p.take_new().trim() == "Name:"
-    assert p.take_new().is_empty()
+    assert p.take_new(gambit.secrets.Vault {}).trim() == "Name:"
+    assert p.take_new(gambit.secrets.Vault {}).is_empty()
 }
 
 test "lines keep coming after the scrollback is full" {
@@ -165,12 +168,12 @@ test "lines keep coming after the scrollback is full" {
         lines.push("line ${i}")
     }
     p.feed(std.bytes.of_str("${std.text.join(lines, "\r\n")}\r\n"))
-    let first = p.take_new()
+    let first = p.take_new(gambit.secrets.Vault {})
     assert !first.is_empty() && first.contains("line 2499")
     p.feed(std.bytes.of_str("after\r\n"))
-    assert p.take_new().contains("after")
+    assert p.take_new(gambit.secrets.Vault {}).contains("after")
     p.feed(std.bytes.of_str("one\r\ntwo\r\n"))
-    let more = p.take_new()
+    let more = p.take_new(gambit.secrets.Vault {})
     assert more.contains("one") && more.contains("two")
 }
 
@@ -236,17 +239,18 @@ test "writeStdin keeps waiting while there is no output" {
         let root = std.r#test.TempDir.path(dir)
         let ws = workspace(root)
         let step = std.sync.Mutex.new(0u64)
+        let shown = std.sync.Mutex.new(0u64)
         let replies: std.sync.Mutex<Vec<StdinReply>> = std.sync.Mutex.new([])
-        let command = Command { text: "sleep 0.3; printf 'late\\n'", folder: root.clone(), timeout_ms: .None, tty: true }
+        let command = Command { text: "echo ready; until [ -e go ]; do sleep 0.05; done; sleep 0.3; echo late", folder: root.clone(), timeout_ms: .Some(60_000), tty: true }
         let result = try run_tty_command(
             ws,
             command,
             { => false },
-            { _ => () },
-            { => next_once_request(step) },
+            { text => shown.with { mut last => if text.contains("ready") { last = std.perf.now_ns() } } },
+            { => next_once_ready(root, shown, step) },
             { id, reply => keep_reply(replies, id, reply) },
         )
-        let _ = std.sync.Mutex.into_inner(move step)
+        let _ = (std.sync.Mutex.into_inner(move step), std.sync.Mutex.into_inner(move shown))
         let got = std.sync.Mutex.into_inner(move replies)
         let out = result?
         assert got.len() == 1 && got[0].output.contains("late")
@@ -317,22 +321,24 @@ test "Ctrl+C ends a program in a terminal" {
         let root = std.r#test.TempDir.path(dir)
         let ws = workspace(root)
         let ready = std.sync.Mutex.new(false)
-        let state = std.sync.Mutex.new((0u64, 0u64))
+        let sent = std.sync.Mutex.new(false)
         let replies: std.sync.Mutex<Vec<StdinReply>> = std.sync.Mutex.new([])
-        let command = Command { text: "(trap '' HUP; while true; do printf x >> beat; sleep 0.05; done) & while [ ! -s beat ]; do sleep 0.01; done; echo ready; sleep 30", folder: root.clone(), timeout_ms: .None, tty: true }
+        // Then bash waits without starting anything. While it starts a program, which takes long on a busy Windows, it
+        // takes a Ctrl+C for one that the program heard, and goes on.
+        let command = Command { text: "(trap '' HUP; while true; do printf x >> beat; sleep 0.05; done) & while [ ! -s beat ]; do sleep 0.01; done; echo ready; wait", folder: root.clone(), timeout_ms: .None, tty: true }
         let result = try run_tty_command(
             ws,
             command,
             { => false },
             { text => if text.contains("ready") { ready.with { mut r => r = true } } },
-            { => next_ctrl_c(ready, state) },
-            { id, reply => keep_reply_and_free(replies, state, id, reply) },
+            { => next_ctrl_c(ready, sent) },
+            { id, reply => keep_reply(replies, id, reply) },
         )
         let _ = std.sync.Mutex.into_inner(move ready)
-        let _ = std.sync.Mutex.into_inner(move state)
+        let _ = std.sync.Mutex.into_inner(move sent)
         let got = std.sync.Mutex.into_inner(move replies)
         let out = result?
-        assert out.1 != 0 && !got.is_empty()
+        assert out.1 != 0 && got.len() == 1
         assert beat_stopped("${root}/beat", 800)
     }
 }
@@ -343,7 +349,8 @@ test "a background child that ignores SIGHUP ends with the main command" {
         defer std.r#test.TempDir.close_quiet(move dir)
         let root = std.r#test.TempDir.path(dir)
         let ws = workspace(root)
-        let command = Command { text: "(trap '' HUP; while true; do printf x >> beat; sleep 0.05; done) & while [ ! -s beat ]; do sleep 0.01; done; exit 0", folder: root.clone(), timeout_ms: .Some(20_000), tty: true }
+        // It waits without starting programs, which is slow on a busy computer and kept the child from its turn.
+        let command = Command { text: "(trap '' HUP; while true; do printf x >> beat; sleep 0.05; done) & until [ -s beat ]; do read -rt 0.1 _; done; exit 0", folder: root.clone(), timeout_ms: .Some(60_000), tty: true }
         let out = run_tty_command(ws, command, { => false }, { _ => () }, { => .None }, { _, _ => () })?
         assert out.1 == 0
         assert beat_stopped("${root}/beat", 800)
@@ -358,23 +365,23 @@ test "wrapped lines keep coming after the scrollback is full" {
         lines.push("line ${i} ${pad}")
     }
     p.feed(std.bytes.of_str("${std.text.join(lines, "\r\n")}\r\n"))
-    let first = p.take_new()
+    let first = p.take_new(gambit.secrets.Vault {})
     assert !first.is_empty() && first.contains("line 2499")
     p.feed(std.bytes.of_str("after\r\n"))
-    let next = p.take_new()
+    let next = p.take_new(gambit.secrets.Vault {})
     assert next == "after"
 }
 
 priv fn told(mut p: Plain, text: str) -> str {
     let _ = p.feed(std.bytes.of_str(text))
-    p.take_new()
+    p.take_new(gambit.secrets.Vault {})
 }
 
 test "a screen that is cleared or redrawn is told again, once" {
     let p = Plain.new()
     assert told(mut p, "run 0\r\nFound 3 errors\r\nWatching\r\n") == "run 0\nFound 3 errors\nWatching"
     assert told(mut p, "\x1b[2J\x1b[3J\x1b[Hrun 1\r\nFound 1 errors\r\nWatching\r\n") == "${REDRAWN}\nrun 1\nFound 1 errors\nWatching"
-    assert p.take_new().is_empty()
+    assert p.take_new(gambit.secrets.Vault {}).is_empty()
     // The same again is a new run all the same.
     assert told(mut p, "\x1b[2J\x1b[Hrun 1\r\nFound 1 errors\r\nWatching\r\n").starts_with(REDRAWN)
     // More lines than before, and none.
@@ -405,7 +412,7 @@ test "lines that are left out are counted" {
     let first = text.lines()[1].clone()
     let count = std.num.parse_u64(first) ?? 0
     assert count > 1 && text.starts_with("[${count - 1} earlier lines left out]\n${count}\n") && text.ends_with("\n2999\n3000")
-    assert p.full().starts_with("[${count - 1} earlier lines left out]\n") && told(mut p, "more\r\n") == "more"
+    assert p.full(gambit.secrets.Vault {}).starts_with("[${count - 1} earlier lines left out]\n") && told(mut p, "more\r\n") == "more"
     assert p.history.len() <= KEPT_LINES
 }
 
@@ -424,7 +431,7 @@ test "wrapped lines are neither doubled nor cut, wherever the reads and the scre
             let _ = p.feed(bytes[at..end])
             at = end
         }
-        got = p.full()
+        got = p.full(gambit.secrets.Vault {})
         assert got == whole.replace("\r\n", "\n").trim_end()
         // And when they are told bit by bit.
         let q = Plain.new()
@@ -453,7 +460,7 @@ test "a full-screen program shows its screen, and then the lines go on where the
         assert told(mut p, "line ${i}\r\n") == "line ${i}"
     }
     assert told(mut p, "\x1b[?1049h\x1b[2J\x1b[Hpage 1") == "${FULL_SCREEN}\npage 1"
-    assert p.take_new().is_empty()
+    assert p.take_new(gambit.secrets.Vault {}).is_empty()
     assert told(mut p, "\x1b[2J\x1b[Hpage 2") == "${FULL_SCREEN}\npage 2"
     assert told(mut p, "\x1b[?1049l").is_empty()
     assert told(mut p, "back\r\n") == "back"

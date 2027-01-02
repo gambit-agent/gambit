@@ -1,0 +1,171 @@
+/// In the list of `/resume`, typing also finds what was said. Titles are filtered here and at once. The text
+/// of all conversations is searched by a task of its own, and what it finds comes below the titles.
+namespace gambit.tui
+
+/// Fewer letters than this are in nearly every conversation.
+const LEAST_LETTERS: u64 = 3
+
+/// A search starts when nothing was typed for so long. Until then the next letter would only end it.
+const TYPING_NS: u64 = 80_000_000
+
+/// A saved conversation as the list shows it.
+fn session_choice(summary: gambit.session.Summary) -> Choice needs { std.sys.Clock } {
+    let imported = if summary.imported.is_empty() { "" } else { " · imported from ${summary.imported}" }
+    let id = summary.id[0..summary.id.floor_char_boundary(8)]
+    Choice { id: summary.id.clone(), label: summary.title.clone(), detail: "${id} · updated ${local_text(summary.updated)} · ${summary.messages} msgs${imported}" }
+}
+
+/// The same with the sentence that was found in place of the date.
+fn found_choice(found: gambit.session.Found) -> Choice needs { std.sys.Clock } {
+    let one = session_choice(found.summary)
+    for passage in found.passages {
+        if !(passage.by is .Title) {
+            return Choice { detail: passage.text.clone(), around: .Some(passage.at), ..one }
+        }
+    }
+    one
+}
+
+/// Has the text searched for what is typed now, when that is enough and has changed. Only in the list of
+/// conversations.
+fn look_for_said(mut s: AppState) {
+    if s.picker != .Some(PickerKind.Session) {
+        return
+    }
+    let typed = s.picker_query.text().trim().clone()
+    let query = if std.text.char_count(typed) < LEAST_LETTERS { "" } else { typed }
+    if query == s.said_query {
+        return
+    }
+    if query.is_empty() {
+        return forget_said(mut s)
+    }
+    // What is on the screen and still right stays, or the list would jump with every letter.
+    let words = query.split_whitespace()
+    s.said_items.retain { item => gambit.session.has_words(if item.around.is_some() { item.detail } else { item.label }, words) }
+    s.said_running = true
+    s.said_query = query.clone()
+    s.chores.push(.FindSaid(query))
+}
+
+/// Forgets what was found, and ends a search that runs.
+fn forget_said(mut s: AppState) {
+    if s.said_running {
+        s.chores.push(.FindSaid(""))
+    }
+    s.said_running = false
+    s.said_query = ""
+    s.said_items = []
+}
+
+/// Id of the row that is selected, or nothing without rows.
+fn selected_id(s: AppState) -> str {
+    let rows = picker_rows(s)
+    if rows.is_empty() { "" } else { rows[s.picker_index % rows.len()].id.clone() }
+}
+
+/// Selects `id` again after the rows have changed: what Enter opens must be what was marked on the screen.
+/// When it is gone, the first row is marked instead, as after typing.
+fn select_again(mut s: AppState, id: str) { s.picker_index = picker_rows(s).find_index({ row => row.id == id }) ?? 0 }
+
+/// Takes what was found, unless something else has been typed since or the list is closed.
+fn take_said(mut s: AppState, query: str, items: Vec<Choice>) {
+    if s.picker == .Some(PickerKind.Session) && !query.is_empty() && query == s.said_query {
+        let id = selected_id(s)
+        s.said_running = false
+        s.said_items = items.clone()
+        select_again(mut s, id)
+    }
+}
+
+/// Takes the titles. They come again when the list was closed and opened in the meantime.
+fn take_sessions(mut s: AppState, items: Vec<Choice>) {
+    if s.picker == .Some(PickerKind.Session) {
+        let id = selected_id(s)
+        s.picker_loading = false
+        s.picker_items = items.clone()
+        select_again(mut s, id)
+    }
+}
+
+/// Adds what was found to the rows with fitting titles, each conversation once.
+fn add_said(s: AppState, mut rows: Vec<Choice>) {
+    if s.said_items.is_empty() {
+        return
+    }
+    let shown = std.Set.new<str>()
+    for row in rows {
+        shown.insert(row.id.clone())
+    }
+    for item in s.said_items {
+        if !shown.contains(item.id) {
+            rows.push(item.clone())
+        }
+    }
+}
+
+/// `text` without its beginning when what stands at `at` would be out of sight in `cols` columns.
+fn in_sight(text: str, at: u64, cols: u64) -> str {
+    // Room for the word itself and a little after it.
+    if gambit.markdown.width_of(text) <= cols || gambit.markdown.width_of(text[0..at]) + cols / 2 <= cols {
+        return text.clone()
+    }
+    let from = at
+    let room = cols / 3
+    while from > 0 {
+        let before = text.prev_grapheme(from)
+        let width = gambit.markdown.width_of(text[before..from])
+        // One column for the mark.
+        if width + 1 > room {
+            break
+        }
+        room -= width
+        from = before
+    }
+    if from == 0 { text.clone() } else { "…${text[from..]}" }
+}
+
+fn query_of(chore: Chore) -> str { if chore is .FindSaid(query) { query.clone() } else { "" } }
+
+/// The words to look for once nothing was typed for a moment, or nothing when `finds` is closed.
+fn settled(finds: std.sync.Channel<Chore>, first: str) -> Option<str> {
+    let query = first.clone()
+    loop {
+        match finds.recv_timeout(TYPING_NS) {
+            .Ok(newer) => query = query_of(newer),
+            .Err(.Closed) => return .None,
+            .Err(_) => return .Some(query),
+        }
+    }
+}
+
+fn search_said(line: Line, data_dir: str, root: str, query: str, vault: gambit.secrets.Vault) needs { terminal.TermWakeSys, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    // Old conversations can have keys in them, and a screen is easily shared.
+    vault.look()
+    let all = provide { gambit.session.Hiding.Keys(vault) } { gambit.session.search(data_dir, root, true, query.split_whitespace()) }
+    let items: Vec<Choice> = []
+    for found in all {
+        items.push(found_choice(found))
+    }
+    if !std.tasks.scope_cancelled() {
+        tell(line, Msg.SaidFound { query: query.clone(), items })
+    }
+}
+
+/// Searches what was said, for the words that came last, until `finds` is closed. Apart from all other work,
+/// for it can take a while. New words end a search for others.
+pub fn find_said(finds: std.sync.Channel<Chore>, inbox: std.sync.Sink<Msg>, waker: terminal.Waker, data_dir: str, root: str, vault: gambit.secrets.Vault) needs { terminal.TermWakeSys, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let next = (try finds.recv()).ok()
+    while next is .Some(chore) {
+        let .Some(query) = settled(finds, query_of(chore)) else { return }
+        if query.is_empty() {
+            next = (try finds.recv()).ok()
+            continue
+        }
+        scope {
+            let search = fork { search_said(Line { inbox, waker }, data_dir, root, query, vault) }
+            next = (try finds.recv()).ok()
+            std.tasks.Task.cancel(move search)
+        }
+    }
+}

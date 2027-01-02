@@ -3,10 +3,10 @@
 namespace gambit.permissions
 
 /// Programs that cannot write or run anything, whatever their arguments.
-const HARMLESS: [str; 41] = [
-    "[", "basename", "cat", "cd", "cmp", "comm", "cut", "df", "diff", "dirname", "du", "echo", "false", "fold", "grep", "head",
-    "id", "jq", "ls", "md5sum", "nl", "od", "printenv", "printf", "pwd", "readlink", "realpath", "sha1sum", "sha256sum",
-    "sha512sum", "stat", "strings", "tail", "test", "tr", "true", "type", "uname", "wc", "which",
+const HARMLESS: [str; 38] = [
+    "basename", "cat", "cd", "cmp", "comm", "cut", "df", "diff", "dirname", "du", "echo", "false", "fold", "grep", "head",
+    "id", "jq", "ls", "md5sum", "nl", "od", "printenv", "pwd", "readlink", "realpath", "sha1sum", "sha256sum",
+    "sha512sum", "stat", "strings", "tail", "tr", "true", "type", "uname", "wc", "which",
     "whoami",
 ]
 
@@ -23,14 +23,14 @@ struct Care {
 
 const WITH_CARE: [Care; 6] = [
     Care { program: "date", letters: "s", valued: "Idfr", names: "--set" },
-    Care { program: "file", letters: "C", valued: "FPefm", names: "--compile" },
+    Care { program: "file", letters: "CzZ", valued: "FPefm", names: "--compile --uncompress --uncompress-noreport" },
     Care { program: "find", names: "-delete -exec -execdir -ok -okdir -fls -fprint -fprint0 -fprintf" },
     Care { program: "rg", letters: "z", valued: "ABCEMTdefgjmrt", names: "--pre --pre-glob --hostname-bin --search-zip" },
     Care { program: "sort", letters: "oT", valued: "Skt", names: "--output --compress-program --temporary-directory" },
     Care { program: "tree", letters: "oR", names: "" },
 ]
 
-const GIT_CARE: Care = Care { program: "git", names: "--output --ext-diff --textconv --open-files-in-pager" }
+const GIT_CARE: Care = Care { program: "git", names: "--output --ext-diff --textconv --filters --open-files-in-pager --help" }
 
 /// `-O` opens what was found in a program. Elsewhere in git it names a file to read.
 const GIT_GREP_CARE: Care = Care { program: "git grep", letters: "O", valued: "ABCefm", names: "" }
@@ -116,8 +116,9 @@ fn has_harmful(args: [str], care: Care) -> bool {
     false
 }
 
-/// `git branch` and `git tag` list with these arguments; a plain name would create one.
-fn only_lists(args: [str]) -> bool {
+/// `git branch` and `git tag` list with these arguments; a plain name would create one. For an old `git branch` that
+/// is so behind `-l` as well, when `for_branches`.
+fn only_lists(args: [str], for_branches: bool) -> bool {
     let skip = false
     let listing = false
     for arg in args {
@@ -133,7 +134,7 @@ fn only_lists(args: [str]) -> bool {
             }
             return false
         }
-        listing = listing || name == "-l" || name == "--list"
+        listing = listing || (name == "-l" && !for_branches) || name == "--list"
         skip = one_of(arg, GIT_VALUE_OPTIONS)
     }
     true
@@ -146,9 +147,10 @@ fn git_reads(args: [str]) -> bool {
     let rest = args[1..]
     let action = if rest.is_empty() { "" } else { rest[0].clone() }
     match args[0] {
-        "branch" => only_lists(rest),
-        "tag" => only_lists(rest),
-        "remote" => one_of(action, ["", "-v", "--verbose", "show", "get-url"]),
+        "branch" => only_lists(rest, true),
+        "tag" => only_lists(rest, false),
+        // `show` asks the server.
+        "remote" => one_of(action, ["", "-v", "--verbose", "get-url"]),
         "config" => one_of(action, ["--get", "--get-all", "--get-regexp", "--get-urlmatch", "--list", "-l"]),
         "stash" => one_of(action, ["list", "show"]),
         "worktree" => action == "list",
@@ -176,11 +178,33 @@ fn sed_prints(args: [str]) -> bool {
     true
 }
 
-fn command_reads(words: [str]) -> bool {
-    let program = program_name(words[0])
+/// The name of a program that is found where programs are. `./cat` is whatever the project has there.
+fn known_program(word: str) -> str {
+    for folder in ["/usr/bin/", "/bin/"] {
+        if word.starts_with(folder) && !word[folder.len()..].contains("/") {
+            return word[folder.len()..].clone()
+        }
+    }
+    if word.contains("/") || word.contains("\\") { "" } else { program_name(word) }
+}
+
+/// `is_loose` when the shell may make options of one of the words.
+fn command_reads(words: [str], is_loose: bool) -> bool {
+    let program = known_program(words[0])
     let args = words[1..]
     if one_of(program, HARMLESS) {
         return true
+    }
+    // What is behind the first word is only printed. `-v` sets a variable, and runs what stands in its brackets.
+    if program == "printf" {
+        return !args.is_empty() && !args[0].starts_with("-") && !(is_loose && args[0].contains("$$")) && !args[0].starts_with("*") && !args[0].starts_with("?") && !args[0].starts_with("[")
+    }
+    if is_loose {
+        return false
+    }
+    // So does `-v` here, wherever it stands.
+    if program == "test" || program == "[" {
+        return !args.any({ arg => arg == "-v" || arg == "-R" || hides_option(arg) })
     }
     for care in WITH_CARE {
         if care.program == program {
@@ -210,17 +234,42 @@ pub fn is_read_only(command: str) -> bool {
             let target = if i + 1 < count && reading.pieces[i + 1] is .Word(word) { word.clone() } else { "" }
             let to_stream = op.starts_with(">&") && op.len() > 2
             let to_nowhere = target == "/dev/null" && (op == ">" || op == ">>" || op == "&>" || op == "&>>")
-            if !to_stream && !to_nowhere && !(op == "<" && !target.is_empty()) {
+            // Behind `<`, `/dev/tcp/host/80` is a connection.
+            let from_file = op == "<" && !target.is_empty() && !target.starts_with("/dev/") && !target.contains("$$")
+            if !to_stream && !to_nowhere && !from_file {
                 return false
             }
         }
     }
-    let commands = simple_commands(reading)
-    for words in commands {
-        // Settings can make a harmless program run another, as `GIT_EXTERNAL_DIFF` does.
-        if is_assignment(words[0]) || !command_reads(words) {
-            return false
+    let commands = with_loose(reading)
+    // Settings can make a harmless program run another, as `GIT_EXTERNAL_DIFF` does.
+    !commands.is_empty() && commands.all { one => !is_assignment(one.0[0]) && command_reads(one.0, one.1) }
+}
+
+/// `simple_commands`, each with whether the shell may make options of one of its words. Behind `--` nothing is an option
+/// any more, but for programs without such a mark.
+fn with_loose(reading: Reading) -> Vec<(Vec<str>, bool)> {
+    let out: Vec<(Vec<str>, bool)> = [([], false)]
+    let (is_over, is_target) = (false, false)
+    for i in 0..reading.pieces.len() {
+        let last = out.len() - 1
+        match reading.pieces[i] {
+            .Word(word) => {
+                if !is_target {
+                    out[last].1 = out[last].1 || (reading.loose.contains(i) && !is_over && !out[last].0.is_empty())
+                    is_over = is_over || (word == "--" && !out[last].0.is_empty() && !one_of(known_program(out[last].0[0]), ["[", "find", "test"]))
+                    out[last].0.push(word.clone())
+                }
+                is_target = false
+            }
+            .End => {
+                out.push(([], false))
+                is_over = false
+                is_target = false
+            }
+            .Redirect(op) => is_target = !op.contains("&") || op == "&>" || op == "&>>",
         }
     }
-    !commands.is_empty()
+    out.retain { one => !one.0.is_empty() }
+    out
 }

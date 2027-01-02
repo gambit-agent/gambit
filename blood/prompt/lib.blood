@@ -3,6 +3,9 @@ namespace gambit.prompt
 
 const WORKSPACE_FILE: str = "system.prompt.md"
 const WORKSPACE_HEADER: str = "## Workspace system prompt additions (from system.prompt.md)\n\nThe workspace provides the following additional system prompt instructions. They supplement the built-in instructions above."
+const SNAPSHOT: str = "The git details are a snapshot and do not update while you work."
+/// Name of what makes a conversation begin anew when it changes.
+pub const FIXED: str = "fixed"
 const DOC_SEPARATOR: str = "\n\n--- project-doc ---\n\n"
 
 /// Which project documents are read, and how much of them.
@@ -23,25 +26,27 @@ fn leads_out(top: str, path: str) -> bool needs { std.sys.Fs } {
 }
 
 /// The text of a file of the project, or nothing when it is a link that must not be followed, which
-/// `skipped` then names.
-fn read_own(top: str, path: str, limits: DocLimits, mut skipped: Vec<str>) -> str needs { std.sys.Fs } {
-    if !limits.follows_links && leads_out(top, path) {
-        skipped.push(gambit.paths.display(top, path))
+/// `skipped` then names. With why not even a folder that is trusted has it read, if that is so.
+fn read_own(top: str, path: str, limits: DocLimits, mut skipped: Vec<(str, str)>) -> str needs { std.sys.Fs } {
+    let why = gambit.paths.why_not_here(top, path)
+    if !why.is_empty() || (!limits.follows_links && leads_out(top, path)) {
+        skipped.push((gambit.paths.display(top, path), why))
         return ""
     }
     gambit.files.read(path) ?? ""
 }
 
-/// Whether a workspace file is a copy of the built-in prompt, perhaps of another version: the
-/// repository of Gambit has one.
-fn is_copy(text: str) -> bool {
-    text.trim() == BUILTIN.trim() || (text.starts_with(ORIGINAL_START) && text.len() < ORIGINAL_LENGTH + ORIGINAL_LENGTH / 10)
-}
+/// How the built-in prompt of older versions started, and about how long it was.
+const ORIGINAL_START: str = "You are Gambit, an AI coding agent running in the Gambit CLI"
+const ORIGINAL_LENGTH: u64 = 17_000
+
+/// Whether a workspace file is a copy of the built-in prompt of an older version, as projects had one.
+fn is_copy(text: str) -> bool { text.starts_with(ORIGINAL_START) && text.len() < ORIGINAL_LENGTH + ORIGINAL_LENGTH / 10 }
 
 /// The built-in prompt with the workspace's `system.prompt.md`, which adds to it, or replaces it
 /// when its header says `mode: replace`.
-fn base(root: str, limits: DocLimits, mut skipped: Vec<str>) -> str needs { std.sys.Fs } {
-    let own = BUILTIN.trim()
+fn base(root: str, limits: DocLimits, mut skipped: Vec<(str, str)>) -> str needs { std.sys.Fs } {
+    let own = PLACE
     let doc = gambit.files.parse(read_own(gambit.paths.project_root(root), gambit.paths.join(root, WORKSPACE_FILE), limits, mut skipped).trim())
     let text = doc.body.trim()
     if text.is_empty() {
@@ -70,7 +75,7 @@ fn folders_down_to(root: str) -> Vec<str> needs { std.sys.Fs } {
 }
 
 /// `AGENTS.md` of every folder on the way to `root`, the general ones first.
-fn project_docs(root: str, limits: DocLimits, mut skipped: Vec<str>) -> str needs { std.sys.Fs } {
+fn project_docs(root: str, limits: DocLimits, mut skipped: Vec<(str, str)>, mut read: Vec<str>) -> str needs { std.sys.Fs } {
     let left = limits.max_bytes
     let parts: Vec<str> = []
     let names: Vec<str> = ["AGENTS.md"]
@@ -89,6 +94,7 @@ fn project_docs(root: str, limits: DocLimits, mut skipped: Vec<str>) -> str need
             if !kept.trim().is_empty() {
                 left -= kept.len()
                 parts.push(kept)
+                read.push(gambit.paths.display(root, path))
             }
             // One file per folder.
             break
@@ -108,15 +114,15 @@ pub struct Briefing {
     pub instructions: str,
     /// Documents of the project.
     pub docs: str,
+    /// Where they come from.
+    pub doc_files: Vec<str> = [],
     /// Which of them were not read, because they are links that lead out of the project.
-    pub skipped: Vec<str> = [],
+    pub skipped: Vec<(str, str)> = [],
     limits: DocLimits = DocLimits {},
     /// Text the user adds for this run.
     pub additions: Vec<str> = [],
     /// Someone can answer questions and approve plans.
     pub can_ask: bool = false,
-    /// Prompts can come later by themselves.
-    pub can_schedule: bool = true,
     /// Further folders the user works in.
     pub others: Vec<str> = [],
     /// Top folder of the repository around `root`, when the file tools reach it.
@@ -125,18 +131,20 @@ pub struct Briefing {
     pub next_steps: bool = true,
     /// What the conversation is to reach, for the model to read.
     pub goal: str = "",
-    /// What `describe_environment` said, and on which day.
+    /// What was found out about the surroundings, about the computer and about git, and on which day.
     environment: str = "",
+    repository_state: str = "",
     day: str = "",
     /// The git of Gambit's own calls.
     pub git: gambit.sandbox.Git = gambit.sandbox.Git {},
 }
 
 pub fn Briefing.new(root: str, version: str, memory: gambit.memory.Store, limits: DocLimits) -> Briefing needs { std.sys.Fs } {
-    let skipped: Vec<str> = []
+    let skipped: Vec<(str, str)> = []
     let instructions = base(root, limits, mut skipped)
-    let docs = project_docs(root, limits, mut skipped)
-    Briefing { root: root.clone(), version: version.clone(), memory: memory.clone(), instructions, docs, skipped, limits: limits.clone() }
+    let doc_files: Vec<str> = []
+    let docs = project_docs(root, limits, mut skipped, mut doc_files)
+    Briefing { root: root.clone(), version: version.clone(), memory: memory.clone(), instructions, docs, doc_files, skipped, limits: limits.clone() }
 }
 
 /// Reads the documents of the project again, with links that lead out of it: it is trusted now.
@@ -145,9 +153,11 @@ pub fn Briefing.trust(mut briefing: Briefing) needs { std.sys.Fs } {
         return
     }
     briefing.limits.follows_links = true
-    let none: Vec<str> = []
+    let none: Vec<(str, str)> = []
     briefing.instructions = base(briefing.root, briefing.limits, mut none)
-    briefing.docs = project_docs(briefing.root, briefing.limits, mut none)
+    let read: Vec<str> = []
+    briefing.docs = project_docs(briefing.root, briefing.limits, mut none, mut read)
+    briefing.doc_files = read
     briefing.skipped = none
 }
 
@@ -158,9 +168,28 @@ pub fn Briefing.refresh(mut briefing: Briefing) { briefing.day = "" }
 fn Briefing.look_around(mut briefing: Briefing) needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
     let today = local_day()
     if briefing.day != today {
-        briefing.environment = describe_environment(briefing.root, today, briefing.git)
+        briefing.environment = describe_computer(briefing.root)
+        briefing.repository_state = describe_repository(briefing.root, briefing.git)
         briefing.day = today
     }
+}
+
+/// All about the surroundings, for someone who is told once.
+fn Briefing.whole_environment(briefing: Briefing) -> str { "${briefing.environment}\n- Today's date: ${briefing.day}\n${briefing.repository_state}\n\n${SNAPSHOT}" }
+
+/// How git stood when the prompt was written, for the first message since a conversation was opened. In the
+/// system prompt it would cost everything the provider has cached each time the conversation is opened
+/// again. Empty before `text`.
+pub fn Briefing.git_state(briefing: Briefing) -> str { if briefing.repository_state.is_empty() { "" } else { "${briefing.repository_state}\n${SNAPSHOT}" } }
+
+/// What can change while a conversation goes on, by what it is about. It is in the system prompt as it was
+/// at the start; see `gambit.agent` for how the model hears of a change.
+pub fn Briefing.changing(briefing: Briefing) -> Vec<(str, str)> needs { std.sys.Fs } {
+    [
+        ("goal", briefing.goal.clone()), ("memories", briefing.memory.describe(briefing.memory.list())), ("folders", briefing.other_folders()),
+        // With other instructions it begins anew.
+        (FIXED, "${std.hash.fnv1a("${briefing.guidance()}${std.text.join(briefing.additions, "")}")} ${briefing.next_steps} ${briefing.can_ask}"),
+    ]
 }
 
 /// The instructions with the project's documents.
@@ -186,17 +215,10 @@ pub fn Briefing.agent_text(mut briefing: Briefing, with_docs: bool) -> str needs
         if with_docs { briefing.guidance() } else { briefing.instructions.clone() },
         briefing.goal.clone(),
         briefing.memory.describe(briefing.memory.list()),
-        briefing.environment.clone(),
+        briefing.whole_environment(),
         briefing.other_folders(),
     ]
     std.text.join(parts.filter { part => !part.trim().is_empty() }, "\n\n")
-}
-
-/// Letters of the system prompt: the instructions, the project's documents and the memories.
-pub fn Briefing.sizes(mut briefing: Briefing, model: str) -> (u64, u64, u64) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
-    let docs = briefing.docs.len()
-    let memory = briefing.memory.describe(briefing.memory.list()).len()
-    (briefing.text(model).len() - docs - memory, docs, memory)
 }
 
 /// The system prompt for a turn. Memories are read every time, so that one saved or edited
@@ -205,17 +227,13 @@ pub fn Briefing.text(mut briefing: Briefing, model: str) -> str needs { std.sys.
     briefing.look_around()
     let parts: Vec<str> = [briefing.guidance()]
     // Instructions that replace the built-in ones say themselves how to work.
-    if briefing.can_ask && briefing.instructions.starts_with(BUILTIN.trim()) {
-        parts.push(if briefing.can_schedule { "${SCHEDULE.trim()}\n\n${ASKING.trim()}" } else { ASKING.trim().clone() })
-        if briefing.next_steps {
-            parts.push(NEXT_STEPS.trim().clone())
-        }
+    if briefing.can_ask && briefing.next_steps && briefing.instructions.starts_with(PLACE) {
+        parts.push(NEXT_STEPS.trim().clone())
     }
     parts.push(briefing.goal.clone())
     for text in briefing.additions {
         parts.push(text.clone())
     }
-    parts.push(gambit.memory.POLICY.trim().clone())
     parts.push(briefing.memory.describe(briefing.memory.list()))
     parts.push(briefing.environment.clone())
     parts.push(briefing.other_folders())

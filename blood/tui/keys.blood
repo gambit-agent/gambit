@@ -76,7 +76,19 @@ pub fn handle_event(mut s: AppState, ev: terminal.Event, bytes: [u8], now: u64) 
     if ev is .Key { .. } | .Paste(_) | .Mouse { .. } | .Focus(_) {
         s.active_at = now
     }
-    match ev {
+    let is_user = match ev {
+        .Key { kind, .. } => kind != terminal.KEY_RELEASE,
+        .Mouse { kind, .. } => kind == terminal.MOUSE_PRESS,
+        .Paste(_) => true,
+        .Focus(gained) => gained,
+        _ => false,
+    }
+    if ev is .Key { .. } | .Paste(_) && is_user {
+        // Not every terminal says so again after a stop, and nobody types into a window behind others.
+        s.focused = true
+    }
+    let is_news = is_user && note_seen(mut s)
+    let action = match ev {
         .Key { code, mods, kind, .. } => handle_key(mut s, tui.KeyEvent { code, mods, kind }),
         .Paste(span) => {
             let off = span.off.to_u64()
@@ -92,8 +104,17 @@ pub fn handle_event(mut s: AppState, ev: terminal.Event, bytes: [u8], now: u64) 
             s.focused = gained
             tui.Action.Redraw
         }
+        .TermVersion => {
+            s.caller.learn(ev, bytes)
+            tui.Action.None
+        }
+        .Unknown(span) => {
+            s.caller.learn(ev, bytes)
+            if s.signal.hear(span, bytes) { tui.Action.Redraw } else { tui.Action.None }
+        }
         _ => tui.Action.None,
     }
+    if is_news && action == tui.Action.None { tui.Action.Redraw } else { action }
 }
 
 fn stop_turn(mut s: AppState) {
@@ -536,6 +557,9 @@ fn show_input(mut s: AppState, text: str) {
 fn begin_turn(mut s: AppState, move job: Job) {
     s.busy = true
     s.busy_since = s.now
+    s.signal.outcome = .Idle
+    s.caller.is_loop = job is .RunLoop
+    s.signal.counts = !(job is .Rewind | .Redo | .Fork)
     s.paused = false
     s.offer = ""
     s.jobs.push(job)
@@ -713,7 +737,7 @@ fn run_command(mut s: AppState, command: str) -> tui.Action {
             let titles: Vec<(str, str)> = s.tasks.filter { task => task.kind != gambit.agent.TaskKind.Side }.map { task => (task.id.clone(), task.title.clone()) }
             s.chores.push(.Cost { session: s.session.clone(), argument, titles })
         }
-        "/context" => s.chores.push(.Context { session: s.session.clone(), model: s.model.clone(), window: window_size(s), mode: s.mode }),
+        "/context" => s.chores.push(.Context { session: s.session.clone(), model: s.model.clone(), window: listed_window(s), mode: s.mode }),
         "/agents" => s.jobs.push(.ListRoles),
         "/sidebar" => {
             s.sidebar = !s.sidebar
@@ -777,9 +801,12 @@ pub fn paste(mut s: AppState, text: str) {
         if connect.page == ConnectPage.Typing {
             let _ = s.connect_input.paste(text)
         }
+    } else if s.picker.is_some() && !s.setting_typed.is_empty() {
+        let _ = s.setting_input.paste(text)
     } else if s.picker.is_some() {
         let _ = s.picker_query.paste(text)
         s.picker_index = 0
+        look_for_said(mut s)
     } else {
         hide_notice(mut s)
         // A terminal that pastes by itself, like Windows Terminal, has no text for an image and

@@ -6,7 +6,8 @@
 /// conversation would cost the provider's cache. Hooks and the user get the long one.
 namespace gambit.agent
 
-// All sizes stand here, in bytes. Results up to the first ones are sent whole. They follow from the prices
+// The sizes, in bytes, for windows that are large enough: what the window allows is never exceeded, see
+// `result_chars`. Results up to the first ones are sent whole. They follow from the prices
 // of the models: with 12,000 cut to 6,000, about every second result may be asked for again before it costs
 // more than it saves, with 8,000 only every fourth.
 
@@ -25,11 +26,6 @@ const SEARCH_PART: u64 = 6_000
 const SEARCH_ROW: u64 = 200
 /// From here on the name of a file is not repeated on every line.
 const GROUPED_SEARCH: u64 = 2_000
-/// A file that was read without saying which part, and what is left of a longer one. Smaller ones are not
-/// worth it: whoever names a file mostly needs it, and an outline instead of 3,500 tokens costs more than it
-/// saves as soon as the file is opened again in about two of three cases.
-const WHOLE_FILE: u64 = 45_000
-const FILE_HEAD: u64 = 30_000
 /// What an edit has changed. The model has just written it.
 const WHOLE_DIFF: u64 = 2_000
 
@@ -299,13 +295,14 @@ fn shorten_command(cfg: AgentConfig, command: str, text: str, by_hook: bool, roo
     let .Some(saved) = link else { return shorten_text(cfg, text, parts) }
     // The file has all the command printed, in its order. `text` has lost its middle already.
     let path = path_in(saved) ?? return .None
-    let all = std.text.from_utf8_lossy(std.sys.Fs.read(path) ?? return .None)
+    // Every line has to stay where it is, or the numbers would be wrong.
+    let all = cfg.workspace.vault.hide_lines(std.text.from_utf8_lossy(std.sys.Fs.read(path) ?? return .None))
     let cut = cut_rows(all, parts) ?? return .None
     .Some("exit_code: ${code}\n\noutput:\n${cut.text(path, gambit.tools.command_notes(text))}")
 }
 
 /// The headings of the rows left out, with their numbers. When there are too many, only the upper ones.
-fn headings(text: str, from: u64) -> str {
+fn headings(text: str, from: u64, most: u64) -> str {
     let found: Vec<(u64, str)> = []
     let at: u64 = 0
     let rows: u64 = 0
@@ -334,35 +331,25 @@ fn headings(text: str, from: u64) -> str {
                 out.push("${line}\n")
             }
         }
-        if out.len() <= PAGE_HEADINGS {
+        if out.len() <= most {
             return out
         }
     }
-    let end = out[..out.floor_char_boundary(PAGE_HEADINGS)].rfind("\n") ?? 0
+    let end = out[..out.floor_char_boundary(most)].rfind("\n") ?? 0
     out[..end].clone()
 }
 
 fn shorten_page(cfg: AgentConfig, shown: str, page: str) -> Option<str> needs { std.sys.Fs, std.sys.Random } {
-    if page.len() <= WHOLE_FETCHED {
+    let room = cfg.workspace.result_chars
+    if page.len() <= std.num.min(WHOLE_FETCHED, room) || room < LEAST_ROOM {
         return .None
     }
-    let cut = cut_rows(page, Parts { head: PAGE_HEAD, tail: 0, errors: 0 }) ?? return .None
+    let list_room = std.num.min(PAGE_HEADINGS, (room - AROUND) / 5)
+    let cut = cut_rows(page, Parts { head: std.num.min(PAGE_HEAD, room - AROUND - list_room), tail: 0, errors: 0 }) ?? return .None
     let path = save_text(cfg, page, WEB) ?? return .None
-    let list = headings(page, cut.from)
+    let list = headings(page, cut.from, list_room)
     let about = if list.is_empty() { "" } else { "\n\n[Headings further down, with their lines]\n${list.trim_end()}" }
     .Some("${gambit.web.with_part(shown, "${cut.head.trim_end()}${about}")}\n${cut.way(path)}")
-}
-
-/// Ends the first page of a file with a whole line and says where the next one begins.
-fn shorten_file(arguments: str, text: str) -> Option<str> {
-    let args = gambit.tools.parse_args<gambit.tools.ReadArgs>(arguments) ?? return .None
-    if text.len() <= WHOLE_FILE || args.offset.is_some() || args.limit.is_some() || !text.starts_with("<path>") || !text.contains("\n<type>file</type>\n") {
-        return .None
-    }
-    let end = text[..text.floor_char_boundary(FILE_HEAD)].rfind("\n") ?? return .None
-    let rest = text[end + 1..]
-    let next = std.num.parse_u64(rest[..rest.find(": ") ?? return .None]) ?? return .None
-    .Some("${text[..end]}\n\n(Lines 1-${next - 1} are shown, and there are more. Use offset=${next} to continue, or grep for the part you need.)\n</content>")
 }
 
 /// What was found in one file, as `line:text`.
@@ -403,8 +390,13 @@ fn hits_text(found: Vec<Hits>, most: u64) -> str {
 }
 
 /// Says the name of each file only once, and of a wide search only some lines for every file.
-fn shorten_search(cfg: AgentConfig, text: str) -> Option<str> needs { std.sys.Fs, std.sys.Random } {
-    if text.len() <= GROUPED_SEARCH {
+/// `said` are the lines at its end about what the search has left out. They stay.
+fn shorten_search(cfg: AgentConfig, given: str, said: str = "") -> Option<str> needs { std.sys.Fs, std.sys.Random } {
+    // A hook can have put something else in the place of the result.
+    let ending = if !said.is_empty() && given.ends_with("\n${said}") { "\n${said}" } else { "" }
+    let text = given[..given.len() - ending.len()]
+    let room = cfg.workspace.result_chars
+    if text.len() <= std.num.min(GROUPED_SEARCH, room) {
         return .None
     }
     let found: Vec<Hits> = []
@@ -424,32 +416,34 @@ fn shorten_search(cfg: AgentConfig, text: str) -> Option<str> needs { std.sys.Fs
         count += 1
     }
     if found.is_empty() {
-        return .None
+        // Names of files, which have nothing that could be said only once.
+        return if text.len() > room && room < gambit.tools.MAX_RESULT_CHARS { shorten_names(cfg, text, ending) } else { .None }
     }
     let whole = "${hits_text(found, std.u64.MAX)}${others}".trim_end().clone()
-    let grouped: Option<str> = if whole.len() < text.len() { .Some(whole.clone()) } else { .None }
-    if whole.len() <= WHOLE_SEARCH {
+    let grouped: Option<str> = if whole.len() < text.len() { .Some("${whole}${ending}") } else { .None }
+    if whole.len() <= std.num.min(WHOLE_SEARCH, room) {
         return grouped
     }
-    let path = save_text(cfg, text) ?? return grouped
+    let path = save_text(cfg, given) ?? return grouped
+    let most_bytes = std.num.min(SEARCH_PART, room - std.num.min(room / 2, 500 + ending.len()))
     for i in 0..found.len() {
         found[i].rows = found[i].rows.map { row => if row.len() > SEARCH_ROW { "${row[..row.floor_char_boundary(SEARCH_ROW)]}..." } else { row.clone() } }
     }
     let part = ""
     for most in [200u64, 100, 50, 20, 10, 5, 3, 2, 1] {
         part = hits_text(found, most)
-        if part.len() <= SEARCH_PART {
+        if part.len() <= most_bytes {
             break
         }
     }
     // Hundreds of files do not fit, and a line says more than a name.
     let files = found.len()
-    if part.len() > SEARCH_PART {
+    if part.len() > most_bytes {
         part = ""
         files = 0
         for file in found {
             let one = hits_text([file.clone()], 1)
-            if part.len() + one.len() > SEARCH_PART {
+            if part.len() + one.len() > most_bytes {
                 break
             }
             part.push("${if part.is_empty() { "" } else { "\n" }}${one}")
@@ -457,7 +451,18 @@ fn shorten_search(cfg: AgentConfig, text: str) -> Option<str> needs { std.sys.Fs
         }
     }
     let rest = if files < found.len() { " Of these files ${files} are shown." } else { "" }
-    .Some("${part}[${count} lines in ${found.len()} files fit${if others.is_empty() { "" } else { ", and the search ended early" }}.${rest} To see all of them: read or grep with path ${gambit.paths.to_slash(path)}, or search with a narrower pattern.]")
+    .Some("${part}[${count} lines in ${found.len()} ${if found.len() == 1 { "file" } else { "files" }} fit${if others.is_empty() { "" } else { ", and the search ended early" }}.${rest} To see all of them: read or grep with path ${gambit.paths.to_slash(path)}, or search with a narrower pattern.]${ending}")
+}
+
+/// The first names of a long list that fit, how many there are, and where all of them stand.
+fn shorten_names(cfg: AgentConfig, text: str, ending: str) -> Option<str> needs { std.sys.Fs, std.sys.Random } {
+    let path = save_text(cfg, "${text}${ending}") ?? return .None
+    let room = cfg.workspace.result_chars
+    let most = room - std.num.min(room / 2, 500 + ending.len())
+    let end = text[..text.floor_char_boundary(std.num.min(most, text.len()))].rfind("\n") ?? return .None
+    let is_cut = text.contains("\n[truncated")
+    let total = text.lines().filter({ line => !line.is_empty() && line != "..." && !line.starts_with("[truncated") }).len()
+    .Some("${text[..end]}\n[${text[..end].lines().len()} of ${if is_cut || ending.contains("(Stopped after ") { "more than " } else { "" }}${total} are shown. To see the others: read or grep with path ${gambit.paths.to_slash(path)}, or search with a narrower pattern.]${ending}")
 }
 
 /// Takes a long diff out of the result of an edit. What stays is where the changes are and what was removed,
@@ -465,7 +470,8 @@ fn shorten_search(cfg: AgentConfig, text: str) -> Option<str> needs { std.sys.Fs
 fn shorten_change(cfg: AgentConfig, text: str) -> Option<str> needs { std.sys.Fs, std.sys.Random } {
     let begin = "\n\nDiff:\n```diff\n"
     let at = text.find(begin) ?? return .None
-    if text.len() - at <= WHOLE_DIFF {
+    let room = cfg.workspace.result_chars
+    if text.len() - at <= std.num.min(WHOLE_DIFF, room) {
         return .None
     }
     let whole = text[at + begin.len()..].clone()
@@ -485,7 +491,7 @@ fn shorten_change(cfg: AgentConfig, text: str) -> Option<str> needs { std.sys.Fs
         } else if line.starts_with("-") && !places.is_empty() {
             gone += 1
             // The first ones, without a gap.
-            if shown + 1 == gone && removed.len() + line.len() < REMOVED {
+            if shown + 1 == gone && removed.len() + line.len() < std.num.min(REMOVED, room / 4) {
                 removed.push("${line}\n")
                 shown += 1
             }
@@ -501,17 +507,14 @@ fn shorten_change(cfg: AgentConfig, text: str) -> Option<str> needs { std.sys.Fs
 /// it there: then only that may be shown and saved, not what the tool itself returned. `room` is what a
 /// command may take in this step.
 fn shorten(cfg: AgentConfig, call: gambit.providers.ToolCall, result: gambit.tools.ToolResult, by_hook: bool, room: u64) -> Option<str> needs { std.sys.Fs, std.sys.Random } {
-    if cfg.long_results {
-        return .None
-    }
     let text = result.text
     match gambit.tools.canonical_id(call.function.name) {
         "bash" => shorten_command(cfg, gambit.tools.call_facts(call.function.name, call.function.arguments).command, text, by_hook, room),
-        "read" => shorten_file(call.function.arguments, text),
         // In a saved file there is only one name, and that is left out already.
-        "grep" => if saved_target(cfg, "grep", call.function.arguments).is_some() { .None } else { shorten_search(cfg, text) },
+        "grep" => if saved_target(cfg, "grep", call.function.arguments).is_some() { .None } else { shorten_search(cfg, text, result.note) },
+        "glob" => shorten_search(cfg, text, result.note),
         "edit" | "write" => shorten_change(cfg, text),
         "webFetch" => if by_hook { .None } else { shorten_page(cfg, text, result.whole) },
-        name => if (name.starts_with("mcp__") || name == "call-mcp-tool" || name == "read-mcp-resource") && text.len() > WHOLE_FETCHED { shorten_text(cfg, text, if result.ok { USUAL } else { OF_FAILED }) } else { .None },
+        name => if (name.starts_with("mcp__") || name == "call-mcp-tool" || name == "read-mcp-resource") && text.len() > std.num.min(WHOLE_FETCHED, cfg.workspace.result_chars) && cfg.workspace.result_chars >= LEAST_ROOM { shorten_text(cfg, text, (if result.ok { USUAL } else { OF_FAILED }).within(cfg.workspace.result_chars)) } else { .None },
     }
 }

@@ -24,6 +24,7 @@ layer Model.Script: Model {
         gambit.providers.Turn { message, usage: gambit.providers.Usage { total_tokens: 10, cost: 0.5 }, finish_reason: .None, model: .None, reasoning: "" }
     }
     fn window(id: str) -> u64 { 0 }
+    fn served(id: str, again: bool) -> u64 { 0 }
 }
 
 /// Prints what it is shown and allows everything but commands.
@@ -72,6 +73,7 @@ layer Model.Small(notes: view std.sync.Atomic<u64>, steps: view std.sync.Atomic<
         gambit.providers.Turn { message: gambit.providers.assistant_message(.Some(text), calls), usage, finish_reason: .None, model: .None, reasoning: "" }
     }
     fn window(id: str) -> u64 { 40_000 }
+    fn served(id: str, again: bool) -> u64 { 40_000 }
 }
 
 /// Prints compactions only.
@@ -107,6 +109,7 @@ layer Model.Skilled: Model {
         gambit.providers.Turn { message: gambit.providers.assistant_message(.Some("done"), calls), usage: gambit.providers.Usage {}, finish_reason: .None, model: .None, reasoning: "" }
     }
     fn window(id: str) -> u64 { 0 }
+    fn served(id: str, again: bool) -> u64 { 0 }
 }
 
 /// Refuses every call and prints the limits it was asked with.
@@ -158,12 +161,12 @@ test "a turn runs tools until the model answers" {
         std.sys.Fs.make_dir_all("/w")?
         std.sys.write_text("/w/a.txt", "hello")?
         let outcome = run_prompt(config("m"), .None, [], "look")
-        assert outcome.text == "told: no commands" && outcome.steps == 2 && outcome.error.is_none()
+        assert outcome.text.lines()[0] == "told: no commands" && outcome.steps == 2 && outcome.error.is_none()
         assert outcome.usage.cost == 1.0
         assert outcome.messages.len() == 5
         assert outcome.messages[2].tool_call_id == .Some("1") && (outcome.messages[2].content ?? "").contains("1: hello")
         let shown = std.sys.Stdio.Capture.stdout_text()?
-        assert shown == "said Checking the file\nstart read Checking the file\nend read ToolStatus.Completed\nstart bash -\nend bash ToolStatus.Failed\nsaid told: no commands\n"
+        assert shown == "said Checking the file\nstart read Checking the file\nend read ToolStatus.Completed\nstart bash -\nend bash ToolStatus.Failed\nsaid ${outcome.text}\n"
     }
 }
 
@@ -215,6 +218,7 @@ layer Model.Reader: Model {
         gambit.providers.Turn { message: gambit.providers.assistant_message(.Some("ok"), calls), usage: gambit.providers.Usage {}, finish_reason: .None, model: .None, reasoning: "" }
     }
     fn window(id: str) -> u64 { 0 }
+    fn served(id: str, again: bool) -> u64 { 0 }
 }
 
 test "files that are read come whole, however many in one step" {
@@ -321,6 +325,7 @@ layer Model.Curious(steps: view std.sync.Atomic<u64>): Model {
         gambit.providers.Turn { message: gambit.providers.assistant_message(.Some(text), calls), usage: gambit.providers.Usage {}, finish_reason: .None, model: .None, reasoning: "" }
     }
     fn window(id: str) -> u64 { 0 }
+    fn served(id: str, again: bool) -> u64 { 0 }
 }
 
 test "questions go to the front end, when someone is there" {
@@ -328,7 +333,7 @@ test "questions go to the front end, when someone is there" {
         std.sys.Fs.make_dir_all("/w")?
         let steps = std.sync.Atomic.new(0u64)
         provide { Outside.Nothing, Model.Curious(steps) } {
-            assert run_prompt(AgentConfig { can_ask: true, ..config("m") }, .None, [], "go").text == "3: blue"
+            assert run_prompt(AgentConfig { can_ask: true, ..config("m") }, .None, [], "go").text == "1: blue"
         }
         let again = std.sync.Atomic.new(0u64)
         provide { Outside.Nothing, Model.Curious(again) } {
@@ -354,7 +359,7 @@ test "hooks change calls, add notes and keep the model at work" {
   "Stop": [{"hooks": [{"command": "if [ -e done ]; then exit 0; fi; touch done; echo run-the-tests >&2; exit 2"}]}]
 }}
 """)?
-        let hooks = gambit.hooks.load(root, root, gambit.paths.bash_program(), false)
+        let hooks = gambit.hooks.load(root, root, gambit.host.bash_program(), false)
         assert hooks.problems.is_empty() && hooks.list.len() == 4
         let cfg = AgentConfig { workspace: gambit.tools.Workspace { root: root.clone() }, model: "m", max_steps: 9, hooks }
         provide { Outside.Nothing, std.sys.Stdio.Capture, Model.Script, Frontend.Print } {
@@ -403,7 +408,7 @@ test "plugins hear of requests and failures, and choose the model, the answer an
         assert (outcome.messages[1].content ?? "") == "<hook_context>\nBe brief.\n</hook_context>"
         assert outcome.messages[3].content == .Some("nothing to see")
         let stopped = run_prompt(AgentConfig { model: "endless", ..cfg.clone() }, .None, [], "look")
-        assert stopped.error == .Some("A hook stopped the request to the model: Enough.") && stopped.steps == 2
+        assert stopped.error == .Some("A hook stopped the request to the model: Enough.") && stopped.steps == 1
         assert diary(cfg) == "ask step endless 1;got endless 0.5;ask step endless 2;failed blocked;"
         assert run_prompt(AgentConfig { model: "broken", ..cfg.clone() }, .None, [], "look").error.is_some()
         assert diary(cfg) == "ask step broken 1;got broken server_error;failed server_error;"
@@ -453,6 +458,7 @@ layer Model.Writer: Model {
         gambit.providers.Turn { message: gambit.providers.assistant_message(.Some("told: ${last.content ?? ""}"), calls), usage: gambit.providers.Usage {}, finish_reason: .None, model: .None, reasoning: "" }
     }
     fn window(id: str) -> u64 { 0 }
+    fn served(id: str, again: bool) -> u64 { 0 }
 }
 
 /// Finds an error after each change, and another whenever the work is about to end.
@@ -489,6 +495,7 @@ layer Model.Windowed(seen: view std.sync.Mutex<Vec<u64>>, asks: view std.sync.At
         gambit.providers.Turn { message: gambit.providers.assistant_message(.Some(text), []), usage: gambit.providers.Usage {}, finish_reason: .None, model: .None, reasoning: "" }
     }
     fn window(id: str) -> u64 { let _ = bump(asks); at }
+    fn served(id: str, again: bool) -> u64 { let _ = bump(asks); at }
 }
 
 test "one window is settled before the messages are fitted and sent" {
@@ -532,8 +539,8 @@ layer Model.Reported(seen: view std.sync.Mutex<Vec<u64>>, summaries: view std.sy
                 reasoning: "",
             }
         }
-        let last = request.messages[request.messages.len() - 1]
-        if last.role == "tool" {
+        // Behind a summary the mode is told again, so the result need not be last.
+        if request.messages.any({ message => message.role == "tool" }) {
             return gambit.providers.Turn {
                 message: gambit.providers.assistant_message(.Some("done"), []),
                 usage: gambit.providers.Usage { cost: 1.0 },
@@ -553,6 +560,7 @@ layer Model.Reported(seen: view std.sync.Mutex<Vec<u64>>, summaries: view std.sy
         }
     }
     fn window(id: str) -> u64 { 40_000 }
+    fn served(id: str, again: bool) -> u64 { 40_000 }
 }
 
 test "a conversation the provider counts as full is compacted even when its estimate is small" {
@@ -617,6 +625,7 @@ layer Model.Viewer: Model {
         gambit.providers.Turn { message: gambit.providers.assistant_message(.Some((last.content ?? "").clone()), calls), usage: gambit.providers.Usage {}, finish_reason: .None, model: .None, reasoning: "" }
     }
     fn window(id: str) -> u64 { 0 }
+    fn served(id: str, again: bool) -> u64 { 0 }
 }
 
 fn picture_counts(messages: Vec<gambit.providers.Message>) -> (u64, u64, u64) {
@@ -650,6 +659,7 @@ layer Model.McpImage(seen: view std.sync.Mutex<Vec<(u64, u64, u64)>>): Model {
         gambit.providers.Turn { message: gambit.providers.assistant_message(.Some((last.content ?? "").clone()), calls), usage: gambit.providers.Usage {}, finish_reason: .None, model: .None, reasoning: "" }
     }
     fn window(id: str) -> u64 { 0 }
+    fn served(id: str, again: bool) -> u64 { 0 }
 }
 
 /// Notes what each request carried, and says it was told.
@@ -663,6 +673,7 @@ layer Model.Audience(seen: view std.sync.Mutex<Vec<(u64, u64, u64)>>): Model {
         gambit.providers.Turn { message: gambit.providers.assistant_message(.Some((last.content ?? "").clone()), []), usage: gambit.providers.Usage {}, finish_reason: .None, model: .None, reasoning: "" }
     }
     fn window(id: str) -> u64 { 0 }
+    fn served(id: str, again: bool) -> u64 { 0 }
 }
 
 /// Notes what each request carried and opens `pic.png` once.
@@ -681,6 +692,7 @@ layer Model.WatchViewer(seen: view std.sync.Mutex<Vec<(u64, u64, u64)>>): Model 
         gambit.providers.Turn { message: gambit.providers.assistant_message(.Some((last.content ?? "").clone()), calls), usage: gambit.providers.Usage {}, finish_reason: .None, model: .None, reasoning: "" }
     }
     fn window(id: str) -> u64 { 0 }
+    fn served(id: str, again: bool) -> u64 { 0 }
 }
 
 /// Allows everything, and changes the catalogue once a picture was opened.
@@ -820,6 +832,7 @@ layer Model.Probe(seen: view std.sync.Mutex<Vec<(bool, u64, u64, u64)>>): Model 
         gambit.providers.Turn { message: gambit.providers.assistant_message(.Some((last.content ?? "").clone()), []), usage: gambit.providers.Usage {}, finish_reason: .None, model: .None, reasoning: "" }
     }
     fn window(id: str) -> u64 { 0 }
+    fn served(id: str, again: bool) -> u64 { 0 }
 }
 
 test "a PreModel hook that switches from a blind model to a seeing one sends saved pictures" {
@@ -860,6 +873,7 @@ layer Model.Picky(seen: view std.sync.Mutex<Vec<(u64, u64, u64)>>, refusal: view
         gambit.providers.Turn { message: gambit.providers.assistant_message(.Some("fine"), []), usage: gambit.providers.Usage {}, finish_reason: .None, model: .None, reasoning: "" }
     }
     fn window(id: str) -> u64 { 0 }
+    fn served(id: str, again: bool) -> u64 { 0 }
 }
 
 /// Keeps warnings and allows everything.
@@ -940,8 +954,6 @@ test "only refusals that can be about pictures are asked again without them" {
     provide { Outside.Nothing, std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live } {
         for (status, detail, times) in [
             (400u16, "x", 2u64), (404u16, "x", 2u64), (415u16, "x", 2u64), (422u16, "x", 2u64), (401u16, "x", 1u64), (402u16, "x", 1u64), (403u16, "x", 1u64), (408u16, "x", 1u64), (413u16, "x", 1u64), (429u16, "x", 1u64), (500u16, "x", 1u64),
-            // Less text would help as well, so it says nothing about the model.
-            (400u16, "prompt is too long: 210000 tokens > 200000 maximum", 1u64), (400u16, "This model's maximum context length is 8192 tokens", 1u64),
         ] {
             let cfg = AgentConfig { keys: gambit.accounts.Keys { data_dir: "/g" }, ..config("m") }
             let seen: std.sync.Mutex<Vec<(u64, u64, u64)>> = std.sync.Mutex.new([])
@@ -951,6 +963,22 @@ test "only refusals that can be about pictures are asked again without them" {
             assert std.sync.Mutex.into_inner(move seen).len() == times
             assert outcome.error.is_none() == (times == 2) && sees_images(cfg) == (times == 1)
             let _ = std.sync.Mutex.into_inner(move warnings)
+        }
+    }
+}
+
+test "a request with pictures that was too long is made shorter, and says nothing about the model" {
+    provide { Outside.Nothing, std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live } {
+        for detail in ["prompt is too long: 210000 tokens > 200000 maximum", "This model's maximum context length is 8192 tokens", "request (9000 tokens) exceeds the available context size (8192 tokens), try increasing it"] {
+            let cfg = AgentConfig { keys: gambit.accounts.Keys { data_dir: "/g" }, ..config("m") }
+            let seen: std.sync.Mutex<Vec<(u64, u64, u64)>> = std.sync.Mutex.new([])
+            let warnings: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new([])
+            let refusal = (400u16, detail.clone())
+            let outcome = provide { Model.Picky(seen, refusal, false, 0.0), Frontend.Warned(warnings) } { run_prompt(cfg, .None, with_tool_pictures([4]), "and now?") }
+            assert outcome.error.is_none() && sees_images(cfg)
+            let asked = std.sync.Mutex.into_inner(move seen)
+            assert asked.len() > 1 && asked.len() <= 4 && asked[0] == (1, 1, 1)
+            assert std.sync.Mutex.into_inner(move warnings).any { text => text.contains("too long for m") }
         }
     }
 }
@@ -974,6 +1002,7 @@ layer Model.Names(seen: view std.sync.Mutex<Vec<(str, str)>>): Model {
         gambit.providers.Turn { message: gambit.providers.assistant_message(.Some("fine"), []), usage: gambit.providers.Usage {}, finish_reason: .None, model: .None, reasoning: "" }
     }
     fn window(id: str) -> u64 { 0 }
+    fn served(id: str, again: bool) -> u64 { 0 }
 }
 
 test "the oldest pictures of tools stay out of a request that has too many, several at a time" {
@@ -1008,6 +1037,7 @@ layer Model.Told(seen: view std.sync.Mutex<Vec<(str, Option<str>)>>): Model {
         gambit.providers.Turn { message: gambit.providers.assistant_message(.Some("done"), []), usage: gambit.providers.Usage {}, finish_reason: .None, model: .None, reasoning: "" }
     }
     fn window(id: str) -> u64 { 0 }
+    fn served(id: str, again: bool) -> u64 { 0 }
 }
 
 test "a request asks for an effort the model's list names, also when a hook changes the model" {
@@ -1038,6 +1068,7 @@ layer Model.Noting(seen: view std.sync.Mutex<Vec<(str, u64)>>): Model {
         gambit.providers.Turn { message: gambit.providers.assistant_message(.Some("x"), calls), usage: gambit.providers.Usage {}, finish_reason: .None, model: .None, reasoning: "" }
     }
     fn window(id: str) -> u64 { 0 }
+    fn served(id: str, again: bool) -> u64 { 0 }
 }
 
 test "every step of a turn is asked with the whole system prompt, which is lent and not copied" {

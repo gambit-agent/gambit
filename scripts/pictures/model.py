@@ -79,7 +79,7 @@ def judge(call):
 
 
 def answer(messages, body):
-    users = [at for at, m in enumerate(messages) if m.get("role") == "user" and not text(m).startswith(("[Gambit status", "[Gambit note"))]
+    users = [at for at, m in enumerate(messages) if m.get("role") == "user" and not text(m).startswith(("[Gambit status", "[Gambit note", "<loaded_tools "))]
     last = max(users or [0])
     asked, results = text(messages[last]), [m for m in messages[last:] if m.get("role") == "tool"]
 
@@ -137,10 +137,14 @@ def answer(messages, body):
         return run([Call("askUserQuestion", questions=[{"question": "Where should orders be stored?", "header": "Storage", "options": [
             {"label": "SQLite (Recommended)", "description": "One file, no server. Enough for one shop", "preview": "create table orders (\n  id    integer primary key,\n  cents integer not null,\n  at    text not null\n);"},
             {"label": "Postgres", "description": "A server of its own. For several shops at once"}, {"label": "JSON files", "description": "Easy to read, slow with many orders"}]}])], "SQLite it is.")
+    if "port 4000" in asked:
+        return run([Call("read", path=".env"), Call("edit", path=".env", oldString="PORT=3000", newString="PORT=4000")], "The shop listens on port **4000** after the next start. The key in `.env` is as it was.")
     if "Push it" in asked:
         return run([Call("bash", command="git push origin main")], "A hook of yours keeps me from pushing. The commit is ready, and you can push it yourself with `git push origin main`.")
     if "not assignable" in asked:
         return run([Call("edit", path="src/user.ts", oldString="  return user.age\n", newString="  return `Hi ${user.name}, ${user.age}`\n")], "The greeting has the age in it now. My first try returned a number, which the language server noticed.")
+    if "shipping free" in asked:
+        return "`FREE_FROM` in `src/shipping.js` is 5000. Prices are whole cents, so that is 50 euros. Below it, shipping costs 4.90."
     if "greet" in asked:
         if len(results) < 3:
             time.sleep(2)  # The language server needs a moment to start.

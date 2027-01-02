@@ -1,0 +1,132 @@
+/// What the model is told of the permission mode, and with a refusal. Gambit decides about every call
+/// itself. The model is told what it cannot know, and when it matters.
+namespace gambit.agent
+
+/// A mode as the model reads it.
+pub fn mode_name(mode: gambit.permissions.Mode) -> str {
+    match mode {
+        .Normal => "Normal",
+        .Plan => "Plan",
+        .AcceptEdits => "Accept edits",
+        .AutoAccept => "Auto",
+    }
+}
+
+/// Modes by their names in Claude Code, which hooks look for.
+pub fn hook_mode(mode: gambit.permissions.Mode) -> str {
+    match mode {
+        .Normal => "default",
+        .Plan => "plan",
+        .AcceptEdits => "acceptEdits",
+        .AutoAccept => "bypassPermissions",
+    }
+}
+
+/// What a mode means, for a run in which somebody answers or `nobody` does. Beside the mode in every message
+/// and not in the instructions, where a change of it would cost everything that is cached.
+pub fn mode_meaning(mode: gambit.permissions.Mode, nobody: bool = false) -> str {
+    let asks = if nobody { "refused unless a rule or auto-review allows it, because nobody can answer" } else { "shown to the user for approval unless a rule or auto-review decides" }
+    match mode {
+        .Normal => "edits, commands, delegation and reading outside the project are ${asks}",
+        .Plan => "read-only research, also outside the project, plus writing the plan file",
+        .AcceptEdits => "file edits and read-only commands run, anything else is ${asks}",
+        .AutoAccept => "${gambit.prompt.unreviewed(nobody)}; files outside the project can be read",
+    }
+}
+
+/// The mode as it is at this moment, by its name for hooks. In a run without a user nobody changes it, and
+/// nobody keeps the board up to date.
+fn mode_now(cfg: AgentConfig, board: Option<Board>) -> str {
+    let .Some(shared) = board else { return cfg.hooks.mode.clone() }
+    if cfg.unattended.is_some() { cfg.hooks.mode.clone() } else { hook_mode(shared.state.with { mut state => state.mode }) }
+}
+
+/// The workspace for `command`. Where such commands run without a question because they only look, they get settings that
+/// keep them from more.
+fn AgentConfig.workspace_for(cfg: AgentConfig, board: Option<Board>, command: str) -> gambit.tools.Workspace {
+    let mode = mode_now(cfg, board)
+    let only_looks = (mode == hook_mode(.Plan) || mode == hook_mode(.AcceptEdits)) && gambit.permissions.is_read_only(command)
+    gambit.tools.Workspace { only_looks, ..cfg.workspace.clone() }
+}
+
+/// The same for the arguments of `bash`.
+fn AgentConfig.workspace_of_call(cfg: AgentConfig, board: Option<Board>, arguments: str) -> gambit.tools.Workspace { cfg.workspace_for(board, gambit.tools.call_facts("bash", arguments).command) }
+
+const MODES: [gambit.permissions.Mode; 4] = [.Normal, .Plan, .AcceptEdits, .AutoAccept]
+const MODE_NOW: str = "The permission mode is now "
+const MODE_IS_NOW: str = "[Gambit status notice, not written by the user]\n${MODE_NOW}"
+const MODE_THEN: str = "\nPermission mode: "
+
+/// The mode that the model was told last, by its name for hooks. Read from the messages: what was said there
+/// counts, also after one of them was taken back or a summary took their place. Empty when it was never told.
+fn told_mode(messages: Vec<gambit.providers.Message>) -> str {
+    for back in 1..messages.len() + 1 {
+        let message = messages[messages.len() - back]
+        if message.role != "user" {
+            continue
+        }
+        let text = message.content ?? ""
+        let kept = gambit.compaction.still_valid(message)
+        // What the user pastes cannot stand behind the context of the message.
+        let said: str = if text.starts_with(MODE_IS_NOW) {
+            text[MODE_IS_NOW.len()..].clone()
+        } else if (try kept.find("\n${MODE_NOW}")) is .Ok(at) {
+            kept[at + 1 + MODE_NOW.len()..].clone()
+        } else if kept.starts_with(MODE_NOW) {
+            kept[MODE_NOW.len()..].clone()
+        } else if text.trim_end().ends_with("</turn_context>") && (try text.rfind("\n<turn_context>\n")) is .Ok(at) && (try text.find_from(MODE_THEN, at)) is .Ok(place) {
+            text[place + MODE_THEN.len()..].clone()
+        } else {
+            continue
+        }
+        for mode in MODES {
+            if said.starts_with(mode_name(mode)) {
+                return hook_mode(mode)
+            }
+        }
+    }
+    ""
+}
+
+/// Tells a run the mode when it is not the one it knows of. `first` is the one it began with, for those that are
+/// not told with a message.
+fn hear_mode(cfg: AgentConfig, board: Option<Board>, messages: Vec<gambit.providers.Message>, first: str) -> Option<str> {
+    if cfg.side {
+        return .None
+    }
+    let now = mode_now(cfg, board)
+    let told = told_mode(messages)
+    if told.is_empty() {
+        // A summary may have been all that was left of it.
+        told = if messages.any({ message => gambit.compaction.is_summary(message) }) && cfg.me.is_empty() { "" } else { first.clone() }
+    }
+    if now == told { .None } else if mode_text(cfg, now) is .Some(text) { .Some("${MODE_IS_NOW}${text}") } else { .None }
+}
+
+/// A mode, by its name for hooks, with all the model has to know of it.
+fn mode_text(cfg: AgentConfig, now: str) -> Option<str> {
+    for mode in MODES {
+        if hook_mode(mode) == now {
+            let plan = if mode is .Plan && !cfg.workspace.plan.is_empty() { " Plan file: ${cfg.workspace.plan}" } else { "" }
+            return .Some("${mode_name(mode)}: ${mode_meaning(mode, cfg.unattended.is_some())}.${plan}")
+        }
+    }
+    .None
+}
+
+const NO_WAY_AROUND: str = "Do not retry it or reach the same result another way: adjust your approach, or explain what you need."
+const RULES_ARE_THEIRS: str = "Only the user changes the mode and the rules: suggest `/permissions`, and do not edit their files."
+
+/// A refusal as the model reads it: why, and what follows from it.
+fn refusal_text(cfg: AgentConfig, reason: str) -> str {
+    // Whoever stopped the turn refused nothing, and a side conversation can do nothing about it. The sandbox
+    // says itself how a command can still run.
+    if cfg.side || reason == CANCELLED_RESULT || reason.contains("unsandboxed: true") {
+        return reason.clone()
+    }
+    // What the reason says itself is not said again.
+    let way = if reason.contains("another way") { "" } else { "${NO_WAY_AROUND} " }
+    let help = if !reason.contains(" by auto-review: ") { RULES_ARE_THEIRS.clone() } else if cfg.unattended.is_some() { "" } else { "The user can allow it once with `/approve`." }
+    // On a line of its own: the user sees the first.
+    "${reason.trim_end()}\n${way}${help}".trim_end().clone()
+}

@@ -146,7 +146,7 @@ pub enum Chore {
     /// Write the conversation as Markdown.
     Export { session: str, model: str, argument: str },
     /// Tell what fills the window of the model.
-    Context { session: str, model: str, window: u64, mode: gambit.permissions.Mode },
+    Context { session: str, model: str, window: (u64, u64), mode: gambit.permissions.Mode },
     /// Connect with what the user typed. `trusting` leaves out the check whether it is any good.
     Connect { provider: str, typed: str, trusting: bool },
     /// Sign in on a web page.
@@ -154,6 +154,8 @@ pub enum Chore {
     /// The user does not want to sign in any more.
     StopSignIn,
     Disconnect { provider: str },
+    /// Look for these words in what was said in saved conversations. Nothing ends the search that runs.
+    FindSaid { query: str },
     /// Install the release that is offered.
     Upgrade,
     /// Do not offer this release again.
@@ -178,6 +180,8 @@ pub struct Choice {
     pub label: str,
     /// Second line, below the label.
     pub detail: str = "",
+    /// Where in the detail something begins that has to be in sight, also when there is little room.
+    pub around: Option<u64> = .None,
 }
 
 /// A tool call waiting for the user.
@@ -228,7 +232,12 @@ pub enum Msg {
     NoModels { reason: str },
     /// The settings as they are now, and what came of a change. `changed` is the setting that was saved,
     /// or empty.
-    Settings { rows: Vec<gambit.launch.SettingRow>, changed: str, note: str, ok: bool },
+    Settings { rows: Vec<gambit.launch.SettingRow>, changed: str, note: str, ok: bool, compact: Option<gambit.config.CompactRules> = .None },
+    /// From when on messages are summarized, as it counts after each request. `learned` is the window `model`
+    /// proved to have when it turned one down, or 0.
+    Summaries { rules: gambit.config.CompactRules, model: str, learned: u64 },
+    /// Whether the turn that begins is recorded: somebody may have changed the file.
+    Recording { is_on: bool },
     /// All providers have been asked.
     ModelsDone,
     /// Hosts for a model of OpenRouter, or nothing when they could not be had.
@@ -242,6 +251,8 @@ pub enum Msg {
     /// No browser could be started.
     PageFailed,
     Sessions { items: Vec<Choice> },
+    /// Conversations in which the words of `query` were said.
+    SaidFound { query: str, items: Vec<Choice> },
     /// Another conversation is open now.
     Opened { id: str, blocks: Vec<Block>, tokens: u64, goal: str, used: gambit.providers.Usage, title: str },
     /// What the conversation is to reach now, or nothing.
@@ -319,6 +330,10 @@ pub struct Setup {
     pub themes: Vec<Palette> = [],
     pub show_thinking: bool = false,
     pub sidebar: bool = true,
+    pub compact: gambit.config.CompactRules = gambit.config.CompactRules {},
+    /// Whether requests to models are recorded, and what `GAMBIT_TRACE` says about it, which comes first.
+    pub recording: bool = false,
+    pub recording_now: Option<bool> = .None,
     pub session: str = "",
     pub goal: str = "",
     pub title: str = "",
@@ -522,6 +537,10 @@ pub struct AppState {
     /// The user stopped the last turn, so results alone do not start another.
     pub paused: bool = false,
     pub drawer: Option<Drawer> = .None,
+    pub recording: bool = false,
+    /// What the board does not know of it yet.
+    pub recording_wish: Option<bool> = .None,
+    pub recording_now: Option<bool> = .None,
     pub sidebar: bool = true,
     pub todos: Vec<gambit.tools.Todo> = [],
     pub changes: Vec<Changed> = [],
@@ -546,6 +565,10 @@ pub struct AppState {
     pub picker_query: tui.TextInputState,
     pub picker_items: Vec<Choice> = [],
     pub picker_index: u64 = 0,
+    /// Words that are looked for in what was said, whether that still goes on, and where they were found.
+    pub said_query: str = "",
+    pub said_running: bool = false,
+    pub said_items: Vec<Choice> = [],
     /// Model waiting for its options, and the hosts it can run on.
     pub pending_model: str = "",
     pub hosts: Vec<gambit.providers.Host> = [],
@@ -559,6 +582,15 @@ pub struct AppState {
     pub settings_note: str = "",
     pub settings_failed: bool = false,
     pub setting_index: u64 = 0,
+    /// The setting whose value is being typed in the dialog, or empty.
+    pub setting_typed: str = "",
+    /// What of it was last sent to be saved.
+    pub setting_sent: str = "",
+    pub setting_input: tui.TextInputState,
+    /// From when on messages are summarized.
+    pub compact: gambit.config.CompactRules = gambit.config.CompactRules {},
+    /// Windows that models proved to have, when those are smaller than their lists say.
+    pub learned: Vec<(str, u64)> = [],
     /// The list on the screen was opened in that dialog, for this setting. Empty for the conversation.
     pub from_settings: bool = false,
     pub setting_for: str = "",
@@ -570,6 +602,8 @@ pub struct AppState {
     pub scene_seconds: f32 = 6.0,
     /// Whether the terminal is in front. Nobody watches a picture behind other windows.
     pub focused: bool = true,
+    pub signal: Signal = Signal {},
+    pub caller: Caller,
     /// When the screen was drawn first, and last.
     pub first_at: Option<u64> = .None,
     pub drawn_at: u64 = 0,
@@ -598,8 +632,11 @@ pub fn new_state(move setup: Setup) -> AppState {
     AppState {
         input: tui.TextInputState.multiline(),
         picker_query: tui.TextInputState.single_line(),
+        setting_input: tui.TextInputState.single_line(),
+        compact: setup.compact,
         form_input: tui.TextInputState.multiline(),
         connect_input: tui.TextInputState.single_line(),
+        caller: Caller { caps: terminal.caps_from_term_env(terminal.Env {}) },
         model: setup.model.clone(),
         effort: setup.effort.clone(),
         host: setup.host.clone(),
@@ -609,6 +646,9 @@ pub fn new_state(move setup: Setup) -> AppState {
         look,
         show_thinking: setup.show_thinking,
         sidebar: setup.sidebar,
+        recording: setup.recording,
+        recording_wish: .Some(setup.recording),
+        recording_now: setup.recording_now,
         session: setup.session.clone(),
         goal: setup.goal.clone(),
         title: setup.title.clone(),
@@ -700,10 +740,7 @@ fn last_offer(blocks: Vec<Block>) -> str {
 /// The next step while it can be taken with one key. Agents may still change what comes next, while
 /// a server or a loop just goes on.
 pub fn open_offer(s: AppState) -> str {
-    let working = s.team.is_some() || s.tasks.any { task =>
-        !task.status.is_over() && task.kind.has_agents()
-    }
-    if s.busy || working || s.zoom.is_some() || !s.input.is_empty() { "" } else { s.offer.clone() }
+    if s.busy || agents_at_work(s) || s.zoom.is_some() || !s.input.is_empty() { "" } else { s.offer.clone() }
 }
 
 /// Applies one message from the worker.
@@ -740,6 +777,8 @@ pub fn apply_msg(mut s: AppState, move msg: Msg) {
             // Results wait until the user goes on, unless the turn ended by itself.
             s.paused = interrupted || error.is_some()
             s.interrupted = interrupted
+            // A side conversation can have failed meanwhile.
+            s.signal.outcome = if s.signal.outcome == .Failed || (error.is_some() && !interrupted) { .Failed } else if interrupted { .Idle } else if s.signal.counts { .Done } else { .Idle }
             if context > 0 {
                 s.context = std.num.max(context, s.overhead)
             }
@@ -782,7 +821,10 @@ pub fn apply_msg(mut s: AppState, move msg: Msg) {
             change(mut s, "", { mut blocks => blocks.push(Block { kind: .User, text: prompt.clone(), time: label.clone() }) })
             s.follow = true
         }
-        .Click(hit) => apply_click(mut s, hit),
+        .Click(hit) => {
+            let _ = note_seen(mut s)
+            apply_click(mut s, hit)
+        }
         .Warn(text) => notice(mut s, "Warning: ${text}"),
         .Models { provider, models } => {
             s.models.retain { known => gambit.providers.model_name(known.id).provider != provider }
@@ -798,7 +840,21 @@ pub fn apply_msg(mut s: AppState, move msg: Msg) {
                 s.picker_loading = false
             }
         }
-        .Settings { rows, changed, note, ok } => take_settings(mut s, rows, changed, note, ok),
+        .Settings { rows, changed, note, ok, compact } => {
+            if compact is .Some(rules) {
+                s.compact = rules.clone()
+            }
+            take_settings(mut s, rows, changed, note, ok)
+        }
+        .Summaries { rules, model, learned } => {
+            s.compact = rules.clone()
+            s.learned.retain { one => one.0 != model }
+            if learned > 0 {
+                s.learned.push((model.clone(), learned))
+            }
+        }
+        // This can be older than what was set since. Until the board is asked, rather too much is shown than too little.
+        .Recording { is_on } => s.recording = s.recording || is_on,
         .Hosts { model, hosts } => take_hosts(mut s, model, hosts),
         .Providers(rows) => take_providers(mut s, rows),
         .Connected(name) => {
@@ -823,12 +879,8 @@ pub fn apply_msg(mut s: AppState, move msg: Msg) {
                 s.picker_error = "Failed to load models: ${reason}"
             }
         }
-        .Sessions(items) => {
-            if s.picker == .Some(PickerKind.Session) {
-                s.picker_loading = false
-                s.picker_items = items.clone()
-            }
-        }
+        .Sessions(items) => take_sessions(mut s, items),
+        .SaidFound { query, items } => take_said(mut s, query, items),
         .GoalSet(goal) => s.goal = goal.clone(),
         .TitleSet { session, title } => if session == s.session {
             s.title = title.clone()
@@ -843,6 +895,7 @@ pub fn apply_msg(mut s: AppState, move msg: Msg) {
             s.side = ""
             s.side_start = .None
             s.beside = gambit.usage.Totals {}
+            s.signal.outcome = .Idle
             s.session = id.clone()
             s.goal = goal.clone()
             s.title = title.clone()

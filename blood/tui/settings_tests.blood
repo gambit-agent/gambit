@@ -33,7 +33,7 @@ test "the dialog shows every setting, what holds, and what the chosen one is for
             assert shown.contains(row.setting.title)
         }
         // A small window shows the part around the chosen one.
-        for _ in 0..17u64 {
+        for _ in 0..20u64 {
             picker_key(mut s, .Settings, key(terminal.KEY_DOWN))
         }
         let small = screen(mut s, 80, 24)
@@ -97,7 +97,9 @@ test "the conversation changes its model as with /model, and others are turned w
         assert screen(mut s, 100, 50).contains("Could not save this") && (row_named(s, "keepCacheWarm") ?? { assert false; return }).value.is_empty()
         find_setting(mut s, "spending")
         picker_key(mut s, .Settings, key(terminal.KEY_ENTER))
-        assert s.picker.is_none() && s.input.text() == "/settings spendingLimit "
+        assert s.picker == .Some(PickerKind.Settings) && s.setting_typed == "spendingLimit" && s.input.text().is_empty()
+        picker_key(mut s, .Settings, key(terminal.KEY_ESCAPE))
+        picker_key(mut s, .Settings, key(terminal.KEY_ESCAPE))
         // /model itself ends where it always has.
         let _ = run_command(mut s, "/model")
         picker_key(mut s, .Model, key(terminal.KEY_ESCAPE))
@@ -177,5 +179,284 @@ test "the list for a kind of agent begins with what that kind has" {
         s.chores.clear()
         picker_key(mut s, .Options, key(terminal.KEY_ENTER))
         assert s.chores.contains(.ChangeSetting { name: "reviewer", value: "a/think high host=fast" })
+    }
+}
+
+/// The dialog with the row "Summarize at" chosen, for a model that takes in `window` tokens.
+priv fn at_summaries(window: u64) -> AppState needs { std.sys.Fs } {
+    let s = with_settings()
+    s.models[0].context_length = window
+    s.model = "anthropic:claude-sonnet-5-6"
+    find_setting(mut s, "summarize at")
+    s.chores.clear()
+    s
+}
+
+/// Does what the chore beside the screen does with a change, and shows what came of it.
+priv fn answer_change(mut s: AppState) needs { std.sys.Fs, std.sys.Env } {
+    let .Some(.ChangeSetting { name, value }) = s.chores.get_cloned(0) else { assert false; return }
+    s.chores.clear()
+    let ready = a_ready()
+    ready.data_dir = "/data"
+    let (note, ok): (str, bool) = match gambit.launch.change_setting(ready, name, value) {
+        .Ok(text) => (text.clone(), true),
+        .Err(text) => (text.clone(), false),
+    }
+    apply_msg(mut s, .Settings { rows: gambit.launch.setting_rows("/data"), changed: if ok { name.clone() } else { "" }, note, ok, compact: gambit.config.compact_rules("/data") })
+}
+
+priv fn saved_limit() -> str needs { std.sys.Fs } { if gambit.config.read_setting("/data", "compactAt") is .Some(value) { value.encode() } else { "" } }
+
+priv fn press_in(mut s: AppState, code: u32) { picker_key(mut s, .Settings, key(code)) }
+
+test "the arrows go through the limits for summaries, and the row says what one comes to" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let s = at_summaries(1_048_576)
+        assert screen(mut s, 100, 50).contains("Summarize at            85%, 891.3k for this model")
+        let seen: Vec<str> = []
+        for _ in 0..8u64 {
+            press_in(mut s, terminal.KEY_RIGHT)
+            let .Some(.ChangeSetting { value, .. }) = s.chores.get_cloned(0) else { assert false; return }
+            seen.push(value.clone())
+            answer_change(mut s)
+        }
+        // The usual one is there once, and not as 85%.
+        assert seen == ["100k", "180k", "250k", "400k", "50%", "70%", "default", "100k"]
+        assert screen(mut s, 100, 50).contains("100k tokens") && !screen(mut s, 100, 50).contains("for this model")
+        press_in(mut s, terminal.KEY_LEFT)
+        answer_change(mut s)
+        press_in(mut s, terminal.KEY_LEFT)
+        answer_change(mut s)
+        assert screen(mut s, 100, 50).contains("70%, 734k for this model") && saved_limit() == "\"70%\""
+        // From a value between two steps it goes to the next one of its kind.
+        for (value, right, left) in [("120k", "180k", "100k"), ("60%", "70%", "50%"), ("60k", "100k", "85%"), ("90%", "85%", "70%")] {
+            assert next_step(["85%", "100k", "180k", "250k", "400k", "50%", "70%"], value, true) == right && next_step(["85%", "100k", "180k", "250k", "400k", "50%", "70%"], value, false) == left
+        }
+        press_in(mut s, terminal.KEY_DELETE)
+        answer_change(mut s)
+        assert gambit.config.read_setting("/data", "compactAt").is_none()
+    }
+}
+
+test "a limit is typed in the dialog, and a wrong one is told there and keeps the old one" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let s = at_summaries(1_048_576)
+        assert gambit.config.write_setting("/data", "compactAt", .Some(.Str("70%")))
+        apply_msg(mut s, .Settings { rows: gambit.launch.setting_rows("/data"), changed: "", note: "", ok: true, compact: gambit.config.compact_rules("/data") })
+        press_in(mut s, terminal.KEY_ENTER)
+        assert s.picker == .Some(PickerKind.Settings) && s.setting_typed == "compactAt" && s.setting_input.text() == "70%" && s.input.text().is_empty()
+        assert screen(mut s, 100, 50).contains("cancel")
+        s.setting_input.set_text("")
+        paste(mut s, "150%")
+        assert s.setting_input.text() == "150%" && s.picker_query.text() == "summarize at"
+        press_in(mut s, terminal.KEY_ENTER)
+        answer_change(mut s)
+        // It stays to be mended, and nothing has changed.
+        let shown = screen(mut s, 100, 50)
+        assert s.setting_typed == "compactAt" && shown.contains("150% is too much. At most 95%") && shown.contains("150%") && saved_limit() == "\"70%\""
+        s.setting_input.set_text("200k")
+        press_in(mut s, terminal.KEY_ENTER)
+        answer_change(mut s)
+        assert s.setting_typed.is_empty() && screen(mut s, 100, 50).contains("200k tokens") && !screen(mut s, 100, 50).contains("too much")
+        // Nothing typed is the usual one, and Esc leaves all as it is and the dialog open.
+        press_in(mut s, terminal.KEY_ENTER)
+        s.setting_input.set_text("9")
+        press_in(mut s, terminal.KEY_ESCAPE)
+        assert s.picker == .Some(PickerKind.Settings) && s.setting_typed.is_empty() && s.chores.is_empty()
+        press_in(mut s, terminal.KEY_ENTER)
+        s.setting_input.set_text(" ")
+        press_in(mut s, terminal.KEY_ENTER)
+        assert s.chores == [Chore.ChangeSetting { name: "compactAt", value: "default" }]
+    }
+}
+
+test "what was typed since stays when the value before it is saved" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let s = at_summaries(1_048_576)
+        press_in(mut s, terminal.KEY_ENTER)
+        s.setting_input.set_text("200k")
+        press_in(mut s, terminal.KEY_ENTER)
+        s.setting_input.set_text("250k")
+        answer_change(mut s)
+        assert s.setting_typed == "compactAt" && s.setting_input.text() == "250k" && saved_limit() == "200000"
+        press_in(mut s, terminal.KEY_ENTER)
+        answer_change(mut s)
+        assert s.setting_typed.is_empty() && saved_limit() == "250000"
+    }
+}
+
+test "typing a limit works in a narrow window and with the mouse" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let s = at_summaries(200_000)
+        press_in(mut s, terminal.KEY_ENTER)
+        s.setting_input.set_text("45000")
+        press_in(mut s, terminal.KEY_ENTER)
+        answer_change(mut s)
+        for cols in [40u16, 30u16] {
+            let shown = screen(mut s, cols, 24)
+            assert shown.contains("45000") && std.text.join(shown.split_whitespace(), " ").contains("45k tokens are too few: at least 50k, or Gambit would")
+            for line in shown.lines() {
+                assert gambit.markdown.width_of(line) <= cols.to_u64()
+            }
+        }
+        // A click on another setting leaves what was typed, and does not save it for that one.
+        find_setting(mut s, "")
+        let other = picker_rows(s).find_index({ row => row.id == "sidebar" }) ?? 0
+        s.chores.clear()
+        apply_msg(mut s, .Click { hit: .Entry(other) })
+        assert s.setting_typed.is_empty() && s.chores == [Chore.ChangeSetting { name: "sidebar", value: "off" }]
+        let mine = picker_rows(s).find_index({ row => row.id == "compactAt" }) ?? 0
+        apply_msg(mut s, .Click { hit: .Entry(mine) })
+        assert s.setting_typed == "compactAt" && s.chores.len() == 1
+        // The wheel goes on to another one.
+        press_in(mut s, terminal.KEY_DOWN)
+        assert s.setting_typed.is_empty() && s.picker_index == mine + 1
+    }
+}
+
+test "a model with a limit of its own says so, and the gauge turns red at the limit" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let s = at_summaries(1_000_000)
+        s.compact = gambit.config.CompactRules { models: [(s.model.clone(), gambit.config.CompactAt.Tokens { count: 100_000 })] }
+        assert screen(mut s, 100, 50).contains("85% (this model: 100k tokens)")
+        for (context, ink) in [(60_000u64, Ink.Status), (70_000u64, Ink.Warning), (99_999u64, Ink.Warning), (100_000u64, Ink.Error)] {
+            s.context = context
+            assert status_pieces(s, 0).1.any { piece => piece.text.contains("/1.0M") && piece.ink == ink }
+        }
+        apply_msg(mut s, .Summaries { rules: gambit.config.CompactRules {}, model: s.model.clone(), learned: 0 })
+        assert status_pieces(s, 0).1.any { piece => piece.text.contains("/1.0M") && piece.ink == Ink.Status }
+    }
+}
+
+test "the value for all models is shown and turned, also when this model has one of its own" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let s = at_summaries(1_000_000)
+        gambit.files.save("/data/config.json", "{\"compactAt\":\"50%\",\"models\":{\"${s.model}\":{\"compactAt\":\"120k\"},\"b\":{\"compactAt\":\"60%\"}}}")?
+        apply_msg(mut s, .Settings { rows: gambit.launch.setting_rows("/data"), changed: "", note: "", ok: true, compact: gambit.config.compact_rules("/data") })
+        assert screen(mut s, 100, 50).contains("50% (this model: 120k tokens)")
+        press_in(mut s, terminal.KEY_RIGHT)
+        answer_change(mut s)
+        assert screen(mut s, 100, 50).contains("70% (this model: 120k tokens)") && saved_limit() == "\"70%\""
+        // Typing begins with the same value, and the models keep theirs.
+        press_in(mut s, terminal.KEY_ENTER)
+        assert s.setting_input.text() == "70%"
+        assert (gambit.config.compact_rules("/data") ?? gambit.config.CompactRules {}).models.len() == 2
+        press_in(mut s, terminal.KEY_ESCAPE)
+        s.model = "b"
+        assert screen(mut s, 120, 50).contains("70% (this model: 60%")
+    }
+}
+
+test "the gauge and the dialog go by the window that a model proved to have" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let s = at_summaries(128_000)
+        s.context = 52_000
+        assert status_pieces(s, 0).1.any { piece => piece.text.contains("52.0k/128.0k") && piece.ink == Ink.Status }
+        apply_msg(mut s, .Summaries { rules: gambit.config.CompactRules {}, model: s.model.clone(), learned: 60_000 })
+        assert status_pieces(s, 0).1.any { piece => piece.text.contains("52.0k/60.0k") && piece.ink == Ink.Error }
+        assert screen(mut s, 100, 50).contains("85%, 51k for this model")
+        // It is that model's alone, and what is asked of the worker stays what the list says.
+        assert window_size(s) == 128_000
+        s.model = "zai:glm-4.6"
+        assert real_window(s) == 0
+    }
+}
+
+test "the gauge, the dialog and the list of models go by the window that was set" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let s = at_summaries(200_000)
+        let file = "{\"models\":{\"${s.model}\":{\"contextWindow\":60000},\"custom:local\":{\"contextWindow\":\"32k\"}}}"
+        let rules = gambit.config.compact_rules_in(file) ?? gambit.config.CompactRules {}
+        apply_msg(mut s, .Summaries { rules, model: s.model.clone(), learned: 0 })
+        s.context = 52_000
+        assert window_size(s) == 60_000 && status_pieces(s, 0).1.any { piece => piece.text.contains("52.0k/60.0k") && piece.ink == Ink.Error }
+        assert screen(mut s, 100, 50).contains("85%, 51k for this model") && describe_model(s, s.models[0]).contains("window 60k, set by you")
+        // The worker gets what the list says, because it reads the file itself.
+        assert listed_window(s) == (200_000, 0)
+        apply_msg(mut s, .Summaries { rules: s.compact.clone(), model: s.model.clone(), learned: 55_000 })
+        assert real_window(s) == 55_000
+        // Also for a model that is in no list.
+        s.model = "custom:local"
+        assert real_window(s) == 32_000
+    }
+}
+
+test "a window for a model of Ollama is shown up to what the model takes, and clears the warning" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let s = with_settings()
+        s.models.push(gambit.providers.ModelInfo { id: "ollama:m", name: "m", context_length: 4_096, largest: 40_000, warning: "window too small (4096 tokens)" })
+        let model = s.models[s.models.len() - 1].clone()
+        assert describe_model(s, model).contains("warning: window too small")
+        s.compact.windows = [("ollama:m", 90_000)]
+        s.model = "ollama:m"
+        assert window_size(s) == 40_000 && describe_model(s, model).contains("window 40k, set by you") && !describe_model(s, model).contains("warning")
+    }
+}
+
+test "the status line says that requests are recorded" {
+    provide { std.sys.MemFs } {
+        let s = with_settings()
+        s.picker = .None
+        assert !screen(mut s, 120, 30).contains("recording")
+        saved(mut s, "trace", .Some(.Bool(true)))
+        s.picker = .None
+        assert screen(mut s, 120, 30).contains("recording")
+        // GAMBIT_TRACE=0 for this run.
+        s.recording_now = .Some(false)
+        saved(mut s, "trace", .Some(.Bool(true)))
+        s.picker = .None
+        assert !screen(mut s, 120, 30).contains("recording")
+    }
+}
+
+test "what is shown of recording is what happens" {
+    provide { std.sys.MemFs } {
+        let s = with_settings()
+        let ran = side_with_board({ board =>
+            // Turned on in the file by hand, after it was turned off here: the next turn reads it.
+            saved(mut s, "trace", .Some(.Bool(false)))
+            follow_recording(mut s, board)
+            board.note_turn_traces(true, board.trace_changes())
+            apply_msg(mut s, .Recording { is_on: board.is_tracing() })
+            assert s.recording
+            follow_recording(mut s, board)
+            assert s.recording && board.is_tracing()
+            // Turned off here while a turn begins that has read the file before.
+            let changes = board.trace_changes()
+            saved(mut s, "trace", .Some(.Bool(false)))
+            follow_recording(mut s, board)
+            board.note_turn_traces(true, changes)
+            apply_msg(mut s, .Recording { is_on: true })
+            follow_recording(mut s, board)
+            assert !s.recording && !board.is_tracing()
+            // Another conversation is opened, and an old message arrives.
+            board.note_traces(true)
+            follow_recording(mut s, board)
+            apply_msg(mut s, .Recording { is_on: false })
+            assert s.recording
+        })
+        assert ran
+    }
+}
+
+test "recording is shown from the start to the first request, and looking at the settings changes nothing" {
+    provide { std.sys.MemFs } {
+        let ran = side_with_board({ board =>
+            let s = new_state(Setup { model: "m", session: "s", recording: true })
+            // Before the worker has told the board anything.
+            follow_recording(mut s, board)
+            assert s.recording && board.is_tracing()
+            // Somebody has turned it off in the file, and opens the dialog.
+            assert gambit.config.write_setting("/data", "trace", .Some(.Bool(false)))
+            apply_msg(mut s, .Settings { rows: gambit.launch.setting_rows("/data"), changed: "", note: "", ok: true })
+            follow_recording(mut s, board)
+            assert s.recording && board.is_tracing()
+            // The next turn reads that.
+            board.note_turn_traces(false, board.trace_changes())
+            apply_msg(mut s, .Recording { is_on: board.is_tracing() })
+            follow_recording(mut s, board)
+            assert !s.recording && !board.is_tracing()
+        })
+        assert ran
     }
 }

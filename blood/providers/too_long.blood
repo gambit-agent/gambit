@@ -1,0 +1,74 @@
+/// Telling that a request was longer than the model takes in. Every provider words it differently.
+namespace gambit.providers
+
+/// Said only of a request that is too long.
+const SAID_OF_LENGTH: [str; 18] = [
+    "prompt is too long", "prompt too long", "input is too long", "input too long", "too many tokens", "too many input tokens", "reduce the length of",
+    "contextwindowexceeded", "context_length_exceeded", "exceed_context_size", "exceeds max length", "exceeds the maximum number of tokens allowed",
+    "exceeded model token limit", "maximum allowed input length", "maximum prompt length", "maximum input length", "range of input length", "longer than the maximum model length",
+]
+/// Names of the window. They are also in errors about other things, so one of `PASSED` has to be there as well.
+const WINDOW_NAMES: [str; 4] = ["context length", "context window", "context size", "context limit"]
+const PASSED: [str; 8] = ["exceed", "maximum", "longer than", "larger than", "greater than", "too long", "overflow", "not enough"]
+/// A limit on how much may be used in some time. Less text does not change that the rest is used up.
+const SAID_OF_RATE: [str; 8] = ["per minute", "per min", "per day", "per hour", "(tpm)", "rate limit", "rate_limit", "please wait"]
+/// The length of the answer that was asked for.
+const ANSWER_NAMES: [str; 4] = ["max_tokens", "max_completion_tokens", "max_output_tokens", "max_new_tokens"]
+const ANSWER_TOO_LONG: [str; 3] = ["too large", "greater than", "output tokens"]
+
+fn has_any(text: str, parts: [str]) -> bool {
+    for part in parts {
+        if text.contains(part) {
+            return true
+        }
+    }
+    false
+}
+
+/// The number after `words`, or 0.
+fn number_after(text: str, words: str) -> u64 {
+    let at = text.find(words) ?? return 0
+    let rest = text[at + words.len()..]
+    let count: u64 = 0
+    while count < rest.len() && rest.byte(count) >= '0' && rest.byte(count) <= '9' {
+        count += 1
+    }
+    std.num.parse_u64(rest[0..count]) ?? 0
+}
+
+/// Whether an error of vLLM about `max_tokens` is about a request that leaves too little room for the answer, as in
+/// "is too large: 2048. This model's maximum context length is 8192 tokens and your request has 7000 input tokens".
+/// When more was asked for than was sent, a shorter request would not help.
+fn is_mostly_request(text: str) -> bool {
+    let sent = number_after(text, "your request has ")
+    text.contains("maximum context length is") && sent > 0 && sent >= number_after(text, "too large: ")
+}
+
+fn is_length_text(said: str) -> bool {
+    let text = said.lower()
+    if has_any(text, SAID_OF_RATE) || (has_any(text, ANSWER_NAMES) && has_any(text, ANSWER_TOO_LONG) && !is_mostly_request(text)) {
+        return false
+    }
+    has_any(text, SAID_OF_LENGTH) || (has_any(text, WINDOW_NAMES) && has_any(text, PASSED))
+}
+
+/// Whether a request was turned down because it has more than the model takes in, so that a shorter
+/// one can go well. Not when a part of the answer was shown already: it would be there twice. Wrong here costs the user a summary, so what only looks like it does not count.
+pub fn ChatError.is_too_long(error: ChatError) -> bool {
+    match error {
+        .Http(_) | .InvalidHeader(_) | .Refused(_) | .Billed { refused: true, .. } | .Billed { was_shown: true, .. } => return false,
+        .Status { .. } | .BadStream(_) | .Billed { .. } => (),
+    }
+    if error.status() is .Some(told) && told.0 != 400 && told.0 != 413 && told.0 != 422 && told.0 != 500 {
+        return false
+    }
+    is_length_text(error.text())
+}
+
+/// What llama.cpp says when the memory for all its requests is full. It ends every one that runs with
+/// these words, also a short one next to a long one of someone else.
+const FULL_FOR_ALL: str = "context size has been exceeded"
+
+/// Whether an error that says "too long" can be about the requests of others. The same one may go well
+/// in a moment, and its size says nothing about the model.
+pub fn ChatError.may_be_of_others(error: ChatError) -> bool { error.text().lower().contains(FULL_FOR_ALL) }

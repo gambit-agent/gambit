@@ -1,8 +1,13 @@
 /// `read`, `write` and `edit`, and the rules for which paths they may touch.
 namespace gambit.tools
 
-const MAX_LINE_CHARS: u64 = 2_000
+pub const MAX_LINE_CHARS: u64 = 2_000
 const DEFAULT_READ_LIMIT: u64 = 2_000
+/// A file that was read without saying which part comes whole up to this size, and of a longer one only a page. It
+/// stays in the conversation and is paid for with every step. Smaller ones are not worth it: whoever names a file
+/// mostly needs it.
+const WHOLE_FILE: u64 = 45_000
+const FILE_PAGE: u64 = 30_000
 
 /// A path a tool may use.
 pub struct Target {
@@ -12,27 +17,66 @@ pub struct Target {
     pub display: str,
     /// Where it is after following links.
     real: str = "",
+    /// It is only reached because this call was permitted to. Then `path` has no link left either.
+    is_outside: bool = false,
+    /// The path as the call names it, in full.
+    asked: str = "",
 }
 
-/// Where `path` really is, when that is inside `dir`: a link inside the workspace must not lead out
-/// of it.
-fn inside(dir: str, path: str) -> Option<str> needs { std.sys.Fs } {
-    if !gambit.paths.contains(dir, path) {
-        return .None
+/// Where a path of a call is, before anything is done with it: under its one name, or refused. Every tool
+/// that takes a path begins here.
+fn located(ws: Workspace, path: str) -> gambit.paths.Located needs { std.sys.Fs } fails { ToolError } {
+    let name = gambit.paths.clean(path)
+    if name.is_empty() {
+        fail ToolError { message: "Parameter \"path\" must be a non-empty string." }
     }
-    try {
-        let real = std.sys.Fs.resolve(path)?
-        // No link is left in it. When it is in `dir` all the same, then `dir` has none either.
-        if gambit.paths.contains(dir, real) || gambit.paths.contains(std.sys.Fs.resolve(dir)?, real) { .Some(real) } else { .None }
-    } catch {
-        std.sys.IoError { .. } => .None
+    let at = gambit.paths.locate(ws.root, name, ws.folders())
+    if !at.refused.is_empty() {
+        fail ToolError { message: "Access denied: ${gambit.paths.to_slash(at.full)} ${at.refused}." }
     }
+    at
 }
 
-/// Where `full` really is, when the repository around the workspace holds it. An agent that works
-/// elsewhere, such as in a worktree, has nothing to do with that repository.
-fn in_repository(ws: Workspace, full: str) -> Option<str> needs { std.sys.Fs } {
-    if ws.repository.is_empty() || !gambit.paths.contains(ws.repository, ws.root) { .None } else { inside(ws.repository, full) }
+/// The folders the user works in. They can be on another computer, such as a home folder at work.
+pub fn Workspace.folders(ws: Workspace) -> Vec<str> {
+    let out = ws.others.clone()
+    out.append_move(ws.readable.clone())
+    for folder in [ws.repository.clone(), ws.home.clone(), ws.plan.clone()] {
+        if !folder.is_empty() {
+            out.push(folder.clone())
+        }
+    }
+    out
+}
+
+/// Whether what is at `at` is inside `dir`, also after following links: one in the workspace must not lead
+/// out of it.
+fn is_inside(dir: str, at: gambit.paths.Located) -> bool needs { std.sys.Fs } {
+    // No link is left in `real`. When it is in the folder all the same, then that has none either.
+    gambit.paths.contains(dir, at.full) && (gambit.paths.contains(dir, at.real) || gambit.paths.contains(gambit.paths.locate(dir, ".").real, at.real))
+}
+
+/// Whether the repository around the workspace holds it. An agent that works elsewhere, such as in a
+/// worktree, has nothing to do with that repository.
+fn is_in_repository(ws: Workspace, at: gambit.paths.Located) -> bool needs { std.sys.Fs } { !ws.repository.is_empty() && gambit.paths.contains(ws.repository, ws.root) && is_inside(ws.repository, at) }
+
+/// What a result calls it: from the workspace when it is inside, and otherwise in full.
+fn target_of(ws: Workspace, at: gambit.paths.Located) -> Target { Target { display: gambit.paths.display(ws.root, at.full), path: at.full.clone(), real: at.real.clone(), asked: at.full.clone() } }
+
+/// Whether a file or folder has another name than the one in the call, because of a link that is not one around
+/// the whole workspace. What the rules have said was about the place that the link led to at that moment.
+fn is_behind_link(root: str, full: str, real: str) -> bool needs { std.sys.Fs } {
+    !gambit.paths.same(full, real) && !gambit.paths.same(gambit.paths.display(root, full), gambit.paths.display(gambit.paths.locate(root, ".").real, real))
+}
+
+/// Whether `read` has to ask the rules again about what it opens; see `must_be_visible`.
+pub fn reads_link(ws: Workspace, path: str) -> bool needs { std.sys.Fs } { (try located(ws, path)) is .Ok(at) && is_behind_link(ws.root, at.full, at.real) }
+
+/// Has the vault look after a file that is opened, by the name in the call and by its real one: a link to a
+/// `.env` holds keys as well.
+fn learn_of(ws: Workspace, target: Target) needs { std.sys.Fs } {
+    ws.vault.learn(target.path)
+    ws.vault.learn(target.real)
 }
 
 /// Lets the repository around the workspace only be read, not changed.
@@ -50,38 +94,19 @@ fn reach_text(ws: Workspace) -> str {
 
 /// The file `path` names, when the workspace holds it, its other folders included. Not the rest of
 /// the repository; see `editable`.
-pub fn writable(ws: Workspace, path: str) -> Target needs { std.sys.Fs } fails { ToolError } {
-    let name = gambit.paths.clean(path)
-    if name.is_empty() {
-        fail ToolError { message: "Parameter \"path\" must be a non-empty string." }
+pub fn writable(ws: Workspace, path: str) -> Target needs { std.sys.Fs } fails { ToolError } { in_workspace(ws, located(ws, path)?)? }
+
+fn in_workspace(ws: Workspace, at: gambit.paths.Located) -> Target needs { std.sys.Fs } fails { ToolError } {
+    if is_plan(ws, at.full) || is_inside(ws.root, at) || ws.others.any({ dir => is_inside(dir, at) }) {
+        return target_of(ws, at)
     }
-    let full = gambit.paths.resolve(ws.root, name)
-    if is_plan(ws, full) {
-        return Target { display: gambit.paths.to_slash(full), real: std.sys.Fs.resolve(full) ?? full.clone(), path: full }
-    }
-    let found = inside(ws.root, full)
-    for dir in ws.others {
-        if found.is_none() {
-            found = inside(dir, full)
-        }
-    }
-    let .Some(real) = found else {
-        fail ToolError { message: "Access denied: ${gambit.paths.to_slash(full)} is outside of ${reach_text(ws)}. No other file tool can change it either. If the task needs that, tell the user." }
-    }
-    Target { display: gambit.paths.display(ws.root, full), path: full, real }
+    fail ToolError { message: "Access denied: ${gambit.paths.to_slash(at.full)} is outside of ${reach_text(ws)}. No other file tool can change it either. If the task needs that, tell the user." }
 }
 
 /// Like `writable`, with the repository around the workspace.
 fn editable(ws: Workspace, path: str) -> Target needs { std.sys.Fs } fails { ToolError } {
-    let full = gambit.paths.resolve(ws.root, gambit.paths.clean(path))
-    writable(ws, path) catch {
-        ToolError { message } => {
-            // Without a name, `full` is the workspace itself.
-            let found: Option<str> = if gambit.paths.clean(path).is_empty() { .None } else { in_repository(ws, full) }
-            let .Some(real) = found else { fail ToolError { message: message.clone() } }
-            Target { display: gambit.paths.display(ws.root, full), path: full, real }
-        }
-    }
+    let at = located(ws, path)?
+    if is_in_repository(ws, at) { target_of(ws, at) } else { in_workspace(ws, at)? }
 }
 
 /// Whether a call changes a file that is in the repository, but not in the folder the user opened.
@@ -107,66 +132,150 @@ pub fn changes_beyond(ws: Workspace, name: str, arguments: str) -> bool needs { 
 /// question.
 fn changeable(ws: Workspace, path: str) -> Target needs { std.sys.Fs } fails { ToolError } {
     let target = editable(ws, path)?
+    // What the tools say about a change shows the lines around it.
+    if gambit.files.exists(target.path) && KeyFiles.of(ws).hold(target.real) {
+        fail ToolError { message: "Access denied: ${target.display} ${HOLDS_KEYS}" }
+    }
     if is_plan(ws, target.path) {
         return target
     }
-    let real = gambit.paths.display(std.sys.Fs.resolve(ws.root) ?? ws.root.clone(), target.real)
+    let real = gambit.paths.display(gambit.paths.locate(ws.root, ".").real, target.real)
     if real.split("/").any({ part => gambit.paths.is_part(part, ".git") }) {
         fail ToolError { message: "Access denied: ${target.display} belongs to git. Change it with git itself." }
     }
     target
 }
 
-/// Like `editable`, but also allows the folders that may only be read.
+/// Whether that is in a skill the user has installed as a link. A link deeper in the skill does not lead out
+/// of it.
+fn is_in_linked_skill(ws: Workspace, at: gambit.paths.Located) -> bool needs { std.sys.Fs } {
+    // Whoever may not read the shelf gets none of its skills either, such as those who review a stranger's code.
+    let shelves = ws.shelves.filter { shelf => ws.readable.any({ dir => gambit.paths.same(dir, shelf.dir) }) }
+    gambit.skills.linked_folders(shelves).any({ skill => gambit.paths.contains(skill.1, at.real) })
+}
+
+/// Like `editable`, but also allows the folders that may only be read, and the one place outside that was
+/// permitted for this call. A link that leads elsewhere since then does not count.
 pub fn readable(ws: Workspace, path: str) -> Target needs { std.sys.Fs } fails { ToolError } {
-    let name = gambit.paths.clean(path)
-    if name.is_empty() {
-        fail ToolError { message: "Parameter \"path\" must be a non-empty string." }
+    let at = located(ws, path)?
+    if KeyFiles.of(ws).hold(at.real) {
+        fail ToolError { message: "Access denied: ${gambit.paths.to_slash(at.full)} ${HOLDS_KEYS}" }
     }
-    let full = gambit.paths.resolve(ws.root, name)
-    for dir in ws.readable {
-        if inside(dir, full) is .Some(real) {
-            return Target { display: gambit.paths.to_slash(full), path: full, real }
-        }
+    if !ws.permitted.is_empty() && at.real != ws.permitted {
+        fail ToolError { message: "Access denied: ${gambit.paths.display(ws.root, at.full)} is another file now than the one that was permitted. Make the call again to ask for it." }
     }
-    editable(ws, path) catch {
-        ToolError { .. } => fail ToolError { message: "Access denied: ${gambit.paths.to_slash(full)} is outside of ${reach_text(ws)}, installed skills and saved memories. No other file tool can read it either. Only commands reach further, where the user permits them." }
+    if ws.readable.any({ dir => is_inside(dir, at) }) {
+        return Target { display: gambit.paths.to_slash(at.full), ..target_of(ws, at) }
     }
+    let target = target_of(ws, at)
+    if is_plan(ws, at.full) || is_inside(ws.root, at) || ws.others.any({ dir => is_inside(dir, at) }) || is_in_repository(ws, at) || is_in_linked_skill(ws, at) {
+        return target
+    }
+    if ws.permitted.is_empty() {
+        fail ToolError { message: "Access denied: ${gambit.paths.to_slash(at.full)} is outside of ${reach_text(ws)}, installed skills and saved memories. No other file tool can read it either." }
+    }
+    Target { path: at.real.clone(), is_outside: true, ..target }
 }
 
-/// Like `readable`, for looking at a picture, which may be anywhere: commands leave screenshots and
-/// plots in folders such as `/tmp`, and a model has no other way to see one. Of what `readable`
-/// refuses, only the file that was permitted: a link that leads elsewhere since then does not count.
-fn viewable(ws: Workspace, path: str) -> Target needs { std.sys.Fs } fails { ToolError } {
-    readable(ws, path) catch {
-        ToolError { message } => {
-            let full = gambit.paths.resolve(ws.root, gambit.paths.clean(path))
-            let real = std.sys.Fs.resolve(full) ?? full.clone()
-            if ws.picture.is_empty() {
-                fail ToolError { message: message.clone() }
-            }
-            if real != ws.picture {
-                fail ToolError { message: "Access denied: ${gambit.paths.display(ws.root, full)} is another file now than the one that was permitted. Call viewImage again to ask for it." }
-            }
-            Target { display: gambit.paths.display(ws.root, full), path: real.clone(), real }
-        }
-    }
+const HOLDS_KEYS: str = "holds keys, so no file tool shows or changes it."
+
+/// Files with keys, which no file tool shows, wherever the workspace is. Known by their place on the disk as
+/// well: one file can have several names.
+struct KeyFiles {
+    paths: Vec<str>,
+    ids: Vec<std.sys.FileId> = [],
+    /// One of them has another name somewhere, or the disk does not say.
+    has_links: bool = false,
 }
 
-/// Where the picture really is that a call looks at, when `read` would refuse it. Permissions treat
-/// that like a change outside of the folder, see `changes_beyond`: the picture goes to the provider
-/// of the model.
-pub fn picture_beyond(ws: Workspace, name: str, arguments: str) -> Option<str> needs { std.sys.Fs } {
-    if canonical_id(name) != "viewImage" {
-        return .None
-    }
-    for path in call_facts(name, arguments).paths {
-        if !path.is_empty() && (try readable(ws, path)).is_err() {
-            let full = gambit.paths.resolve(ws.root, path)
-            return .Some(std.sys.Fs.resolve(full) ?? full)
+fn KeyFiles.of(ws: Workspace) -> KeyFiles needs { std.sys.Fs } {
+    let out = KeyFiles { paths: ws.key_files.clone() }
+    for file in ws.key_files {
+        if (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(file))) is .Ok(stat) {
+            out.has_links = out.has_links || stat.nlink != 1
+            let id = stat.file_id()
+            if id is .Some(known) {
+                out.ids.push(known)
+            }
+            // Otherwise a folder on the way can be a link, and the identity tells of that.
+            if id.is_none() || (try std.sys.Fs.stat(file)) is .Ok(own) && own.kind is .Symlink {
+                out.paths.push(gambit.paths.locate(ws.root, file, [file.clone()]).real.clone())
+            }
         }
     }
-    .None
+    out
+}
+
+fn KeyFiles.hold(keys: KeyFiles, real: str) -> bool needs { std.sys.Fs } {
+    if keys.paths.any({ file => gambit.paths.same(file, real) }) {
+        return true
+    }
+    if keys.ids.is_empty() {
+        return false
+    }
+    (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(real))) is .Ok(stat) && stat.file_id() is .Some(id) && keys.ids.contains(id)
+}
+
+/// Whether no file tool may show what is at `path`. For tools outside of this package.
+pub fn holds_keys(ws: Workspace, path: str) -> bool needs { std.sys.Fs } { KeyFiles.of(ws).hold(path) }
+
+/// The same for a file that a search has found. It asks the disk about a file only when its name can be one of
+/// theirs, or when one of them has other names.
+fn KeyFiles.hold_found(keys: KeyFiles, real: str) -> bool needs { std.sys.Fs } {
+    if keys.paths.is_empty() {
+        return false
+    }
+    let name = name_at(real)
+    (keys.has_links || keys.paths.any({ file => name_at(file) == name })) && keys.hold(real)
+}
+
+fn name_at(path: str) -> str { std.text.lower(std.path.file_name_in(std.path.host_flavor(), path) ?? "") }
+
+/// Where a file or folder really is that a call reads, and whether that is not free: outside of the workspace and
+/// of all that `readable` allows. Permissions treat that like a change outside of the folder, see `changes_beyond`.
+/// Asked before the rules and the user are, because what they say is about this place. Empty for a call that reads
+/// none, and for what no permission opens; the tool says so.
+pub fn read_place(ws: Workspace, name: str, arguments: str) -> (str, bool) needs { std.sys.Fs } {
+    let facts = call_facts(name, arguments)
+    let reads = facts.tool == "viewImage" || facts.tool == "read" || facts.tool == "lsp" || is_search(facts.tool)
+    if !reads || facts.paths.is_empty() {
+        return ("", false)
+    }
+    let path = facts.paths[0].clone()
+    if (try readable(Workspace { permitted: "", ..ws.clone() }, path)) is .Ok(target) {
+        return (target.real.clone(), false)
+    }
+    let .Ok(at) = try located(ws, path) else { return ("", false) }
+    if facts.tool == "lsp" || KeyFiles.of(ws).hold(at.real) { ("", false) } else { (at.real.clone(), true) }
+}
+
+/// The place of `read_place` when it is not free.
+pub fn read_beyond(ws: Workspace, name: str, arguments: str) -> Option<str> needs { std.sys.Fs } {
+    let (place, is_beyond) = read_place(ws, name, arguments)
+    if is_beyond { .Some(place) } else { .None }
+}
+
+/// Whether a command in the sandbox would not find what is at `real`.
+pub fn is_hidden_in_sandbox(ws: Workspace, real: str) -> bool {
+    gambit.sandbox.state_of(ws.sandbox) is .Active && std.os.target() is .Linux && ["/proc", "/run", "/dev"].any({ dir => gambit.paths.contains(dir, real) })
+}
+
+/// Largest file that is read as a whole.
+const MAX_WHOLE: u64 = 200_000_000
+
+/// What the disk says about a file that is to be read. All that read one ask here first: a device such as
+/// `/dev/zero` never ends, and a pipe waits for somebody who writes.
+fn stat_file(target: Target) -> std.sys.Stat needs { std.sys.Fs } fails { ToolError } {
+    let stat = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(target.path)) catch {
+        std.sys.IoError { kind, .. } => fail unread(target, kind)
+    }
+    if stat.kind is .Dir {
+        fail ToolError { message: "Path is a directory: ${target.display}" }
+    }
+    if !(stat.kind is .File) {
+        fail ToolError { message: "Path is not a regular file: ${target.display}" }
+    }
+    stat
 }
 
 /// One page of `rows`, as `(from, to)` positions. Fails when it starts after the last one.
@@ -210,35 +319,107 @@ fn clip_line(line: str) -> str {
     "${line[0..line.floor_char_boundary(MAX_LINE_CHARS)]}${CUT_LINE}"
 }
 
-fn read_path(ws: Workspace, args: ReadArgs) -> str needs { Drafts, std.sys.Fs } fails { ToolError } {
+fn is_folder(target: Target) -> bool needs { std.sys.Fs } { (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(target.path))) is .Ok(stat) && stat.kind is .Dir }
+
+fn read_path(ws: Workspace, args: ReadArgs, visible: |str, str| -> bool) -> str needs { Drafts, std.sys.Fs } fails { ToolError } {
     let target = readable(ws, args.path)?
-    let stat = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(target.path)) catch {
-        std.sys.IoError { .. } => fail ToolError { message: "File not found: ${target.display}" }
+    must_be_visible(ws, target, visible)?
+    if is_folder(target) {
+        let listed = list_folder(target, args)?
+        must_be_there(ws, target)?
+        return listed
     }
-    if stat.kind is .Dir {
-        return list_folder(target, args)?
-    }
-    if !(stat.kind is .File) {
-        fail ToolError { message: "Path is not a regular file: ${target.display}" }
-    }
+    let stat = stat_file(target)?
     let first = std.num.max(args.offset ?? 1, 1) - 1
     let size = std.num.max(args.limit ?? DEFAULT_READ_LIMIT, 1)
     let until = if size < std.u64.MAX - first { first + size } else { std.u64.MAX }
+    learn_of(ws, target)
+    let note = ""
     let FilePage { rows, total } = match Drafts.recall(target.real) {
-        .Some(text) => page_of(text, first, until),
-        .None => try { read_page(target.path, first, until)? } catch {
-            std.sys.IoError { kind, .. } => fail unread(target, kind),
-            std.Malformed { .. } => fail not_text(target),
+        .Some(text) => page_of(ws.vault.hide_lines(text.clone()), first, until),
+        .None => if hides_size(target, stat) {
+            let (text, is_cut) = read_start(target)?
+            if is_cut {
+                note = "\n(The file does not say how large it is, so only its first ${MAX_UNSIZED / 1_000_000} MB was read.)"
+            }
+            page_of(ws.vault.hide_lines(text), first, until)
+        } else {
+            try { read_page(target.real, first, until, ws.vault)? } catch {
+                std.sys.IoError { kind, .. } => fail unread(target, kind),
+                std.Malformed { .. } => fail not_text(target),
+            }
         },
     }
+    must_be_there(ws, target)?
     let (from, to) = page(total, args.offset, args.limit, target.display, "lines")?
+    let most = ws.result_chars
+    if args.offset.is_none() && args.limit.is_none() && rows.fold(0u64, { sum, row => sum + row.len() + 1 }) > WHOLE_FILE {
+        most = std.num.min(most, FILE_PAGE)
+    }
+    if most < MAX_RESULT_CHARS {
+        // Whole lines, so that the next page begins where this one ends.
+        let size: u64 = 0
+        let kept = rows.find_index({ row =>
+            size += row.len() + 1
+            size > most
+        }) ?? rows.len()
+        rows.truncate(std.num.max(kept, 1))
+        to = from + rows.len()
+    }
     let footer = if to < total {
         "(Showing lines ${from + 1}-${to} of ${total}. Use offset=${to + 1} to continue.)"
     } else {
         "(End of file - total ${total} lines)"
     }
     let body = std.text.join(rows, "\n")
-    clip("<path>${target.display}</path>\n<type>file</type>\n<content>\n${body}\n\n${footer}\n</content>", MAX_RESULT_CHARS)
+    let shown = clip("<path>${target.display}</path>\n<type>file</type>\n<content>\n${body}\n\n${footer}${note}\n</content>", if most < MAX_RESULT_CHARS { 2 * MAX_RESULT_CHARS } else { MAX_RESULT_CHARS })
+    // It stands at the end, where a long page is cut.
+    if note.is_empty() || shown.ends_with("${note}\n</content>") { shown } else { "${shown}${note}" }
+}
+
+/// Asks the rules once more where a link has led to. It can have turned since they were asked about the call, and
+/// from here on only `target.real` is opened.
+fn must_be_visible(ws: Workspace, target: Target, visible: |str, str| -> bool) needs { std.sys.Fs } fails { ToolError } {
+    if (target.is_outside || is_behind_link(ws.root, target.path, target.real)) && !visible(target.asked, target.real) {
+        fail ToolError { message: "Access denied: ${target.display} may not be read by a permission rule." }
+    }
+}
+
+/// Looks again after reading, before anything is told: a folder on the way can have become a link meanwhile.
+fn must_be_there(ws: Workspace, target: Target) needs { std.sys.Fs } fails { ToolError } {
+    if gambit.paths.locate(ws.root, target.real, ws.folders()).real != target.real {
+        fail ToolError { message: "Access denied: ${target.display} became another file while it was read. Make the call again." }
+    }
+}
+
+/// As much as is read of a file that does not say how large it is.
+const MAX_UNSIZED: u64 = 1_000_000
+
+/// Some files of the system say that they are empty and have no end, such as `/proc/self/pagemap`.
+fn hides_size(target: Target, stat: std.sys.Stat) -> bool { stat.len == 0 || (!(std.os.target() is .Windows) && ["/proc", "/sys"].any({ dir => gambit.paths.contains(dir, target.real) })) }
+
+/// The beginning of such a file, and whether there is more.
+fn read_start(target: Target) -> (str, bool) needs { std.sys.Fs } fails { ToolError } {
+    let data = std.bytes.Bytes.new()
+    let is_file = true
+    try {
+        // It can have become a pipe, which would wait for somebody who writes.
+        let fd = std.sys.Fs.open(target.real, .ReadNonBlock)?
+        defer std.sys.Fs.close_quiet(move fd)
+        is_file = std.sys.Fs.stat_fd(fd)?.kind is .File
+        while is_file && data.len() <= MAX_UNSIZED && std.sys.Fs.read_at(fd, data.len(), MAX_UNSIZED + 1 - data.len(), mut data)? > 0 {}
+    } catch {
+        std.sys.IoError { kind, .. } => fail unread(target, kind)
+    }
+    if !is_file {
+        fail ToolError { message: "Path is not a regular file: ${target.display}" }
+    }
+    let is_cut = data.len() > MAX_UNSIZED
+    let all = data.view_of()
+    let text = std.bytes.to_str(all[..if is_cut { std.bytes.utf8_safe_prefix_len(all, MAX_UNSIZED) } else { all.len() }]) catch {
+        std.Malformed { .. } => fail not_text(target)
+    }
+    (text, is_cut)
 }
 
 fn unread(target: Target, kind: std.sys.IoKind) -> ToolError { ToolError { message: "${if kind is .NotFound { "File not found" } else { "Cannot read file" }}: ${target.display}" } }
@@ -246,8 +427,22 @@ fn unread(target: Target, kind: std.sys.IoKind) -> ToolError { ToolError { messa
 fn not_text(target: Target) -> ToolError { ToolError { message: "Cannot read ${target.display}: file is not valid UTF-8" } }
 
 fn read_text(target: Target) -> str needs { std.sys.Fs } fails { ToolError } {
-    std.sys.Fs.read_text(target.path) catch {
+    let stat = stat_file(target)?
+    if hides_size(target, stat) {
+        let (text, is_cut) = read_start(target)?
+        if is_cut {
+            fail ToolError { message: "${target.display} does not say how large it is, and has more than ${MAX_UNSIZED / 1_000_000} MB. Use bash for it." }
+        }
+        return text
+    }
+    if stat.len > MAX_WHOLE {
+        fail ToolError { message: "${target.display} is larger than ${MAX_WHOLE / 1_000_000} MB. Use bash for it." }
+    }
+    // It can have grown, or be another one since.
+    let bytes = std.sys.Fs.read_regular_bounded(target.path, MAX_WHOLE) catch {
         std.sys.IoError { kind, .. } => fail unread(target, kind)
+    }
+    bytes.to_str() catch {
         std.Malformed { .. } => fail not_text(target)
     }
 }
@@ -283,16 +478,73 @@ fn save(ws: Workspace, target: Target, before: Option<str>, text: str) needs { D
     }
 }
 
+/// `text` of the model for the file `target`, in which `current` stands, with the keys in the place of
+/// their marks. Fails when the file does not have exactly one key for a mark: then the mark would take the
+/// place of a key, or a key would get into a file that had none. Call it while the file is claimed: what
+/// counts is the key that is there now, whatever the model has read.
+fn with_keys(ws: Workspace, target: Target, text: str, current: str) -> str needs { std.sys.Fs } fails { ToolError } {
+    learn_of(ws, target)
+    match ws.vault.restore(text, current) {
+        .Ok(whole) => whole,
+        .Err(mark) => fail ToolError { message: "The text has ${mark}, which stands for a key you cannot see, and ${target.display} does not have exactly one key of that name. Nothing was changed. Change only other lines with edit, or copy the file with cp. Programs can read the key from its variable or its file. ${OTHER_NAME}" },
+    }
+}
+
+/// What to do for someone who writes about marks.
+const OTHER_NAME: str = "If you mean such a text itself and no key, write exactly ${gambit.secrets.EXAMPLE}."
+
+/// Looks at a file as it will be, before it is written. Fails when something that is no mark of this file
+/// would stand where it has a key.
+fn must_keep_keys(ws: Workspace, target: Target, before: str, after: str) fails { ToolError } {
+    if ws.vault.misplaced(before, after) is .Some(mark) {
+        fail ToolError { message: "The text has ${mark}, and ${target.display} would lose what may be a key. Nothing was changed. Write a mark exactly as you were shown it, whatever the name beside it is, or change only other lines with edit. ${OTHER_NAME}" }
+    }
+}
+
+/// Fails when a file has been changed since `before` was read. Only for a text with a key that was put
+/// back: it must not take the place of one that somebody has entered in this moment.
+fn must_be_same(target: Target, given: bool, before: str) needs { std.sys.Fs } fails { ToolError } {
+    if given && (gambit.files.read(target.path) ?? "") != before {
+        fail ToolError { message: "${target.display} was changed by somebody else just now. Nothing was written. Read it again." }
+    }
+}
+
+/// Said to the model and the user when a file has a key no longer. That can be what was wanted, but in a
+/// long change it is easily missed.
+fn lost_note(ws: Workspace, target: Target, before: str, after: str) -> str {
+    let lost = ws.vault.lost(before, after)
+    if lost.is_empty() { "" } else { " ${target.display} no longer has the key of ${std.text.join(lost, ", ")}." }
+}
+
+/// The same for the changes of an `edit` call.
+fn edit_with_keys(ws: Workspace, target: Target, args: EditArgs, current: str) -> EditArgs needs { std.sys.Fs } fails { ToolError } {
+    let edits: Vec<EditPart> = []
+    for part in args.edits ?? [] {
+        edits.push(EditPart { oldString: with_keys(ws, target, part.oldString, current)?, newString: with_keys(ws, target, part.newString, current)? })
+    }
+    EditArgs {
+        path: args.path.clone(),
+        oldString: if args.oldString is .Some(text) { .Some(with_keys(ws, target, text, current)?) } else { .None },
+        newString: if args.newString is .Some(text) { .Some(with_keys(ws, target, text, current)?) } else { .None },
+        replaceAll: args.replaceAll,
+        edits: if args.edits.is_some() { .Some(edits) } else { .None },
+    }
+}
+
 fn write_file(ws: Workspace, args: WriteArgs) -> str needs { Drafts, std.sys.Fs } fails { ToolError } {
     let target = changeable(ws, args.path)?
     let claimed: Vec<str> = [target.real.clone()]
     Drafts.claim(claimed)
     defer Drafts.release(claimed)
     let before = current_text(target)?
-    save(ws, target, before, args.content)?
+    let old_text = before ?? ""
+    let content = with_keys(ws, target, args.content, old_text)?
+    must_keep_keys(ws, target, old_text, content)?
+    must_be_same(target, content != args.content, old_text)?
+    save(ws, target, before, content)?
     match before {
-        .Some(old) => with_change("Wrote ${args.content.len()} bytes to ${target.display}.", target, old, args.content),
-        .None => "Wrote ${args.content.len()} bytes to new file ${target.display}.",
+        .Some(old) => with_change(ws, "Wrote ${content.len()} bytes to ${target.display}.${lost_note(ws, target, old, content)}", target, old, content),
+        .None => "Wrote ${content.len()} bytes to new file ${target.display}.",
     }
 }
 
@@ -361,8 +613,11 @@ fn edit_file(ws: Workspace, args: EditArgs) -> str needs { Drafts, std.sys.Fs } 
     Drafts.claim(claimed)
     defer Drafts.release(claimed)
     let content = latest_text(target)?
-    let updated = edited_text(target, content, args)?
+    let asked = edit_with_keys(ws, target, args, content)?
+    let updated = edited_text(target, content, asked)?
+    must_keep_keys(ws, target, content, updated)?
+    must_be_same(target, !args.says_same(asked), content)?
     save(ws, target, .Some(content.clone()), updated)?
     let count = args.parts().len()
-    with_change(if count == 1 { "Edited ${target.display}." } else { "Made ${count} edits in ${target.display}." }, target, content, updated)
+    with_change(ws, "${if count == 1 { "Edited ${target.display}." } else { "Made ${count} edits in ${target.display}." }}${lost_note(ws, target, content, updated)}", target, content, updated)
 }

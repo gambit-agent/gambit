@@ -53,7 +53,7 @@ Rules in `deny` and `ask` are taken when Gambit then stops the same or more. For
 
 Some have no counterpart: a `deny` or `ask` for one exact command, paths that begin with `/` or `!`, `Write` rules, rules for certain agents or skills such as `Agent(tester)`, wildcards in the names of tools, and tools that Gambit does not have. **The list says so when a rule that forbids something is missing. Add it by hand** with [`/permissions deny`](permissions.md#rules).
 
-An `allow` rule is left out when it could let something through that a missing `deny` or `ask` rule was about. That is also why an `allow` for commands such as `cat` or `sed` is left out as soon as there is any `deny` or `ask` for files: Gambit does not look into what a command reads.
+An `allow` rule is left out when it could let something through that a missing `deny` or `ask` rule was about. That is also why an `allow` for commands such as `cat` or `sed` is left out as soon as there is any `deny` or `ask` for files: Gambit only stops [commands that name a file](permissions.md#files-in-commands) a `Read` rule is about, and not those that reach it another way.
 
 ## Secrets in the list
 

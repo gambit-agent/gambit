@@ -1,0 +1,264 @@
+/// One name for each file. Whoever judges a path or opens it asks here first: two ways to write the same
+/// file would otherwise be two files to a rule.
+namespace gambit.paths
+
+/// More links than this in one path lead in a circle.
+const MAX_LINKS: u64 = 40
+const OTHER_NAME: str = "has a part that ends in a dot or a space or holds a `:`, which Windows takes for another name of the same file. Leave that out"
+const ELSEWHERE: str = "is on another computer or is a device, which only commands reach"
+
+/// A place on this computer.
+@derive(std.Eq, std.Show)
+pub struct Located {
+    /// In full and with long names, as the call wrote it otherwise: links are not followed. A folder that is
+    /// known keeps the name it is known by.
+    pub full: str,
+    /// Where that really is, after following links.
+    pub real: str,
+    /// Why nobody may go there. Then `real` is `full`.
+    pub refused: str = "",
+}
+
+/// Where `path` is, as seen from the folder `base`. `known` are further folders the user works in.
+pub fn locate(base: str, path: str, known: Vec<str> = []) -> Located needs { std.sys.Fs } { locate_in(std.path.host_flavor(), base, path, known) }
+
+pub fn locate_in(flavor: std.path.PathFlavor, base: str, path: str, known: Vec<str>) -> Located needs { std.sys.Fs } {
+    let full = resolve_in(flavor, base, path.trim())
+    if flavor is .Posix {
+        return match try std.sys.Fs.resolve(full) {
+            .Ok(real) => Located { full, real: own_name(real) },
+            // Such as a link whose text cannot be read, which would still be followed.
+            .Err(_) => Located { real: full.clone(), full, refused: "cannot be followed" },
+        }
+    }
+    let folders = known.clone()
+    folders.push(base.clone())
+    if has_loose_drive(path) {
+        return Located { real: full.clone(), full, refused: "does not say in which folder of its disk it is" }
+    }
+    if (is_foreign(path) || is_foreign(full)) && !is_known(full, folders) {
+        return Located { real: full.clone(), full, refused: ELSEWHERE.clone() }
+    }
+    let kept: u64 = 0
+    for folder in folders {
+        if contains_in(flavor, folder, full) {
+            kept = std.num.max(kept, parts_of(folder).1.len())
+        }
+    }
+    walk(full, kept, folders)
+}
+
+/// A folder that is going to be known, by its long name. Everything else is compared with it, so this is done
+/// once, where the folder comes in.
+pub fn settled(folder: str) -> str needs { std.sys.Fs } { settled_in(std.path.host_flavor(), folder) }
+
+pub fn settled_in(flavor: std.path.PathFlavor, folder: str) -> str needs { std.sys.Fs } {
+    if flavor is .Posix || !to_slash_in(flavor, folder).split("/").any({ part => is_short_name(part) }) { folder.clone() } else { walk(folder, 0, [folder.clone()]).full }
+}
+
+/// Goes along a path of Windows part by part. Each part is looked at without following it, so nothing is asked
+/// of another computer before its name has been read. The first `kept` parts are those of a folder that is known,
+/// and keep their names in `full`. What came
+/// through a link is compared with where Windows itself ends up.
+fn walk(path: str, kept: u64, folders: Vec<str>) -> Located needs { std.sys.Fs } {
+    let whole = std.path.normalize_in(.Windows, path)
+    let (top, parts) = parts_of(whole)
+    let full = top.clone()
+    let real = top.clone()
+    // What is left to go, the next one last, and whether the path itself has it or a link.
+    let ahead: Vec<(str, bool)> = []
+    push_parts(mut ahead, parts, true)
+    let (seen, links): (u64, u64) = (0, 0)
+    let is_gone = false
+    // The last place on the way that exists, as the path names it and where it really is.
+    let found = (top.clone(), top.clone())
+    while !ahead.is_empty() {
+        let (part, is_own) = ahead.pop() ?? break
+        if part == ".." {
+            real = parent_of(real)
+            continue
+        }
+        if is_device(part) {
+            return refused(whole, ELSEWHERE)
+        }
+        if has_other_name(part) {
+            return refused(whole, OTHER_NAME)
+        }
+        if is_own && !is_gone {
+            found = (full.clone(), real.clone())
+        }
+        let name = part.clone()
+        let target: Option<str> = .None
+        if !is_gone {
+            match try std.sys.Fs.stat("${real}${part}") {
+                .Ok(stat) => {
+                    if is_short_name(part) {
+                        name = long_name(real, part, stat) ?? return refused(whole, "has a short name of Windows that cannot be read. Use its long name")
+                    }
+                    if stat.kind is .Symlink {
+                        target = .Some(to_slash_in(.Windows, std.sys.Fs.read_link("${real}${name}") ?? return refused(whole, "cannot be followed")))
+                    }
+                }
+                .Err(error) => if error.kind is .NotFound { is_gone = true } else { return refused(whole, "cannot be followed") },
+            }
+        }
+        if is_own {
+            full = "${full}${if seen < kept { part } else { name.clone() }}/"
+            seen += 1
+        }
+        let .Some(link) = target else {
+            real = "${real}${name}/"
+            continue
+        }
+        // Blood gives the targets of junctions with this before them.
+        let place = if link.starts_with("//?/") && link.len() > 6 && link.byte(5) == ':' { link[4..].clone() } else { link }
+        if place.starts_with("//?/Volume{") && seen <= kept {
+            // A disk that is mounted in a folder, on the way to one that is known. Anywhere else such a target could
+            // be any place of any disk, under a name that no rule has.
+            real = "${real}${name}/"
+            continue
+        }
+        // The folder that is known can itself be behind such a link.
+        if is_foreign(place) && seen > kept && !is_known(place, folders) {
+            return refused(whole, "leads to another computer or a device, which only commands reach")
+        }
+        links += 1
+        if links > MAX_LINKS {
+            return refused(whole, "cannot be followed")
+        }
+        let (start, steps) = parts_of(place)
+        // Windows takes `x/..` away before it looks at `x`, which can be a link or missing. And `C:x` is in a
+        // folder nobody here knows.
+        let named = steps.find_index({ step => step != ".." }) ?? steps.len()
+        if steps.slice(named, steps.len()).contains("..") || (start.len() > 3 && !start.starts_with("//")) {
+            return refused(whole, "is behind a link whose target is not written plainly")
+        }
+        if !start.is_empty() {
+            // `/x` stays on the disk of the link.
+            real = if start == "/" { parts_of(real).0 } else { start }
+        }
+        push_parts(mut ahead, steps, false)
+    }
+    if !is_gone {
+        found = (full.clone(), real.clone())
+    }
+    if links > 0 && !is_same_place(found.0, found.1) {
+        return refused(whole, "leads to another place than its links say")
+    }
+    Located { full: std.path.normalize_in(.Windows, full), real: to_slash_in(.Windows, std.path.normalize_in(.Windows, real)) }
+}
+
+/// Whether Windows, which follows the links itself, finds the same file under both names.
+fn is_same_place(path: str, real: str) -> bool needs { std.sys.Fs } {
+    let ids: Vec<Option<std.sys.FileId>> = []
+    for name in [path.clone(), real.clone()] {
+        // Without the slash at the end, which only a folder may have.
+        let .Ok(stat) = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(to_slash_in(.Windows, std.path.normalize_in(.Windows, name)))) else { return false }
+        ids.push(stat.file_id())
+    }
+    ids[0] == ids[1]
+}
+
+/// `.ssh.`, `.ssh ` and `.ssh:x` are all `.ssh` to Windows, but not to a rule.
+fn has_other_name(part: str) -> bool { part.ends_with(".") || part.ends_with(" ") || part.contains(":") }
+
+/// Whether Windows can take this for a device in every folder: reading `CON` waits for the keyboard. Not with an
+/// ending, as in `aux.c`: Windows 11 has files of such names.
+fn is_device(part: str) -> bool {
+    let name = std.text.lower(part)
+    let is_port = name.len() == 4 && (name.starts_with("com") || name.starts_with("lpt")) && name.byte(3) >= '1' && name.byte(3) <= '9'
+    is_port || ["con", "prn", "aux", "nul", "conin$$", "conout$$"].any { device => device == name }
+}
+
+/// Why a file or folder of a project may not be opened, as in "it leads to another computer", or nothing. Not when a link leads to another computer or a device:
+/// just looking there opens a connection, which can give away a login, and whoever wrote the project has put the
+/// link there. `root` is the folder that the user chose, and may itself be elsewhere, as may those in `known`.
+pub fn why_not_here(root: str, path: str, known: Vec<str> = []) -> str needs { std.sys.Fs } { why_not_here_in(std.path.host_flavor(), root, path, known) }
+
+fn why_not_here_in(flavor: std.path.PathFlavor, root: str, path: str, known: Vec<str> = []) -> str needs { std.sys.Fs } { if flavor is .Posix { "" } else { locate_in(flavor, root, path, known).refused } }
+
+pub fn stays_here(root: str, path: str, known: Vec<str> = []) -> bool needs { std.sys.Fs } { why_not_here(root, path, known).is_empty() }
+
+/// The same for a file or folder on a shelf of a project, such as `.gambit/skills`, which is two folders below it.
+pub fn why_not_on_shelf(shelf: str, path: str = ".") -> str needs { std.sys.Fs } { why_not_here(resolve(shelf, "../.."), resolve(shelf, path)) }
+
+pub fn stays_on_shelf(shelf: str, path: str = ".") -> bool needs { std.sys.Fs } { why_not_on_shelf(shelf, path).is_empty() }
+
+fn refused(full: str, why: str) -> Located { Located { full: full.clone(), real: full.clone(), refused: why.clone() } }
+
+fn push_parts(mut ahead: Vec<(str, bool)>, parts: Vec<str>, is_own: bool) {
+    for i in 0..parts.len() {
+        ahead.push((parts[parts.len() - 1 - i].clone(), is_own))
+    }
+}
+
+/// The top of a path of Windows, such as `C:/`, `//host/share/`, `/` or nothing, and the parts below.
+fn parts_of(path: str) -> (str, Vec<str>) {
+    let text = to_slash_in(.Windows, path)
+    let count: u64 = if text.starts_with("//") { 4 } else if text.starts_with("/") || (text.len() > 1 && text.byte(1) == ':') { 1 } else { 0 }
+    let parts = text.split("/")
+    let first = std.num.min(count, parts.len())
+    (if count == 0 { "" } else { "${std.text.join(parts.slice(0, first), "/")}/" }, parts.slice(first, parts.len()).filter { part => !part.is_empty() && part != "." })
+}
+
+fn parent_of(folder: str) -> str {
+    let (top, parts) = parts_of(folder)
+    if parts.len() < 2 { top } else { "${top}${std.text.join(parts.slice(0, parts.len() - 1), "/")}/" }
+}
+
+/// Whether a path of Windows names another computer or a device: `//host/share`, `\\?\C:\x`, `\\.\pipe\x`. Just
+/// looking at the first opens a connection, which can give away the user's login, and under the others every
+/// file has a second name.
+fn is_foreign(path: str) -> bool { to_slash_in(.Windows, path.trim()).starts_with("//") }
+
+/// Whether it is in a folder that the user works in, which can be on another computer.
+fn is_known(path: str, folders: Vec<str>) -> bool { folders.any { folder => is_foreign(folder) && contains_in(.Windows, folder, path) } }
+
+/// `C:x` is in a folder of that disk which nobody here knows.
+fn has_loose_drive(path: str) -> bool {
+    let name = to_slash_in(.Windows, path.trim())
+    name.len() > 1 && name.byte(1) == ':' && std.text.is_ascii_alpha(name.byte(0)) && !(name.len() > 2 && name.byte(2) == '/')
+}
+
+/// A Mac has its disk a second time below this folder.
+fn own_name(path: str) -> str {
+    let again = "/System/Volumes/Data/"
+    if std.os.target() is .MacOs && path.starts_with(again) { path[again.len() - 1..].clone() } else { path.clone() }
+}
+
+/// Whether a part of a path looks like the short name Windows gives to a long one, such as `LONGFI~1.PEM`.
+pub fn is_short_name(part: str) -> bool {
+    let at = part.find("~") ?? return false
+    at > 0 && at <= 6 && at + 1 < part.len() && std.text.is_ascii_digit(part.byte(at + 1)) && part.len() <= 12
+}
+
+/// The long name of the file `part` in `folder`. `.None` when that cannot be told.
+fn long_name(folder: str, part: str, stat: std.sys.Stat) -> Option<str> needs { std.sys.Fs } {
+    let listed = std.sys.Fs.list(folder) ?? return .None
+    // A file can really be called that.
+    if listed.any({ entry => std.text.lower(entry.name) == std.text.lower(part) }) {
+        return .Some(part.clone())
+    }
+    let id = stat.file_id() ?? return .None
+    let same = listed.filter { entry => (try std.sys.Fs.stat("${folder}${entry.name}")) is .Ok(other) && other.file_id() == .Some(id) }
+    // With two names of one file here, nobody can say which of them is meant.
+    if same.len() == 1 { .Some(same[0].name.clone()) } else { .None }
+}
+
+/// What a call from the folder `root` means by `path`: `plain`, with two exceptions. `~` is the folder in `root`
+/// when there is one, and `/c/x` is meant as Windows reads it when that is in one of `folders` that lies below such a
+/// `C:/c`.
+pub fn meant(root: str, home: str, path: str, folders: Vec<str> = []) -> str needs { std.sys.Fs } {
+    if path.trim().starts_with("~") && (try std.sys.Fs.stat(join(root, "~"))) is .Ok(own) && own.kind is .Dir { path.clone() } else { plain(home, path, root, folders) }
+}
+
+/// A pattern as the folders before its first sign, such as `*`, and what follows. A path is all folders.
+pub fn split_pattern(pattern: str) -> (str, str) {
+    let parts = to_slash(pattern).split("/")
+    let fixed: u64 = 0
+    while fixed < parts.len() && !["*", "?", "[", "{"].any({ sign => parts[fixed].contains(sign) }) {
+        fixed += 1
+    }
+    let start = std.text.join(parts.slice(0, fixed), "/")
+    (if start.is_empty() && fixed > 0 { "/" } else { start }, std.text.join(parts.slice(fixed, parts.len()), "/"))
+}

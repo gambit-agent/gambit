@@ -186,21 +186,46 @@ fn insert(desk: Desk, mut room: Room, saved: str) needs { std.sys.Stdio } {
     desk.tell_active(session, "running")
 }
 
+/// The keys that an editor gives to its servers are in no file, and its folders can have files with others.
+/// Every header counts that can be a key, whatever its name, as in the files of Gambit, and every variable that is
+/// not just a name, a version or a date: the name of a model would be hidden everywhere.
+fn learn_from_editor(vault: gambit.secrets.Vault, servers: Vec<gambit.mcp.Server>, folders: Vec<str>) {
+    for server in servers {
+        let given = server.given()
+        // Those of headers begin with the name of the server.
+        vault.add(given.filter { one => one.0.contains(" ") || !gambit.secrets.is_put_together(one.1) }, true)
+        vault.add(given)
+        vault.add_arguments(server.name, server.args ?? [])
+    }
+    for folder in folders {
+        vault.watch(gambit.secrets.Place { path: folder.clone(), kind: .Folder })
+    }
+}
+
+/// Gives the model the window its list says.
+fn give_window(mut agent: gambit.agent.AgentConfig, models: Vec<gambit.providers.ModelInfo>) {
+    if gambit.providers.find_listed(models, agent.model) is .Some(model) {
+        agent.window = model.context_length
+        agent.window_most = model.largest
+    }
+}
+
 /// What a turn is run with now. The editor may have changed anything since the last one.
 fn ready_now(desk: Desk, board: gambit.agent.Board, room: Room, setup: Setup, review: gambit.guardian.Watch) -> gambit.launch.Ready needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let id = room.session.id.clone()
     // The editor may have named others since the last prompt.
-    board.outer.mcp.give(desk.servers(id))
+    let servers = desk.servers(id)
+    board.outer.mcp.give(servers)
     let ready = room.ready.clone()
+    learn_from_editor(ready.agent.workspace.vault, servers, desk.folders(id))
     ready.agent.model = setup.model.clone()
     ready.agent.reasoning_effort = setup.effort.clone()
     ready.agent.model_host = setup.host.clone()
     ready.agent.workspace.others = desk.folders(id)
-    if gambit.providers.find_listed(setup.models, setup.model) is .Some(model) {
-        ready.agent.window = model.context_length
-    }
+    give_window(mut ready.agent, setup.models)
     ready.brief(room.session, setup.mode)
     board.note_model(setup.model, setup.host)
+    board.note_traces(ready.agent.traces)
     gambit.guardian.begin_turn(review)
     ready
 }
@@ -242,6 +267,8 @@ fn run_prompt(desk: Desk, board: gambit.agent.Board, mut room: Room, input: Inpu
             "/settings" => {
                 insert(desk, mut room, "")
                 desk.say(id, answer_settings(desk, ready, review, id, argument))
+                ready.take_settings()
+                board.note_traces(ready.agent.traces)
                 return Ended {}
             }
             "/auto-review" => {
@@ -287,7 +314,7 @@ fn run_prompt(desk: Desk, board: gambit.agent.Board, mut room: Room, input: Inpu
             desk.say(id, elsewhere(word))
             return Ended {}
         }
-        let typed = provide { Asker.InEditor(desk, id.clone()) } { gambit.launch.read_typed(ready, mut room.session, input.text, setup.mode, .Some(board.outer.mcp.to_owned()), .Some(board.outer.lsp.to_owned()))? }
+        let typed = provide { Asker.InEditor(desk, id.clone()) } { gambit.launch.read_typed(ready, mut room.session, input.text, setup.mode, .Some(board.outer.mcp.to_owned()), .Some(board.outer.lsp.to_owned()), [], .Some(board))? }
         match typed {
             .Answered { text, .. } => {
                 insert(desk, mut room, "")
@@ -319,14 +346,20 @@ fn run_prompt(desk: Desk, board: gambit.agent.Board, mut room: Room, input: Inpu
         // It may have been a goal.
         ready.brief(room.session, setup.mode)
     } else {
-        if named_skill(input.typed, gambit.skills.installed(ready.agent.workspace.shelves)) is .Some(name) {
-            let (text, active) = gambit.tools.activate(ready.agent.workspace, name)?
-            start = gambit.launch.TurnStart { hidden: .Some(text), active: .Some(active), ..start.clone() }
-        }
-        start.hidden = joined([(start.hidden ?? "").clone(), gambit.launch.agent_note(ready, input.typed, board.tasks(id))])
+        start = with_named(ready, input.typed, board.tasks(id), start)?
     }
     start.hidden = joined([(start.hidden ?? "").clone(), input.notes.clone()])
     begin(desk, board, mut room, mut ready, start, review)?
+}
+
+/// A turn with the skill and the agents that the user names in the prompt.
+fn with_named(ready: gambit.launch.Ready, typed: str, tasks: Vec<gambit.agent.Task>, start: gambit.launch.TurnStart) -> gambit.launch.TurnStart needs { std.sys.Fs } fails { gambit.tools.ToolError } {
+    let named = start.clone()
+    if named_skill(typed, gambit.skills.installed(ready.agent.workspace.shelves)) is .Some(name) {
+        let (text, active) = gambit.tools.activate(ready.agent.workspace, name)?
+        named = gambit.launch.TurnStart { hidden: .Some(text), active: .Some(active), ..start.clone() }
+    }
+    gambit.launch.with_note(gambit.launch.agent_note(ready, typed, tasks), named)
 }
 
 /// Begins a turn with a prompt, and runs it.
@@ -375,7 +408,7 @@ fn run_turn(desk: Desk, board: gambit.agent.Board, mut room: Room, mut ready: ga
     http.HostLookup,
 } {
     let id = room.session.id.clone()
-    ready.agent.given = gambit.agent.Given { active: start.active.clone(), pictures: start.pictures.clone() }
+    ready.agent.given = gambit.agent.Given { active: start.active.clone(), pictures: start.pictures.clone(), loads: start.loads.clone() }
     ready.agent.begin_changes()
     board.note_mode(desk.mode(id) ?? .Normal)
     let reach = gambit.agent.reach_of(ready.agent, board)
@@ -582,7 +615,7 @@ fn work(desk: Desk, place: u64, board: gambit.agent.Board, move opened: Room, re
             room.asked = if is_second { .Some(asked.clone()) } else { .None }
             if is_second && !std.mem.replace(mut room.has_loops, true) {
                 // Only now, because opening a conversation to look at it must not start anything.
-                board.restore(room.ready.agent, gambit.agent.saved_tasks(room.ready.data_dir, id))
+                board.restore(room.ready.agent, gambit.agent.saved_tasks(room.ready.data_dir, id, room.ready.agent.workspace.vault))
             }
         } else {
             // What has ended is told before what the model says to it.
@@ -659,6 +692,7 @@ fn host_room(desk: Desk, place: u64, variables: Vec<(str, str)>) needs {
     let lsp = gambit.lsp.Hub { state: lsp_state, queue: lsp_calls, changed: lsp_changed }
     let outer = gambit.agent.Outer { mcp, lsp }
     scope {
+        let seeker = fork { ready.agent.workspace.vault.search() }
         let keeper = fork { gambit.agent.keep_servers(links, calls, linked, variables, ready.agent.hooks) }
         let linguist = fork { gambit.lsp.keep_servers(lsp_state, lsp_calls, lsp_changed) }
         let dispatcher = fork { gambit.agent.dispatch(state, queue, changed, trees, tally, news, asks, outer) }
@@ -680,6 +714,7 @@ fn host_room(desk: Desk, place: u64, variables: Vec<(str, str)>) needs {
         std.sync.Channel.close(queue)
         changed.ring()
         std.tasks.Task.cancel(move scout)
+        std.tasks.Task.cancel(move seeker)
         std.tasks.Task.join_ok(move dispatcher)
         if is_second {
             std.sync.Channel.close(news)
@@ -725,7 +760,7 @@ fn folder_in(cwd: str) -> str needs { std.sys.Fs } fails { jsonrpc.RpcError } {
     if !(known.kind is .Dir) {
         fail invalid("ACP workspace path is not a directory.")
     }
-    gambit.paths.resolve(cwd, ".")
+    gambit.paths.settled(gambit.paths.resolve(cwd, "."))
 }
 
 /// The further folders an editor names.
@@ -784,6 +819,9 @@ fn open_room(desk: Desk, asked: Workspace, how: Opening) -> Room.Opened needs { 
     ready.agent.ends_with_turn = !client.is_second
     ready.agent.can_ask = client.forms
     ready.briefing.next_steps = ready.briefing.next_steps && client.suggestions
+    let (servers, others) = servers_of(asked.mcpServers ?? [], ready.agent.workspace.root)
+    // Before the conversation is read or copied.
+    learn_from_editor(ready.agent.workspace.vault, servers, folders)
     let start: gambit.launch.Start = if how is .New { .New } else { .Id((asked.sessionId ?? "").clone()) }
     let (session, records) = gambit.launch.open_session(ready, start) catch {
         gambit.session.SessionError { message } => fail jsonrpc.RpcError.new(-32002, message.clone())
@@ -791,8 +829,7 @@ fn open_room(desk: Desk, asked: Workspace, how: Opening) -> Room.Opened needs { 
     if how is .Fork {
         session = (session.fork() catch { gambit.session.SessionError { message } => fail jsonrpc.RpcError.internal_error(message.clone()) }).0
     }
-    let setup = Setup { model: ready.agent.model.clone(), effort: ready.agent.reasoning_effort.clone(), host: ready.agent.model_host.clone(), models: first_models(ready), connected, data_dir: ready.data_dir.clone() }
-    let (servers, others) = servers_of(asked.mcpServers ?? [], ready.agent.workspace.root)
+    let setup = Setup { model: ready.agent.model.clone(), effort: ready.agent.reasoning_effort.clone(), host: ready.agent.model_host.clone(), models: first_models(ready), connected, data_dir: ready.data_dir.clone(), vault: ready.agent.workspace.vault }
     let notes = ready.folder_notes()
     if !others.is_empty() {
         notes.push("These MCP servers of the editor are not connected, because Gambit only knows programs and HTTP: ${std.text.join(others, ", ")}.")
@@ -816,9 +853,10 @@ fn reopen(desk: Desk, id: jsonrpc.Id, asked: Workspace, wants_history: bool) -> 
         // Their keys may be new.
         desk.set_servers(session, servers_of(asked.mcpServers ?? [], root).0)
         desk.set_folders(session, folders_in(asked)?)
+        learn_from_editor(setup.vault, desk.servers(session), desk.folders(session))
         if wants_history {
             // Nothing may have been said yet.
-            let known = try gambit.session.open(setup.data_dir, root, session)
+            let known = try gambit.session.open(setup.data_dir, root, session, setup.vault)
             if known is .Ok(opened) {
                 replay(desk, session, root, opened.1)
             }
@@ -866,7 +904,12 @@ fn list_sessions(desk: Desk, asked: ListAsked) -> Sessions needs { std.sys.Fs, s
     }
     let root = if asked.cwd is .Some(cwd) { folder_in(cwd)? } else { gambit.paths.working_dir() }
     let ready = gambit.launch.prepare_in(root, .None, false) catch { gambit.launch.LaunchError { message } => fail jsonrpc.RpcError.internal_error(message.clone()) }
-    let out: Vec<SessionInfo> = gambit.session.list(ready.data_dir, root, false).map { one => SessionInfo { sessionId: one.id.clone(), cwd: root.clone(), title: one.title.clone(), updatedAt: .Some(one.updated.clone()) } }
+    // An old conversation can have a key of an editor in it, also one that the editor has replaced since.
+    let open: Vec<gambit.secrets.Vault> = desk.state.with { mut state => state.entries.map { entry => entry.setup.vault } }
+    for vault in open {
+        ready.agent.workspace.vault.add_known(vault)
+    }
+    let out: Vec<SessionInfo> = gambit.session.list(ready.data_dir, root, false, ready.agent.workspace.vault).map { one => SessionInfo { sessionId: one.id.clone(), cwd: root.clone(), title: one.title.clone(), updatedAt: .Some(one.updated.clone()) } }
     desk.state.with { mut state =>
         for entry in state.entries {
             if !entry.closed && gambit.paths.same(entry.cwd, root) && !out.any({ one => one.sessionId == entry.session }) {

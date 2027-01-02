@@ -207,7 +207,8 @@ fn link_in(cfg: AgentConfig, text: str) -> Option<str> needs { std.sys.Fs } {
     if saved_file(cfg, gambit.tools.ReadArgs { path }).is_some() { .Some(link) } else { .None }
 }
 
-/// The result of a command within `budget`. One whose output is in a file already keeps the link.
+/// Any other result within `budget`, and what `shorten` has left too long for the window: its two ends and where
+/// the rest is. One whose output is in a file already keeps the link.
 fn fit_result(cfg: AgentConfig, move text: str, budget: u64) -> str needs { std.sys.Fs, std.sys.Random } {
     let limit = std.num.min(COMMAND_BYTES + FRAME_BYTES, budget)
     if text.len() <= limit {
@@ -221,6 +222,10 @@ fn fit_result(cfg: AgentConfig, move text: str, budget: u64) -> str needs { std.
         let head = text[0..text.find("\n") ?? 0].clone()
         return if head.starts_with("exit_code: ") && head.len() + 2 + link.len() <= limit { "${head}\n\n${link}" } else { link }
     }
+    if limit >= LEAST_ROOM && shorten_text(cfg, text, Parts { head: (limit - AROUND) / 2, tail: (limit - AROUND) / 2, errors: 0 }) is .Some(short) {
+        return short
+    }
+    // Hardly any room, or no file.
     let note = save_result(cfg, text)
     if note.len() + 1 >= limit {
         return excerpt(note, limit)
@@ -289,14 +294,17 @@ fn saved_target(cfg: AgentConfig, name: str, arguments: str) -> Option<(str, boo
     .Some((actual, gambit.paths.to_slash(path).contains("/output/${WEB}")))
 }
 
+/// Whether a call reads or searches output that was kept for this conversation, which is free wherever it lies.
+fn is_saved_output(cfg: AgentConfig, call: gambit.providers.ToolCall) -> bool needs { std.sys.Fs } { saved_target(cfg, gambit.tools.canonical_id(call.function.name), call.function.arguments).is_some() }
+
 /// A page of saved output, or the lines of it that fit, when that is what the call asks for.
 fn saved_read(cfg: AgentConfig, call: gambit.providers.ToolCall) -> Option<gambit.tools.ToolResult> needs { std.sys.Fs } {
     let name = gambit.tools.canonical_id(call.function.name)
     let (actual, is_page) = saved_target(cfg, name, call.function.arguments) ?? return .None
     let found = if name == "grep" {
-        text_result(try gambit.tools.grep_log(actual, gambit.tools.parse_args<gambit.tools.GrepArgs>(call.function.arguments) ?? return .None))
+        text_result(try gambit.tools.grep_log(cfg.workspace.vault, actual, gambit.tools.parse_args<gambit.tools.GrepArgs>(call.function.arguments) ?? return .None, cfg.workspace.result_chars))
     } else {
-        text_result(try gambit.tools.read_log(actual, gambit.tools.parse_args<gambit.tools.ReadArgs>(call.function.arguments) ?? return .None))
+        text_result(try gambit.tools.read_log(cfg.workspace.vault, actual, gambit.tools.parse_args<gambit.tools.ReadArgs>(call.function.arguments) ?? return .None, cfg.workspace.result_chars))
     }
     if is_page && found.ok {
         found.text = gambit.web.saved_part(found.text)
@@ -308,7 +316,7 @@ fn saved_read(cfg: AgentConfig, call: gambit.providers.ToolCall) -> Option<gambi
 fn saved_plain(cfg: AgentConfig, name: str, arguments: str) -> Option<gambit.tools.PlainResult> needs { std.sys.Fs } {
     let (actual, _) = saved_target(cfg, name, arguments) ?? return .None
     if name == "grep" {
-        return .Some(gambit.tools.plain_result_of(text_result(try gambit.tools.grep_log(actual, gambit.tools.parse_args<gambit.tools.GrepArgs>(arguments) ?? return .None))))
+        return .Some(gambit.tools.plain_result_of(text_result(try gambit.tools.grep_log(cfg.workspace.vault, actual, gambit.tools.parse_args<gambit.tools.GrepArgs>(arguments) ?? return .None))))
     }
     .Some(gambit.tools.plain_result_of(text_result(try gambit.tools.read_log_plain(actual, gambit.tools.parse_args<gambit.tools.ReadArgs>(arguments) ?? return .None))))
 }

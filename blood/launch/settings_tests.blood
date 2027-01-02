@@ -17,6 +17,7 @@ test "settings are changed one by one, and everything else in the file stays" {
             ("keepCacheWarm", "always", "always."),
             ("spendingLimit", "5", "Spending limit: 5"),
             ("sidebar", "off", "Sidebar: off."),
+            ("notifications", "Bell", "Notifications: bell."),
         ] {
             let .Ok(said) = change_setting(ready, name, value) else { assert name == "refused"; return }
             if !said.contains(told) {
@@ -24,12 +25,12 @@ test "settings are changed one by one, and everything else in the file stays" {
             }
         }
         let now = std.json.Value.parse(std.sys.Fs.read_text("/data/config.json")?)?.encode()
-        for part in ["\"apiKey\":\"k\"", "\"mine\":1", "\"network\":true", "\"enabled\":true", "\"auditor\":\"zai:glm-4.5\"", "\"reviewer\":{\"model\":\"zai:glm-4.6\",\"effort\":\"high\"}", "\"worker\":{\"effort\":\"low\"}", "\"sidebar\":false", "\"spendingLimit\":5"] {
+        for part in ["\"apiKey\":\"k\"", "\"mine\":1", "\"network\":true", "\"enabled\":true", "\"auditor\":\"zai:glm-4.5\"", "\"reviewer\":{\"model\":\"zai:glm-4.6\",\"effort\":\"high\"}", "\"worker\":{\"effort\":\"low\"}", "\"sidebar\":false", "\"notifications\":\"bell\"", "\"spendingLimit\":5"] {
             if !now.contains(part) {
                 assert now == part
             }
         }
-        for (name, value, why) in [("reviewer", "a:b c:d", "neither a model nor an effort"), ("compactionModel", "zai:x low", "a model and nothing else"), ("sidebar", "maybe", "can be on, off"), ("spendingLimit", "-1", "an amount"), ("nothing", "on", "no setting"), ("reviewer", "", "What should"), ("conversation", "default", "needs a model")] {
+        for (name, value, why) in [("reviewer", "a:b c:d", "neither a model nor an effort"), ("compactionModel", "zai:x low", "a model and nothing else"), ("sidebar", "maybe", "can be on, off"), ("notifications", "loud", "can be desktop, bell, off"), ("spendingLimit", "-1", "an amount"), ("nothing", "on", "no setting"), ("reviewer", "", "What should"), ("conversation", "default", "needs a model")] {
             let .Err(said) = change_setting(ready, name, value) else { assert name == "taken"; return }
             assert said.contains(why)
         }
@@ -109,5 +110,57 @@ test "auto-review follows its settings at once, and only those" {
         assert !review.enabled() && review.model().is_none()
         assert changed_setting("AUTOREVIEW on") == "autoReview" && changed_setting("autoReview").is_empty() && changed_setting("nothing on").is_empty()
         let _ = std.sync.Mutex.into_inner(move slot)
+    }
+}
+
+priv fn saved_text(name: str) -> str needs { std.sys.Fs } { if gambit.config.read_setting("/data", name) is .Some(value) { value.encode() } else { "" } }
+
+test "from when on a conversation is summarized can be tokens or a share, and a wrong value changes nothing" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(std.sys.EnvMap.from([])?) } {
+        std.sys.Fs.make_dir_all("/w")?
+        let ready = at_data("/w")
+        gambit.files.save("/data/config.json", "{\"compactAt\":\"abc\",\"compactionModel\":\"a/b\",\"keepCacheWarm\":\"always\",\"models\":{\"x\":{\"contextWindow\":9}}}")?
+        ready.take_settings()
+        assert ready.agent.compaction_model == .Some("a/b") && ready.agent.keep_cache == gambit.providers.Keep.Always && ready.agent.compact.of("m") == gambit.config.usual_compact_at()
+        assert ready.folder_notes().any({ note => note.contains("`compactAt` in config.json is not used: \"abc\"") }) && answer_settings(ready, "compactAt").0.contains("85%, because abc cannot be used")
+        assert ready.folder_notes().any({ note => note.contains("`models.x.contextWindow` in config.json is not used: 9 tokens are too few") })
+        for (typed, told, saved) in [("70%", "Summarize at: 70%.", "\"70%\""), ("180k", "Summarize at: 180k tokens.", "180000"), ("62.5555 %", "Summarize at: 62.556%.", "\"62.5555%\""), ("62.5 %", "Summarize at: 62.5%.", "\"62.5%\"")] {
+            assert answer_settings(ready, "compactAt ${typed}") == (told.clone(), true)
+            assert saved_text("compactAt") == saved
+        }
+        for bad in ["0", "-5", "abc", "150%", "70", "5k"] {
+            assert !answer_settings(ready, "compactAt ${bad}").1 && saved_text("compactAt") == "\"62.5%\""
+        }
+        // The other entries are still there.
+        assert saved_text("models") == "{\"x\":{\"contextWindow\":9}}"
+        for back in ["off", "default"] {
+            assert answer_settings(ready, "compactAt 70%").1 && answer_settings(ready, "compactAt ${back}") == ("Summarize at: 85%.", true) && gambit.config.read_setting("/data", "compactAt").is_none()
+        }
+    }
+}
+
+test "an entry for a model that no list has is told at the start, but not one for the model in use" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(std.sys.EnvMap.from([])?) } {
+        std.sys.Fs.make_dir_all("/w")?
+        let ready = at_data("/w")
+        ready.agent.keys.data_dir = "/data"
+        ready.agent.model = "custom:own"
+        gambit.files.save("/data/cache/models-custom.json", "{\"at\":1,\"models\":[{\"id\":\"custom:Coder\",\"name\":\"Coder\"}]}")?
+        gambit.files.save("/data/config.json", "{\"models\":{\"custom:coder\":{\"compactAt\":\"60%\",\"contextWindow\":40000},\"custom:Coder\":{\"contextWindow\":40000},\"custom:own\":{\"contextWindow\":40000},\"custom:noter\":{\"contextWindow\":40000},\"custom:worker\":{\"contextWindow\":40000}},\"compactionModel\":\"custom:noter\",\"agentModels\":{\"explorer\":\"custom:worker\"}}")?
+        ready.take_settings()
+        let notes = ready.folder_notes()
+        assert notes.len() == 1 && notes[0].starts_with("`models.custom:coder` in config.json fits none of the models")
+    }
+}
+
+test "recording can be turned on for the next turn, unless the environment decides" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(std.sys.EnvMap.from([])?) } {
+        let ready = at_data("/w")
+        assert change_setting(ready, "trace", "on") is .Ok(said) && said.contains("Record requests: on")
+        ready.take_settings()
+        assert ready.agent.traces
+        ready.trace_now = .Some(false)
+        ready.take_settings()
+        assert !ready.agent.traces
     }
 }

@@ -42,7 +42,7 @@ To open more, write it like this:
 ## What a command may do
 
 - **Write** in the project folder, in temporary folders such as `/tmp`, and in the folders of `writable`. An agent in a [worktree](agents.md#batches-scripts-and-workflows) writes in its worktree instead of the project.
-- **Read** everything you can read, also your home folder and keys in it. Without the network it cannot send them anywhere, but Gambit sees what a command prints, and that goes to your provider.
+- **Read** everything you can read, also your home folder and keys in it. Without the network it cannot send them anywhere, but what a command prints goes to your provider. Only [keys that Gambit knows](permissions.md#hidden-keys) are hidden in it.
 - **Use the network** only with `"network": true`.
 - **Not change what runs code later:** `.gambit`, and in `.git` the hooks and settings (`hooks`, `config`, `info` and the like). `git add` and `git commit` work. `git init` does not, because a project without a repository must not get one from inside.
 - **Not reach other programs:** it cannot stop them, and what it starts itself ends with it.
@@ -141,4 +141,4 @@ Gambit runs `git` for `/review`, `/diff` and to tell the model what has changed.
 
 - `/review` of a pull request is the other one: `git ls-remote` and `git fetch` have to connect, with the programs and logins your settings name. That only happens when you ask for it, in a folder you trust. Hooks stay off, and git does not ask for a password in the terminal. Files from a fork are written without filters. When GitHub's `gh` is installed, it is asked about the pull request, unless it lies inside of the repository.
 
-Your own git, in `!` commands, hooks and the commands of the model, is not changed.
+Git in `!` commands, hooks and the commands of the model is not changed, with one exception: in Plan and Accept edits, [commands that just read](permissions.md#modes) get the settings above for the monitor, the pager, signatures and files that look like a repository.

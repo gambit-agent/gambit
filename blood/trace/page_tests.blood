@@ -1,0 +1,194 @@
+namespace gambit.trace
+
+priv fn times(text: str, wanted: str) -> u64 { text.split(wanted).len() - 1 }
+
+test "nothing that was recorded can become a part of the page" {
+    let evil = "</script><script>alert(1)</script><img src=x onerror=alert(1)><!-- <style> ]]> \u{2028}\u{202e}"
+    let line = "{\"kind\":\"start\",\"pieces\":[${std.json.encode(evil)}]}"
+    let part = "{\"part\":\"0\",\"text\":${std.json.encode(evil)}}"
+    let text = page(About { conversation: "c", title: evil.clone(), project: evil.clone() }, Recorded { requests: [line.clone(), line.clone()], parts: [part] })
+    let empty = page(About { conversation: "c" }, Recorded {})
+    assert text.starts_with(PAGE_START)
+    // Its own elements, and no more than without all that.
+    for mark in ["<", "<script", "</script", "<!--", "onerror=alert(1)>"] {
+        assert mark == "onerror=alert(1)>" || times(text, mark) == times(empty, mark)
+    }
+    // And it is all still there.
+    let from = text.find("id=\"recorded\">")? + 14
+    let data = std.json.Value.parse(text[from..text.find_from("</script>", from)?].clone())?
+    assert data.get_view("about") is .Some(about) && about.get_view("title") is .Some(title) && title.as_str() == .Some(evil)
+    assert data.get_view("requests") is .Some(list) && list.len() == 2
+}
+
+test "the page lets in only what is Gambit's own" {
+    let text = page(About { conversation: "c" }, Recorded {})
+    let script = asset("page.js")
+    assert text.contains("default-src 'none'; script-src ${policy_hash(script)}; style-src ${policy_hash(asset("page.css"))}; base-uri 'none'; form-action 'none'")
+    assert text.contains("<script>${script}</script>")
+    // The ways to make HTML or a program of a text.
+    for way in ["innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "eval(", "new Function", "setTimeout(\"", "DOMParser", "createContextualFragment", "srcdoc", "javascript:", "fetch(", "XMLHttpRequest", "import(", "https://"] {
+        assert !script.contains(way) && !asset("page.css").contains(way)
+    }
+    assert !asset("page.css").contains("url(") && !asset("page.css").contains("@import") && !script.contains("</script") && !script.contains("\r")
+}
+
+test "damaged lines are left out and counted" {
+    provide { std.sys.MemFs } {
+        let folder = folder_of("/d", "c")
+        assert recorded_at(folder).is_none()
+        std.sys.Fs.make_dir_all(folder)?
+        std.sys.write_text(gambit.paths.join(folder, REQUESTS), "{\"kind\":\"start\"}\n{\"kind\":\"en\n\n{\"kind\":\"end\"}\n\"x\"\n")?
+        let found = read(folder)?
+        assert found.requests.len() == 2 && found.damaged == 2 && found.parts.is_empty() && recorded_at(folder).is_some()
+    }
+}
+
+test "a page that would be too large keeps the beginning of long texts, and their size" {
+    let long = "é".repeat(5_000)
+    let parts: Vec<str> = []
+    for i in 0..10u64 {
+        parts.push(part_line("${i}", "{\"content\":${std.json.encode("${i} ${long}")},\"name\":\"n\"}").trim_end().clone())
+    }
+    let recorded = Recorded { requests: ["{\"kind\":\"start\"}"], parts }
+    let (same, none) = recorded.fitted(1_000_000)
+    assert same == recorded && none == 0
+    let (small, gone) = recorded.fitted(30_000)
+    let size: u64 = 0
+    for line in small.parts {
+        size += line.len()
+        let inner = std.json.Value.parse(std.json.Value.parse(line)?.get("text")?.as_str() ?? "")?
+        let text = inner.get("content")?.as_str() ?? ""
+        let at = text.find(CUT)?
+        // What is left and what is gone are all there was.
+        assert at + std.num.parse_u64(text[at + CUT.len()..])? == long.len() + 2 && inner.get("name")?.as_str() == .Some("n")
+    }
+    assert size <= 30_000 && size > 20_000 && gone > 60_000
+}
+
+test "a part with many texts is cut in each of them, and what only an answer has is counted" {
+    let texts: Vec<str> = []
+    for i in 0..24u64 {
+        texts.push("{\"text\":${std.json.encode("${i} ${"\"a\\".repeat(3_000)}")}}")
+    }
+    let many = Recorded { requests: ["{\"kind\":\"start\"}"], parts: [part_line("a", "{\"content\":[${std.text.join(texts, ",")}]}").trim_end().clone()] }
+    let (small, gone) = many.fitted(100_000)
+    assert small.parts[0].len() <= 100_000 && small.parts[0].len() > 70_000 && small.parts[0].split("cut:").len() == 25 && gone > 150_000
+    // An answer counts once, whether or not it is in a request after it.
+    let answer = "b".repeat(9_000)
+    let end = "{\"kind\":\"end\",\"answer\":{\"text\":\"${answer}\"}}"
+    let (_, once) = Recorded { requests: [end.clone()] }.fitted(5_000)
+    let (_, again) = Recorded { requests: [end.clone()], parts: [part_line("a", "{\"content\":\"${answer}\"}").trim_end().clone()] }.fitted(5_000)
+    assert once > 4_000 && once < 9_000 && again > 4_000 && again < 9_000
+}
+
+test "a page that is hardly too large is not cut again and again" {
+    let parts: Vec<str> = []
+    for i in 0..40u64 {
+        parts.push(part_line("${i}", "{\"content\":\"${i} ${"w".repeat(3_000)}\"}").trim_end().clone())
+    }
+    let recorded = Recorded { parts }
+    let (most_tries, has_retried): (u64, bool) = (0, false)
+    // Somewhere on the way the first try is too long by a single byte.
+    for more in 0..120u64 {
+        let limit = 60_000 + more * 7
+        let (small, _, tries) = recorded.fit(limit)
+        assert total_of(small.parts) <= limit && total_of(small.parts) > limit * 8 / 10
+        most_tries = std.num.max(most_tries, tries)
+        has_retried = has_retried || tries > 1
+    }
+    assert has_retried && most_tries <= 3
+}
+
+test "the last try cuts to the least, and what never fits comes back all the same" {
+    // What has to be escaped stands at both ends, so that it is misjudged each time.
+    let text = "${"\u{1}".repeat(200)}${"a".repeat(4_000)}${"\u{1}".repeat(1_100)}"
+    let uneven = Recorded { requests: ["{\"kind\":\"end\",\"answer\":{\"text\":${std.json.encode(text)}}}"] }
+    let most_tries: u64 = 0
+    for limit in 1_350..1_700u64 {
+        let (small, gone, tries) = uneven.fit(limit)
+        most_tries = std.num.max(most_tries, tries)
+        assert gone > 0 && (small.size() <= limit || gone == text.len() - LEAST_TEXT)
+    }
+    assert most_tries > 3 && most_tries < 12
+    // A hundredth of a conversation that was just over what a page holds, full of quotes.
+    let quotes: Vec<str> = []
+    for i in 0..97u64 {
+        quotes.push(part_line("${i}", "{\"role\":\"user\",\"content\":${std.json.encode("${"\"".repeat(500)}${"w".repeat(300)}")}}").trim_end().clone())
+    }
+    let quoted = Recorded { parts: quotes }
+    for more in 0..40u64 {
+        let limit = 195_000 + more * 250
+        let (small, _, tries) = quoted.fit(limit)
+        assert small.size() <= limit && tries < 12
+    }
+    // Many short requests have nothing to cut.
+    let lines: Vec<str> = []
+    for i in 0..100u64 {
+        lines.push("{\"kind\":\"start\",\"span_id\":\"${i}\"}")
+    }
+    lines.push("{\"kind\":\"end\",\"answer\":{\"text\":\"${"b".repeat(5_000)}\"}}")
+    let (small, gone, tries) = Recorded { requests: lines }.fit(1_000)
+    assert small.size() > 1_000 && small.requests.len() == 101 && gone == 5_000 - LEAST_TEXT && tries < 12
+}
+
+test "keys stay out of a page, also those that Gambit has no more" {
+    let hidden = Hidden { secrets: ["mine-made-up"] }
+    let old = "ghp_Made0Up0Key0For0A0Test0Only"
+    for (text, wanted) in [
+        ("A=${old} b", "A=${HIDDEN} b"), ("\"${old}\\n${old}\"", "\"${HIDDEN}\\n${HIDDEN}\""), ("is mine-made-up.", "is ${HIDDEN}."),
+        ("sk-or-v1-${"0a".repeat(32)}", HIDDEN.clone()),
+        ("is sk-${"0a".repeat(16)}.", "is ${HIDDEN}."), ("K=\"${"0a".repeat(16)}.Made0Up0Key0For0\"", "K=\"${HIDDEN}\""), ("ABSK${"Made0Up/+".repeat(5)}==, x", "${HIDDEN}, x"),
+        ("bedrock-api-key-${"Made0Up/+".repeat(5)}= x", "${HIDDEN} x"), ("hf_${"MadeUpKey".repeat(4)}", HIDDEN.clone()), ("gsk_${"Made0Up".repeat(5)}", HIDDEN.clone()), ("xai-${"Made0Up".repeat(5)}", HIDDEN.clone()),
+        ("ASIAMADE0UP0KEY0FOR0 x", "${HIDDEN} x"), ("Bearer eyJMade0Up0Head.eyJMade0Up0Body.Made_Up-Sign0. Yes", "Bearer ${HIDDEN}. Yes"),
+        ("{\"a\":\"-----BEGIN RSA PRIVATE KEY-----\\n${"Made0Up/+\\n".repeat(8)}-----END RSA PRIVATE KEY-----\\nmore\"}", "{\"a\":\"-----BEGIN RSA PRIVATE KEY-----${HIDDEN}-----END RSA PRIVATE KEY-----\\nmore\"}"),
+        // Half of one, with line numbers, and the JSON around it stays whole.
+        ("{\"a\":\"-----BEGIN PRIVATE KEY-----\\n${"   12\\tMade0Up/+\\n".repeat(8)}\",\"b\":\"\\\"\"}", "{\"a\":\"-----BEGIN PRIVATE KEY-----${HIDDEN}\",\"b\":\"\\\"\"}"),
+        // Titles that were cut in the middle of one before they were saved.
+        ("Use ghp_Made0U…", "Use ${HIDDEN}…"), ("Use mine-ma…", "Use ${HIDDEN}…"), ("Use the sk-…", "Use the sk-…"), ("Look at it all…", "Look at it all…"),
+        // Names and words that only begin like one.
+        ("npm_config_registry and task-Force1Something2Else and sk-short1A", "npm_config_registry and task-Force1Something2Else and sk-short1A"),
+        ("ASIA_PACIFIC_2024_REGION_Names, hf_transfer_Enabled_Value, eyJhbGciOiJIUzI1NiIsInR5cCI6", "ASIA_PACIFIC_2024_REGION_Names, hf_transfer_Enabled_Value, eyJhbGciOiJIUzI1NiIsInR5cCI6"),
+        ("find(\"-----BEGIN PRIVATE KEY-----\") and ${"0a".repeat(20)}.js", "find(\"-----BEGIN PRIVATE KEY-----\") and ${"0a".repeat(20)}.js"),
+    ] {
+        assert hidden.clean(text) == wanted
+    }
+}
+
+priv fn one_overview(title: str) -> Overview {
+    Overview { id: "a", title: title.clone(), project: "/p", requests: [Counted { at: 5, purpose: "conversation", model: "m", input: 9, cached: 1, output: 2, cost: 0.5 }, Counted { at: 6, purpose: "agent", model: "m", input: 9, cached: 1, output: 2, cost: 0.5 }] }
+}
+
+test "a price that nobody knows is not nothing" {
+    let about = About { conversation: "", source: "overview" }
+    let one = Counted { at: 5, purpose: "agent", model: "m", input: 9, cached: 1, output: 2, cost: 0.0, has_price: false }
+    assert overview_page(about, [Overview { id: "a", title: "t", project: "/p", requests: [one] }], Hidden {}).contains("[5,0,1,9,1,2,null]")
+    let end = End { span: "s", ended: 1, input: 9, has_price: false }
+    assert end_line(end).contains("\"gambit.cost_unknown\":true") && !end_line(end).contains("cost_usd") && end_line(End { has_price: true, ..end }).contains("\"gambit.cost_usd\":0")
+}
+
+test "the page over all conversations says each name once and no more than titles" {
+    let text = overview_page(About { conversation: "", source: "overview" }, [one_overview("</script><b>"), one_overview("ghp_Made0Up0Key0For0A0Test0Only")], Hidden {})
+    assert times(text, "</script") == 2 && !text.contains("ghp_Made") && text.contains("\"names\":[\"conversation\",\"m\",\"agent\"]") && text.contains("[5,0,1,9,1,2,0.5],[6,2,1,9,1,2,0.5]")
+}
+
+test "a page has no key that the vault knows, and stays JSON" {
+    let odd = "ma\"de\\up-1x2y3z"
+    let hidden = Hidden { vault: gambit.secrets.Vault.open([("SHOP_TOKEN", "nshop9x8y1a2b"), ("ODD_PASSWORD", odd.clone())], []) }
+    let arguments = "[${std.json.encode(odd)},\"nshop9x8y1a2b\"]"
+    let line = hidden.clean("{\"arguments\":${std.json.encode(arguments)},\"text\":\"a\\nshop9x8y1a2b\"}")
+    assert !line.contains("1x2y3z") && line.contains("[hidden: SHOP_TOKEN]") && std.json.Value.parse(line)?.is_object()
+    assert hidden.clean("plain nshop9x8y1a2b") == "plain [hidden: SHOP_TOKEN]"
+}
+
+test "a page of HTML is as large as it gets in the page" {
+    let text = "<p>".repeat(20_000)
+    let recorded = Recorded { requests: ["{\"kind\":\"end\",\"answer\":{\"text\":\"${text}\"}}"], parts: [part_line("a", "{\"content\":\"${text}\"}").trim_end().clone()] }
+    let in_it: u64 = 0
+    for line in [recorded.requests[0].clone(), recorded.parts[0].clone()] {
+        in_it += in_page(line).len()
+    }
+    assert recorded.size() == in_it && in_it > 2 * 20_000 * 8
+    // As many letters as would have fit without the signs.
+    let (small, gone, tries) = recorded.fit(130_000)
+    assert gone > 0 && small.size() <= 130_000 && small.size() > 90_000 && tries <= 3
+}

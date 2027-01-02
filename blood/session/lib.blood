@@ -22,6 +22,8 @@ pub struct Session {
     pub title: str = "",
     /// Its folder, when it is not one of the conversations.
     place: str = "",
+    /// The keys that are neither saved nor read back.
+    pub vault: gambit.secrets.Vault = gambit.secrets.Vault {},
 }
 
 /// One entry of the list of conversations.
@@ -67,11 +69,11 @@ fn failure(what: str, error: std.sys.IoError) -> SessionError {
 pub fn is_id(text: str) -> bool { (try std.Uuid.parse(text)).is_ok() }
 
 /// A new conversation. Nothing is written until something is said.
-pub fn start(data_dir: str, root: str) -> Session needs { std.sys.Fs, std.sys.Random } fails { SessionError } {
+pub fn start(data_dir: str, root: str, vault: gambit.secrets.Vault = gambit.secrets.Vault {}) -> Session needs { std.sys.Fs, std.sys.Random } fails { SessionError } {
     let id = std.Uuid.v4() catch {
         errno => fail SessionError { message: "Cannot name a conversation: ${std.text.show(errno)}" }
     }
-    Session { id: id.text(), data_dir: data_dir.clone(), project: gambit.paths.project_root(root) }
+    Session { id: id.text(), data_dir: data_dir.clone(), project: gambit.paths.project_root(root), vault }
 }
 
 fn save_meta(session: Session) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
@@ -95,6 +97,11 @@ fn is_broken_off(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError
 }
 
 fn append(session: Session, record: Record) needs { std.sys.Fs, std.sys.Clock } fails { SessionError } {
+    session.vault.look(gambit.secrets.LATELY_NS)
+    let line = std.json.encode(record)
+    if session.vault.finds(line) {
+        line = line_without_keys(session.vault, line)
+    }
     try {
         std.sys.Fs.make_dir_all(folder(session))?
         if session.place.is_empty() {
@@ -102,7 +109,7 @@ fn append(session: Session, record: Record) needs { std.sys.Fs, std.sys.Clock } 
         }
         let fd = std.sys.Fs.open(session.transcript_path(), .Append)?
         defer std.sys.Fs.close_quiet(move fd)
-        std.sys.Fs.write_all(fd, std.bytes.of_str("${std.json.encode(record)}\n"))?
+        std.sys.Fs.write_all(fd, std.bytes.of_str("${line}\n"))?
     } catch {
         error => fail failure("Could not save the conversation", error)
     }
@@ -114,6 +121,8 @@ pub fn Session.add_user(session: Session, text: str) needs {
     std.sys.Clock,
     std.sys.Random,
 } fails { SessionError } {
+    // Nobody has looked through it yet, unlike a result.
+    session.vault.look()
     let record = new_record("user", text, .None) catch {
         errno => fail SessionError { message: "Could not save the conversation: ${std.text.show(errno)}" }
     }
@@ -132,6 +141,8 @@ pub fn Session.add_prompt(session: Session, text: str, context: str, pictures: V
     std.sys.Clock,
     std.sys.Random,
 } fails { SessionError } {
+    // Nobody has looked through it yet, unlike a result.
+    session.vault.look()
     let attachments = attachments_of(pictures)
     let metadata: Option<Metadata> = if context.is_empty() && attachments.is_empty() { .None } else { .Some(Metadata { turnContext: if context.is_empty() { .None } else { .Some(context.clone()) }, attachments }) }
     let record = new_record("user", text, metadata) catch {
@@ -150,6 +161,8 @@ pub fn Session.add_hidden(session: Session, text: str) needs {
     std.sys.Clock,
     std.sys.Random,
 } fails { SessionError } {
+    // Nobody has looked through it yet, unlike a result.
+    session.vault.look()
     let record = new_record("user", text, .None) catch {
         errno => fail SessionError { message: "Could not save the conversation: ${std.text.show(errno)}" }
     }
@@ -182,7 +195,10 @@ pub fn Session.add_event(session: Session, event: gambit.agent.Event) needs {
     }
 }
 
-fn read_records(path: str) -> Vec<Record> needs { std.sys.Fs } fails { std.sys.IoError } {
+/// The records in a file, without the keys that `vault` knows: those of older versions are hidden here, and
+/// the file stays as it is. Everything that reads a conversation gets it from here.
+fn read_records(path: str, vault: gambit.secrets.Vault) -> Vec<Record> needs { std.sys.Fs } fails { std.sys.IoError } {
+    vault.look(gambit.secrets.LATELY_NS)
     let bytes = std.bytes.Bytes.new()
     std.sys.Fs.read_into(path, mut bytes)?
     let all = bytes.view_of()
@@ -192,8 +208,10 @@ fn read_records(path: str) -> Vec<Record> needs { std.sys.Fs } fails { std.sys.I
         let end = std.bytes.find_byte(all, from, all.len, '\n')
         let line = all[from..end]
         from = end + 1
+        // Few lines have a key, and the list of conversations reads all of them.
+        let clean: Option<str> = if vault.finds(line) { .Some(line_without_keys(vault, std.text.from_utf8_lossy(line))) } else { .None }
         // One damaged line, such as a half-written last one, must not lose the others.
-        let parsed: Option<Record> = try { .Some(std.json.decode_bytes<Record>(line)?) } catch { std.json.Bad { .. } => .None }
+        let parsed: Option<Record> = try { .Some(if clean is .Some(text) { std.json.decode<Record>(text)? } else { std.json.decode_bytes<Record>(line)? }) } catch { std.json.Bad { .. } => .None }
         match move parsed {
             .Some(record) => if record.kind != "turn" && !record.role.is_empty() {
                 out.push(record)
@@ -222,7 +240,7 @@ pub fn Session.records(session: Session) -> Vec<Record> needs { std.sys.Fs } fai
     if !(std.sys.Fs.exists(session.transcript_path()) ?? true) {
         return []
     }
-    let records = read_records(gambit.paths.join(folder(session), "transcript.jsonl")) catch {
+    let records = read_records(gambit.paths.join(folder(session), "transcript.jsonl"), session.vault) catch {
         error => fail failure("Could not read conversation ${session.id}", error)
     }
     if records.any({ record => record.role == "tool" && lacks_step(record) }) {
@@ -265,8 +283,8 @@ fn end_last_line(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
 }
 
 /// Opens a saved conversation by its id, with everything said in it.
-pub fn open(data_dir: str, root: str, id: str) -> (Session, Vec<Record>) needs { std.sys.Fs } fails { SessionError } {
-    let session = Session { id: std.text.lower(id.trim()), data_dir: data_dir.clone(), project: gambit.paths.project_root(root) }
+pub fn open(data_dir: str, root: str, id: str, vault: gambit.secrets.Vault = gambit.secrets.Vault {}) -> (Session, Vec<Record>) needs { std.sys.Fs } fails { SessionError } {
+    let session = Session { id: std.text.lower(id.trim()), data_dir: data_dir.clone(), project: gambit.paths.project_root(root), vault }
     let records: Vec<Record> = if is_id(session.id) { session.records()? } else { [] }
     if records.is_empty() {
         fail SessionError { message: "Conversation \"${id}\" was not found." }
@@ -309,7 +327,7 @@ fn meta_in(place: str, project: str, unassigned: bool) -> Option<Meta> needs { s
 
 /// Conversations of the project `root` is in, latest first. `unassigned` adds old ones that do not
 /// say where they belong, for when the user picks one.
-pub fn list(data_dir: str, root: str, unassigned: bool) -> Vec<Summary> needs { std.sys.Fs } {
+pub fn list(data_dir: str, root: str, unassigned: bool, vault: gambit.secrets.Vault = gambit.secrets.Vault {}) -> Vec<Summary> needs { std.sys.Fs } {
     let project = gambit.paths.project_root(root)
     let dir = conversations_dir(data_dir)
     let out: Vec<Summary> = []
@@ -320,7 +338,7 @@ pub fn list(data_dir: str, root: str, unassigned: bool) -> Vec<Summary> needs { 
         let place = gambit.paths.join(dir, entry.name)
         // The project is checked first: most transcripts then need not be read at all.
         let .Some(meta) = meta_in(place, project, unassigned) else { continue }
-        let records = read_records(gambit.paths.join(place, "transcript.jsonl")) ?? []
+        let records = read_records(gambit.paths.join(place, "transcript.jsonl"), vault) ?? []
         if summarize(entry.name, records) is .Some(summary) {
             out.push(Summary { parent: (meta.forkedFrom ?? "").clone(), imported: (meta.importedFrom ?? "").clone(), ..summary })
         }
@@ -388,4 +406,87 @@ pub fn latest(data_dir: str, root: str) -> Option<str> needs { std.sys.Fs } {
         found = .Some((entry.name.clone(), time.clone()))
     }
     if found is .Some((id, _)) { .Some(id.clone()) } else { .None }
+}
+
+/// A saved conversation as it is listed, or `.None` when there is none with this id.
+pub fn summary(data_dir: str, id: str, vault: gambit.secrets.Vault) -> Option<Summary> needs { std.sys.Fs } {
+    if !is_id(id) {
+        return .None
+    }
+    summarize(id, read_records(gambit.paths.join(gambit.paths.join(conversations_dir(data_dir), id), "transcript.jsonl"), vault) ?? [])
+}
+
+/// The project a saved conversation belongs to, or `.None` when it does not say.
+pub fn project_of(data_dir: str, id: str) -> Option<str> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(gambit.paths.join(gambit.paths.join(conversations_dir(data_dir), id), "meta.json")) ?? return .None
+    (std.json.decode<Meta>(text) ?? return .None).project.clone()
+}
+
+/// Everything said in a saved conversation, or nothing when there is none.
+pub fn saved_records(data_dir: str, id: str, vault: gambit.secrets.Vault) -> Vec<Record> needs { std.sys.Fs } {
+    if !is_id(id) {
+        return []
+    }
+    read_records(gambit.paths.join(gambit.paths.join(conversations_dir(data_dir), id), "transcript.jsonl"), vault) ?? []
+}
+
+/// How much of the beginning and the end of a transcript is read for a title.
+const TITLE_BYTES: u64 = 65_536
+
+/// A saved conversation without what was said in it.
+@derive(std.Eq, std.Show)
+pub struct Place {
+    pub id: str,
+    pub project: str,
+}
+
+/// All saved conversations, or only those of the project `root` is in.
+pub fn places(data_dir: str, root: Option<str>) -> Vec<Place> needs { std.sys.Fs } {
+    let project: Option<str> = if root is .Some(folder) { .Some(gambit.paths.project_root(folder)) } else { .None }
+    let dir = conversations_dir(data_dir)
+    let out: Vec<Place> = []
+    for entry in std.sys.Fs.list(dir) ?? [] {
+        if !(entry.kind is .Dir) || !is_id(entry.name) {
+            continue
+        }
+        let text = std.sys.Fs.read_text(gambit.paths.join(gambit.paths.join(dir, entry.name), "meta.json")) ?? "{}"
+        let own = (std.json.decode<Meta>(text) ?? Meta {}).project ?? ""
+        if project is .Some(wanted) && !gambit.paths.same(own, wanted) {
+            continue
+        }
+        out.push(Place { id: entry.name.clone(), project: own })
+    }
+    out
+}
+
+fn lines_in(text: str) -> Vec<Record> {
+    let out: Vec<Record> = []
+    for line in text.split("\n") {
+        let parsed: Option<Record> = try { .Some(std.json.decode<Record>(line)?) } catch { std.json.Bad { .. } => .None }
+        if parsed is .Some(record) && !record.role.is_empty() {
+            out.push(record.clone())
+        }
+    }
+    out
+}
+
+/// What the title of a saved conversation is made of, without reading all of it: what the user called it, when
+/// that stands near the end or the beginning, or the first message. `clean_title` makes a title of it.
+pub fn uncut_title(data_dir: str, id: str, vault: gambit.secrets.Vault) -> str needs { std.sys.Fs } {
+    let path = gambit.paths.join(gambit.paths.join(conversations_dir(data_dir), id), "transcript.jsonl")
+    let found: Result<(str, str), std.sys.IoError> = try {
+        let fd = std.sys.Fs.open(path, .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let size = std.sys.Fs.size(fd)?
+        let (first, last) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+        let _ = std.sys.Fs.read_at(fd, 0, std.num.min(size, TITLE_BYTES), mut first)?
+        if size > TITLE_BYTES {
+            let _ = std.sys.Fs.read_at(fd, size - TITLE_BYTES, TITLE_BYTES, mut last)?
+        }
+        (std.text.from_utf8_lossy(first.view_of()), std.text.from_utf8_lossy(last.view_of()))
+    }
+    let .Ok((first, last)) = found else { return "" }
+    let begin = lines_in(first)
+    // Whole, because it is cut later.
+    vault.hide(given_title(lines_in(last)) ?? title_source(begin))
 }

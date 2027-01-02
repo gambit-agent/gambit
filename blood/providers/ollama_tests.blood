@@ -63,7 +63,7 @@ test "Ollama gets its own chat request, with num_ctx and everything it knows" {
     assert field(body, "think") == "true"
     // A window that is not known still keeps the server from cutting at 4096.
     let bare = ChatRequest { model: "ollama:x", messages: [user_message("hi")], window: 0 }
-    assert field(ollama_body(bare, model_name("ollama:x")), "options.num_ctx") == "8192"
+    assert field(ollama_body(bare, model_name("ollama:x")), "options.num_ctx") == "16384"
     // Named levels of gpt-oss, and no think when nothing was asked.
     let oss = ChatRequest { model: "ollama:gpt-oss:20b", messages: [user_message("hi")], effort: .Some("xhigh") }
     assert field(ollama_body(oss, model_name("ollama:gpt-oss:20b")), "think") == "\"high\""
@@ -83,7 +83,7 @@ priv fn take_lines(model: str, lines: Vec<str>) -> (Turn, str) fails { std.json.
             match event {
                 .Text(text) => shown.push("<${text}>"),
                 .Reasoning(text) => shown.push("(${text})"),
-                .Again => (),
+                .Again | .Full => (),
             }
             true
         })?
@@ -148,11 +148,11 @@ test "a wish for all models is brought to what each can take" {
     // Nobody knows better than the user when the server does not say.
     assert show_window(OllamaShow {}, 0, 100_000) == 100_000
     let small = ollama_model_info("m:latest", show, 0)
-    assert small.context_length == 4_096 && small.largest == 40_000 && small.warning == "window too small (4096 tokens)"
+    assert small.context_length == 4_096 && small.largest == 40_000 && small.warning == "" && with_window(small, 3_000).warning == "window too small (3000 tokens)"
     let more = with_window(small, 100_000)
     assert more.context_length == 40_000 && more.warning == ""
     let mute = ollama_model_info("m:latest", OllamaShow { capabilities: ["completion"], window: 40_000 }, 0)
-    assert with_window(mute, 5_000).warning == "no tools; window too small (5000 tokens)" && with_window(mute, 9_000).warning == "no tools"
+    assert with_window(mute, 3_000).warning == "no tools; window too small (3000 tokens)" && with_window(mute, 3_999).warning.contains("too small") && with_window(mute, 4_000).warning == "no tools"
 }
 
 test "a window that the user chose for a model counts" {
@@ -255,7 +255,7 @@ test "an answer without a reason counts when its server says that it is over" {
             let (result, _) = scope {
                 let server = fork { answer(listener, "200 OK", "Content-Type: text/event-stream\r\n", body) }
                 let draft = Draft {}
-                let result = try attempt(access, request, model_name("lmstudio:m"), mut draft, |_| goes_on, { => false })
+                let result = try attempt(access, request, model_name("lmstudio:m"), mut draft, |_| goes_on, { => false }, mut Trip {}, { _ => () })
                 (result, std.tasks.Task.join_ok(move server))
             }
             assert result.is_ok() == is_turn
@@ -284,7 +284,7 @@ test "an Ollama answer cut off before done is an error, not a turn" {
         let (empty, _) = scope {
             let server = fork { answer(listener, "200 OK", "Content-Type: application/x-ndjson\r\n", "") }
             let draft = Draft {}
-            let result = try attempt(access.clone(), request.clone(), model_name("ollama:m"), mut draft, |_| true, { => false })
+            let result = try attempt(access.clone(), request.clone(), model_name("ollama:m"), mut draft, |_| true, { => false }, mut Trip {}, { _ => () })
             (result, std.tasks.Task.join_ok(move server))
         }
         let .Err(.BadStream(why2)) = empty else { assert false; return }
@@ -439,4 +439,9 @@ test "Ollama gets the images of tools in a message after all results" {
     let body = ollama_body(request, model_name("ollama:llava"))
     assert field(body, "messages.2.role") == "\"tool\"" && field(body, "messages.3.role") == "\"tool\"" && field(body, "messages.4.role") == "\"user\""
     assert field(body, "messages.4.images") == "[\"QUFB\"]" && field(body, "messages.4.content").contains("a.png") && field(body, "messages.2.images").is_empty()
+}
+
+test "a model of which the server says no window is asked with one that is large enough" {
+    let unknown = ollama_model_info("m:latest", OllamaShow { capabilities: ["tools"] }, 0)
+    assert unknown.context_length == OLLAMA_FALLBACK_CONTEXT && unknown.context_length >= OLLAMA_MIN_WINDOW && unknown.warning == ""
 }

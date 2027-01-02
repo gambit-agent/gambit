@@ -27,7 +27,7 @@ Done means it works and is tested. Partly says what is missing. Last checked aga
 
 ### Tools
 
-- [x] `read`, `write`, `edit`, `glob`, `grep`, `patchFile`, confined to the workspace
+- [x] `read`, `write`, `edit`, `glob`, `grep`, `patchFile`. Changes stay in the workspace; reading [elsewhere](permissions.md#reading-outside-of-the-folder) goes by the mode
 - [x] `bash`: time limit, stops when the user stops, `background`, and `tty` with `writeStdin`
 - [x] `viewImage`. New, not in the TypeScript version
 - [x] `updateTodos`
@@ -50,7 +50,8 @@ Done means it works and is tested. Partly says what is missing. Last checked aga
 - [x] Built-in skills `gambit` and `gambit-config`, in every folder. They describe this version: change them with each feature, then run `blood run gambit.pack.main`
 - [x] Turn context: time, mode, plan file, running work, and what changed in the repository since the last turn
 - [x] Next steps, which Tab takes over into the composer, and goals with `/goal`, in loops and `-p` too
-- [x] Compaction, by itself when the window is 85% full and with `/compact [focus]`; `compactionModel` in `config.json`. The plan, todos and running work are carried over
+- [x] Compaction, by itself when the window is 85% full, or earlier with `compactAt`, and with `/compact [focus]`; `compactionModel` in `config.json`. The plan, todos and running work are carried over
+- [x] Known keys are hidden from the model, hooks and saved conversations, and put back into files (`gambit.secrets`)
 - [x] Undo with `Esc Esc` and `/redo`, files included, also after a restart; `/fork`, `/tree`
 - [x] Usage records shared with the TypeScript version, `/cost`, `/context` with all parts of the original, spending limits per conversation or for all
 - [x] Images: `Ctrl+V`, dropped files, `--image`, kept with the conversation, `Ctrl+Y` to look at them. Drawn with half blocks, or sharply with `imageProtocol`. Partly: no AVIF
@@ -61,14 +62,17 @@ Done means it works and is tested. Partly says what is missing. Last checked aga
 
 - [x] OpenRouter, with the choice of a host for a model
 - [x] OpenAI, Anthropic, ChatGPT sign-in, LM Studio, Z.AI, Ollama, Amazon Bedrock, any OpenAI-compatible server (`custom`), `/connect`; `codex/` models with the login of the `codex` program
-- [ ] For `custom`: a window and prices set by hand, for servers whose list has none, and more than one such server
+- [x] The window of a model set by hand: `models` in `config.json`
+- [x] The start of a conversation and its results fitted to the window, from 4,000 tokens on ([`guide.md`](guide.md#small-windows)). New, not in the TypeScript version
+- [ ] For `custom`: prices set by hand, for servers whose list has none, and more than one such server
 - [x] New attempts after network errors and when a provider is busy (`schedule`)
 - [x] What a model thought goes back to it with the next request, also after a restart
 
 ### Terminal UI
 
 - [x] Streaming transcript, tool lines, thinking, command menu, prompt history
-- [x] Model and conversation pickers, permission questions with the change shown
+- [x] Notifications when Gambit needs the user and its window is not in front, and its status for the terminal (OSC 7501). New, not in the TypeScript version
+- [x] Model and conversation pickers, with a search in what was said, permission questions with the change shown
 - [x] Esc and Ctrl+C stop a turn or a running command; Shift+Tab changes the mode
 - [x] The original's look: header, message blocks, folded calls, inline changes, dialogs, status line, all 14 themes with `/themes`
 - [x] Welcome screen with the turning chess piece
@@ -92,6 +96,7 @@ Done means it works and is tested. Partly says what is missing. Last checked aga
 - [x] `-p` with `text`, `json` and `stream-json`
 - [x] `-p` waits for background agents and goes on with their results
 - [x] `--image`
+- [x] `gambit trace`: a page with the requests of a conversation, recorded with the setting `trace`. New, not in the TypeScript version
 - [x] `--agent`, in the terminal UI and with `-p`
 - [x] Teams: `startTeam`, `teamTasks`, `messageTeam`, `/team`
 - [x] Loops: `/loop`, `schedule`
@@ -163,7 +168,7 @@ these is a parity item of the TypeScript version.
   `.gambit/prompts` and `.gambit/commands`.
 - `/vim` mode and `/keymap` remapping.
 - Voice: `/voice`, realtime audio, audio attachments.
-- Rollout traces, OpenTelemetry, `/rollout`, `/warnings`, `/feedback`.
+- OpenTelemetry (`gambit trace` shows recorded requests, but hands nothing on), `/rollout`, `/warnings`, `/feedback`.
 - Cosmetics: `/pets` (a Sixel terminal pet), Dot, Daybreak.
 
 ### Models, memory, MCP, plugins

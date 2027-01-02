@@ -1,0 +1,346 @@
+namespace gambit.session
+
+priv fn line_of(id: str, role: str, content: str, more: str = "") -> str {
+    "{\"kind\":\"message\",\"id\":\"${id}\",\"role\":\"${role}\",\"content\":${std.json.encode(content)},\"timestamp\":\"2026-03-01T10:00:0${id.len() % 10}Z\"${more}}\n"
+}
+
+priv fn save(id: str, meta: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/data/conversations/${id}")?
+    std.sys.write_text("/data/conversations/${id}/meta.json", meta)?
+    std.sys.write_text("/data/conversations/${id}/transcript.jsonl", text)?
+}
+
+const MINE: str = "{\"project\":\"/repo\"}"
+
+priv fn find(query: str) -> Vec<Found> needs { std.sys.Fs, std.tasks.Tasks } { provide { Hiding.Nothing } { search("/data", "/repo", true, query.split_whitespace()) } }
+
+priv fn ids_of(query: str) -> Vec<str> needs { std.sys.Fs, std.tasks.Tasks } { find(query).map { one => one.summary.id.clone() } }
+
+/// Ids and the text that was found first.
+priv fn hits(query: str) -> Vec<str> needs { std.sys.Fs, std.tasks.Tasks } { find(query).map { one => "${one.summary.id}: ${one.passages[0].text}" } }
+
+test "only what people and agents said is found, and the title" {
+    provide { Machine, std.tasks.PoolTasks } {
+        let text = ""
+        text.push(line_of("1", "user", "Please fix the apricot page", ",\"metadata\":{\"turnContext\":\"Mode: cherry\"}"))
+        text.push(line_of("2", "assistant", "Reasoning:\nmaybe damson\n\nThe banana was lost.", ",\"metadata\":{\"reasoningText\":\"maybe damson\"}"))
+        text.push(line_of("3", "assistant", "", ",\"metadata\":{\"reasoningText\":\"elderberry\",\"original\":{\"model\":\"m\",\"items\":\"fig\",\"calls\":1}}"))
+        text.push(line_of("4", "tool", "bash: done", ",\"metadata\":{\"toolName\":\"bash\",\"toolArgs\":{\"command\":\"echo grape\"},\"toolResult\":\"huckleberry\"}"))
+        text.push(line_of("5", "user", "SKILL imbe", ",\"hidden\":true"))
+        text.push(line_of("6", "user", "jackfruit summary", ",\"hidden\":true,\"metadata\":{\"compactionSummary\":true}"))
+        text.push(line_of("7", "user", "see @a.txt please kiwi\n\nFile context from @ mentions:\n\n<file_context>\n<file path=\"a.txt\">\nlemon\n\nFile context from @ mentions:\n\n<file_context>\nmango\n</file>\n</file_context>"))
+        text.push(line_of("8", "system", "Background agent \"look\" finished (task t).\n\nIts result:\n\nnectarine", ",\"metadata\":{\"runtimeNotice\":true}"))
+        text.push(line_of("9", "system", "Background command \"env orange\" finished (task t).\n\nIts result:\n\npapaya", ",\"metadata\":{\"runtimeNotice\":true}"))
+        text.push(line_of("10", "system", "/help quince", ",\"metadata\":{\"localOutput\":true}"))
+        text.push(line_of("11", "system", "Saved memory: raspberry"))
+        text.push(line_of("12", "user", "!echo satsuma"))
+        text.push(line_of("13", "assistant", "tangerine"))
+        text.push(line_of("14", "user", "!important: what about it", ",\"metadata\":{\"turnContext\":\"Mode: Plan\"}"))
+        text.push(line_of("15", "assistant", "ugli it is"))
+        text.push("{\"kind\":\"turn\",\"id\":\"t\",\"userInput\":\"voavanga\"}\n")
+        text.push(line_of("17", "system", "Conversation title:\nMy watermelon", ",\"hidden\":true,\"metadata\":{\"localOutput\":true}"))
+        save("a", MINE, text)?
+        for (word, by) in [("apricot", Speaker.User), ("banana", .Gambit), ("kiwi", .User), ("nectarine", .Agent), ("satsuma", .User), ("ugli", .Gambit), ("watermelon", .Title)] {
+            let found = find(word)
+            assert found.len() == 1 && found[0].passages.len() == 1
+            assert found[0].passages[0].by == by && found[0].summary.title == "My watermelon"
+        }
+        for word in ["cherry", "damson", "elderberry", "fig", "grape", "huckleberry", "imbe", "jackfruit", "lemon", "mango", "orange", "papaya", "quince", "raspberry", "tangerine", "voavanga", "file_context", "nothing"] {
+            assert find(word).is_empty()
+        }
+        assert hits("banana") == ["a: The banana was lost."]
+    }
+}
+
+test "a file attached to the first message is not its title" {
+    provide { Machine, std.tasks.PoolTasks } {
+        save("a", MINE, line_of("1", "user", "kiwi @a\n\nFile context from @ mentions:\n\n<file_context>\n<file path=\"a\">\nplum\n</file>\n</file_context>"))?
+        assert find("plum").is_empty() && find("kiwi")[0].passages.map({ one => one.by }) == [Speaker.User, .Title]
+        // Nor is it shown as such anywhere.
+        assert find("kiwi")[0].summary.title == "kiwi @a"
+    }
+}
+
+test "a report is found without the names of other work, which are whole commands" {
+    provide { Machine, std.tasks.PoolTasks } {
+        let notice = ",\"metadata\":{\"runtimeNotice\":true}"
+        let text = ""
+        text.push(line_of("1", "system", "Background agent \"look\" finished (task a).\n\nIts result:\n\nIt is an apricot.\n\nStill working: \"curl -H token:cherry x\n\nStill working: \" (task b), \"make damson\" (task c)", notice))
+        text.push(line_of("2", "system", "Background workflow \"w\" finished (task d).\n\nIts result:\n\nelderberry", notice))
+        text.push(line_of("3", "system", "Background agent \"look\" failed: no fig (task e).\n\nStill working: \"echo grape\" (task f)", notice))
+        text.push(line_of("4", "system", "The team \"lime\" has finished.", notice))
+        save("a", MINE, text)?
+        for word in ["apricot", "fig", "lime"] {
+            assert find(word).len() == 1
+        }
+        for word in ["cherry", "damson", "elderberry", "grape", "Still working"] {
+            assert find(word).is_empty()
+        }
+    }
+}
+
+test "old thinking without a mark is not found" {
+    provide { Machine, std.tasks.PoolTasks } {
+        save("a", MINE, "${line_of("1", "assistant", "Reasoning:\nmaybe an apricot\n\nor a banana\n\nIt is a cherry.")}${line_of("2", "assistant", "Reasoning:\nonly damson\n\nand elderberry")}${line_of("3", "assistant", "My Reasoning:\na fig")}")?
+        for word in ["apricot", "banana", "damson", "elderberry", "Reasoning: cherry"] {
+            assert find(word).is_empty()
+        }
+        assert hits("fig") == ["a: a fig"]
+    }
+}
+
+test "what a shell printed in an imported chat is not found" {
+    provide { Machine, std.tasks.PoolTasks } {
+        let text = line_of("0", "user", "A question about the kiwi")
+        for tag in ["bash-input", "bash-stdout", "bash-stderr", "bash-exit-code", "local-command-stdout", "local-command-stderr", "local-command-caveat", "task-notification", "system-reminder"] {
+            text.push(line_of("1", "user", "<${tag}>plum ${tag}</${tag}>"))
+        }
+        // Several parts of a message are put together when it is imported.
+        text.push(line_of("2", "user", "first\n<bash-stdout></bash-stdout><bash-stderr>plum</bash-stderr>"))
+        save("a", "{\"project\":\"/repo\",\"importedFrom\":\"claude-code\"}", "${text}${line_of("title", "system", "Conversation title:\n<bash-input>plum", ",\"hidden\":true,\"metadata\":{\"localOutput\":true}")}")?
+        assert find("plum").is_empty() && find("kiwi").len() == 1
+        // Who writes about them here has written it.
+        save("b", MINE, line_of("1", "user", "Why does it say <bash-stdout> before the plum?"))?
+        assert find("plum").len() == 1
+    }
+}
+
+test "all words have to be in one message, and capitals make no difference" {
+    provide { Machine, std.tasks.PoolTasks } {
+        save("a", MINE, "${line_of("1", "user", "The Webhook is slow")}${line_of("2", "assistant", "It retries TOO often.\nCall \"it\" Zebra\\finch: straße ÉTÉ 東京タワー")}")?
+        assert find("webhook SLOW").len() == 1 && find("slow web").len() == 1
+        assert find("webhook retries").is_empty() && find("").is_empty()
+        for query in ["zebra\\FINCH", "\"IT\" call", "été", "É", "STRAßE", "京タ", "too often."] {
+            assert find(query).len() == 1
+        }
+        // An accent is a letter of its own, as in the filter of the titles.
+        assert find("ete").is_empty()
+    }
+}
+
+test "the same conversations as in the list, latest first" {
+    provide { Machine, std.tasks.PoolTasks } {
+        save("old", "{}", said("2026-01-01T00:00:00Z", ""))?
+        save("mine", MINE, said("2026-01-03T00:00:00Z", ""))?
+        save("other", "{\"project\":\"/other\"}", said("2026-01-04T00:00:00Z", ""))?
+        save("brought", "{\"project\":\"/repo\",\"importedFrom\":\"claude-code\"}", said("2026-01-02T00:00:00Z", ""))?
+        save("hidden", MINE, said("2026-01-02T00:00:00Z", ",\"hidden\":true"))?
+        std.sys.Fs.make_dir_all("/data/conversations/empty")?
+        std.sys.write_text("/data/conversations/stray.txt", "hi")?
+        assert find("hi").map({ one => one.summary.clone() }) == list("/data", "/repo", true)
+        assert find("hi")[1].summary.imported == "claude-code"
+        provide { Hiding.Nothing } {
+            assert search("/data", "/repo", false, ["hi"]).map({ one => one.summary.id.clone() }) == ["mine", "brought"]
+            assert search("/nowhere", "/repo", true, ["hi"]).is_empty()
+        }
+    }
+}
+
+test "a damaged or half-written record hides only itself" {
+    provide { Machine, std.tasks.PoolTasks } {
+        save("a", "{ damaged", "")?
+        let text = std.bytes.Bytes.new()
+        text.push_str("${line_of("1", "user", "first plum")}{\"role\":\"user\",\"content\":\n\n\x00\x00")
+        // Not UTF-8.
+        text.push_byte(0xC3)
+        text.push_byte(0x28)
+        text.push_str("\nnull\n[]\n{\"role\":7}\n${line_of("2", "assistant", "second plum")}{\"kind\":\"message\",\"id\":\"3\",\"role\":\"user\",\"content\":\"third plum")
+        std.sys.Fs.write("/data/conversations/a/transcript.jsonl", text.into_vec())?
+        let found = find("plum")
+        assert found.len() == 1 && found[0].passages.map({ one => one.record.clone() }) == ["2", "1", ""]
+        assert find("third").is_empty()
+    }
+}
+
+test "what a fork has copied counts for the conversation it came from" {
+    provide { Machine, std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all("/repo/.git")?
+        let first = start("/data", "/repo")?
+        first.add_user("talk about the plum")?
+        first.set_title("First")?
+        let (second, _) = first.fork()?
+        second.add_user("only the peach")?
+        let (third, _) = second.fork()?
+        third.add_user("one more plum")?
+        assert ids_of("peach") == [second.id.clone()]
+        let plum = find("plum")
+        assert plum.len() == 2
+        for one in plum {
+            assert one.passages.len() == 1 && (one.summary.id == first.id && one.passages[0].text == "talk about the plum" || one.summary.id == third.id && one.passages[0].text == "one more plum")
+        }
+        // By its title each is found.
+        assert ids_of("first").len() == 3
+        // What is gone from the first one is still in a fork of it, once.
+        remove("/data", first.id)?
+        assert find("talk").len() == 1
+        // Old records are numbered. The same numbers in others are not the same records.
+        save("x", MINE, line_of("1", "user", "a lime"))?
+        save("y", MINE, line_of("1", "user", "a lime"))?
+        save("z", "{\"project\":\"/repo\",\"forkedFrom\":\"x\"}", line_of("1", "user", "a lime"))?
+        assert find("a lime").filter({ one => one.passages[0].by is .User }).len() == 2
+        // Forks that lead in a circle end, too.
+        save("p", "{\"project\":\"/repo\",\"forkedFrom\":\"q\"}", line_of("1", "user", "a pear"))?
+        save("q", "{\"project\":\"/repo\",\"forkedFrom\":\"p\"}", line_of("1", "user", "a pear"))?
+        assert !find("a pear").is_empty()
+    }
+}
+
+test "a fork deleted from the middle of a line changes nothing, and a title counts beside copies" {
+    provide { Machine, std.tasks.PoolTasks } {
+        let first = start("/data", "/repo")?
+        for i in 0..MAX_PASSAGES {
+            first.add_user("plum ${i}")?
+        }
+        first.set_title("First")?
+        let (second, _) = first.fork()?
+        let (third, _) = second.fork()?
+        remove("/data", second.id)?
+        assert ids_of("plum") == [first.id.clone()] && find("plum")[0].passages.len() == MAX_PASSAGES
+        third.set_title("All about the plum")?
+        let found = find("plum").filter { one => one.summary.id == third.id }
+        assert found.len() == 1 && found[0].passages.map({ one => one.by }) == [Speaker.Title]
+    }
+}
+
+test "the sentence around the words is shown" {
+    provide { Machine, std.tasks.PoolTasks } {
+        let long = "word ".repeat(100)
+        for (text, shown) in [
+            ("One. Two has a plum in v0.3 of it! Three.", "Two has a plum in v0.3 of it!"),
+            ("plum", "plum"),
+            ("- a\n-  the\tplum\n- c", "- the plum"),
+            ("Is it the plum? Yes", "Is it the plum?"),
+        ] {
+            save("a", MINE, line_of("1", "user", text))?
+            let found = find("plum")[0].passages[0].clone()
+            assert found.text == shown && found.text[found.at..].starts_with("plum")
+        }
+        save("a", MINE, line_of("1", "user", "${long}plum ${long}"))?
+        let cut = find("plum")[0].passages[0].clone()
+        assert cut.text.starts_with("…word ") && cut.text.ends_with("…") && cut.text[cut.at..].starts_with("plum word") && cut.text.len() < 380
+        // Words that are close to each other are better than one alone.
+        save("a", MINE, line_of("1", "user", "The start.\n${long}\nHere the webhook retries."))?
+        assert hits("the webhook retries") == ["a: Here the webhook retries."]
+        // One word without an end, and letters of several bytes at its borders.
+        save("a", MINE, line_of("1", "user", "${"é".repeat(1_000)}plum${"京".repeat(1_000)}"))?
+        let solid = find("plum")[0].passages[0].clone()
+        assert solid.text.starts_with("…é") && solid.text.ends_with("京…") && solid.text.len() < 380
+    }
+}
+
+test "nothing that is shown can control the terminal" {
+    provide { Machine, std.tasks.PoolTasks } {
+        save("a", MINE, line_of("1", "user", "\x1b]0;owned\x07 \x1b[2J a\u{202e}b\u{200b}c\r\x7f \u{202e}plum \u{9b}31m\tx\x00y"))?
+        let found = find("plum")[0].passages[0].clone()
+        for c in found.text.chars() {
+            assert c >= 32 && c != 127 && !(c >= 128 && c < 160) && !is_unseen(c)
+        }
+        assert found.text.ends_with("abc plum 31m x y") && found.text[found.at..].starts_with("plum")
+    }
+}
+
+priv layer Hiding.Tests: Hiding {
+    fn hide(move text: str) -> str { text.replace("sk-made-up-0123456789", "[hidden]") }
+}
+
+test "a key that is hidden is neither found by its parts nor shown" {
+    provide { Machine, std.tasks.PoolTasks } {
+        let long = "x".repeat(AFTER - 10)
+        save("a", MINE, "${line_of("1", "user", "title ${"y".repeat(60)} sk-made-up-0123456789")}${line_of("2", "assistant", "plum ${long} sk-made-up-0123456789")}")?
+        assert find("made-up").len() == 1
+        provide { Hiding.Tests } {
+            assert search("/data", "/repo", true, ["made-up"]).is_empty()
+            let found = search("/data", "/repo", true, ["plum"])
+            assert found.len() == 1 && !found[0].passages[0].text.contains("sk-") && !found[0].summary.title.contains("sk-")
+        }
+    }
+}
+
+/// Notes that the search has begun, and holds it up until it is cancelled.
+priv layer Hiding.Stuck: Hiding needs { std.sys.Fs } {
+    fn hide(move text: str) -> str {
+        std.sys.write_text("/begun", "") ?? ()
+        while !std.tasks.scope_cancelled() {}
+        text
+    }
+}
+
+test "a search that is cancelled reads no more conversations" {
+    provide { Machine, std.tasks.PoolTasks } {
+        // More than there are threads.
+        for i in 0..1_000 {
+            save("c${i}", MINE, line_of("1", "user", "plum"))?
+        }
+        let counted = std.sync.Atomic.new(0u64)
+        scope {
+            let search = fork { counted.store(provide { Hiding.Stuck } { search("/data", "/repo", true, ["plum"]) }.len(), .SeqCst) }
+            while !(std.sys.Fs.exists("/begun") ?? false) {}
+            std.tasks.Task.cancel(move search)
+        }
+        assert counted.load(.SeqCst) < 1_000 && find("plum").len() == 1_000
+    }
+}
+
+test "another Gambit can write and rewrite a conversation that is being searched" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("gambit-search")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let home = dir.path().clone()
+        let session = start(home, home)?
+        session.add_user("the first plum ${"x".repeat(2_000_000)}")?
+        // The writer goes on until there were enough searches, however slow they are.
+        let searched = std.sync.Atomic.new(0u64)
+        let (problems, wrong) = scope {
+            let writer = fork {
+                let problems: Vec<str> = []
+                let i: u64 = 0
+                while searched.load(.SeqCst) < 20 {
+                    i += 1
+                    if (try session.add_user("another plum ${i}")) is .Err(error) {
+                        problems.push(error.message.clone())
+                    }
+                    // As when a message is undone: a new file takes the place of the old one.
+                    let text = std.sys.Fs.read_text(session.transcript_path()) ?? ""
+                    if (try std.sys.Fs.write_atomic(session.transcript_path(), std.bytes.of_str(text))) is .Err(error) {
+                        problems.push(std.text.show(error.kind))
+                    }
+                }
+                problems
+            }
+            let wrong: Vec<str> = []
+            for i in 1..=20 {
+                let count = provide { Hiding.Nothing } { search(home, home, true, ["first", "plum"]) }.len()
+                if count != 1 {
+                    wrong.push("search ${i} found ${count}")
+                }
+                searched.store(i, .SeqCst)
+            }
+            (std.tasks.Task.join_ok(move writer), wrong)
+        }
+        assert problems == []
+        assert wrong == []
+        assert provide { Hiding.Nothing } { search(home, home, true, ["another", "1"]) }.len() == 1
+    }
+}
+
+test "threads find the same as one task alone" {
+    provide { Machine } {
+        for i in 0..200 {
+            save("c${i}", MINE, "${line_of("1", "user", "plum number ${i}")}${said("2026-01-01T00:${10 + i % 50}:00Z", "")}")?
+        }
+        let alone = provide { std.tasks.Tasks.Deterministic } { find("plum") }
+        let together = provide { std.tasks.PoolTasks } { find("plum") }
+        assert alone.len() == 200 && alone == together
+    }
+}
+
+test "a search neither finds nor shows a key that the vault knows" {
+    provide { Machine, std.tasks.PoolTasks } {
+        save("a", MINE, "${line_of("1", "user", "the plum is shop-9x8y-1a2b3c")}${line_of("2", "assistant", "so the plum has shop-9x8y-1a2b3c")}")?
+        provide { Hiding.Keys(gambit.secrets.Vault.open([("SHOP_TOKEN", "shop-9x8y-1a2b3c")], [])) } {
+            assert search("/data", "/repo", true, ["9x8y"]).is_empty() && search("/data", "/repo", true, ["shop-9"]).is_empty()
+            let found = search("/data", "/repo", true, ["plum"])
+            assert found.len() == 1 && found[0].passages.len() == 3 && !std.text.show(found).contains("9x8y") && found[0].passages[0].text == "so the plum has [hidden: SHOP_TOKEN]"
+        }
+    }
+}

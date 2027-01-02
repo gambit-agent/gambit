@@ -51,11 +51,13 @@ pub struct Reach {
     /// Where the work goes on, and which agent does it.
     pub root: str,
     pub me: str,
+    /// Files with keys; see `gambit.tools.holds_keys`.
+    pub key_files: Vec<str> = [],
     /// A side conversation looks with the tools known now, starts nothing and takes no warnings.
     pub side: bool = false,
 }
 
-pub fn reach_of(cfg: AgentConfig, board: Board) -> Reach { Reach { hub: board.outer.mcp.to_owned(), lsp: board.outer.lsp.to_owned(), root: cfg.workspace.root.clone(), me: cfg.me.clone(), keys: cfg.keys.clone(), servers: cfg.mcp_file.clone(), manages: cfg.me.is_empty() || cfg.side, side: cfg.side } }
+pub fn reach_of(cfg: AgentConfig, board: Board) -> Reach { Reach { hub: board.outer.mcp.to_owned(), lsp: board.outer.lsp.to_owned(), root: cfg.workspace.root.clone(), key_files: cfg.workspace.key_files.clone(), me: cfg.me.clone(), keys: cfg.keys.clone(), servers: cfg.mcp_file.clone(), manages: cfg.me.is_empty() || cfg.side, side: cfg.side } }
 
 fn mcp_result(move result: Result<gambit.mcp.Answer, gambit.mcp.McpError>) -> gambit.tools.ToolResult {
     match move result {
@@ -97,14 +99,26 @@ pub layer Outside.Live(reach: view Reach): Outside needs {
         out
     }
 
-    fn run(call: gambit.providers.ToolCall) -> Option<gambit.tools.ToolResult> { 
-        let guard = Frontend.read_guard(call.function.name)
-        reach_out(reach, call, { => Frontend.stopped() }, { shown, real => guard.allows(shown, real) })
+    fn run(call: gambit.providers.ToolCall) -> Option<gambit.tools.ToolResult> {
+        let guard = guard_for(gambit.tools.Workspace { root: reach.root.clone() }, call, "")
+        let asking: Vec<str> = []
+        let result = reach_out(reach, call, { => Frontend.stopped() }, { shown, real =>
+            if guard.asks(shown, real) && !asking.contains(real) {
+                asking.push(real.clone())
+            }
+            may_show(guard, reach.root, reach.key_files, shown, real)
+        })
+        if result is .Some(done) { .Some(gambit.tools.ToolResult { note: left_out_note(asking.len()), ..done.clone() }) } else { .None }
     }
 
     fn changed(path: str) { reach.lsp.note_change(reach.me, path) }
 
     fn errors(is_last: bool) -> Option<str> { reach.lsp.new_errors(reach.me, is_last, { => Frontend.stopped() }) }
+}
+
+/// Whether the language server may show a file: as `read` may.
+fn may_show(guard: gambit.permissions.ReadGuard, root: str, key_files: Vec<str>, shown: str, real: str) -> bool needs { std.sys.Fs } {
+    guard.allows(shown, real) && !gambit.tools.holds_keys(gambit.tools.Workspace { root: root.clone(), key_files: key_files.clone() }, real)
 }
 
 /// Runs a call of a tool outside of Gambit. `.None` when it is none.

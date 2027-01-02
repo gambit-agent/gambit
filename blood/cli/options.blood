@@ -137,13 +137,43 @@ fn Options.leave_tools(options: Options, mut agent: gambit.agent.AgentConfig) {
         return
     }
     agent.tools = .Some(gambit.permissions.listed_tools(options.allowed_tools))
+    agent.named = gambit.permissions.listed_tools(options.allowed_tools)
     // Beside the names: with `Bash(pwd)` there is a `bash`, but commands are not free.
     agent.bounds.push([gambit.tools.Active { source: "--allowed-tools", allowed: options.allowed_tools.clone() }])
     // A run that is limited keeps its changes in its folder.
     agent.workspace.only_reads_repository()
 }
 
-pub fn Options.text(options: Options) -> str fails { BadOption } {
+/// Whether a prompt is an option that came right after `-p`: one word such as `-r` or `--model=x`. With
+/// more words, or a number, it is what someone wants to say.
+fn looks_like_option(prompt: str) -> bool {
+    let name = prompt.strip_prefix("--") ?? prompt.strip_prefix("-") ?? return false
+    let is_letter = !name.is_empty() && name.lower().byte(0) >= 'a' && name.lower().byte(0) <= 'z'
+    is_letter && prompt.split_whitespace().len() == 1
+}
+
+/// Whether the prompt is in one word with its option, as in `--prompt=--version`. Then it is meant.
+/// What looks the same as the value of another option, such as `--system-prompt`, is none.
+fn is_joined(args: Vec<str>, prompt: str) -> bool {
+    let is_value = false
+    for arg in args {
+        if is_value {
+            is_value = false
+            continue
+        }
+        if arg == "--" {
+            break
+        }
+        if arg == "--prompt=${prompt}" || arg == "--print=${prompt}" {
+            return true
+        }
+        is_value = gambit.launch.takes_anything(arg)
+    }
+    false
+}
+
+/// What to ask. `args` is the command line as it was typed.
+pub fn Options.text(options: Options, args: Vec<str> = []) -> str fails { BadOption } {
     let given = if options.prompt.is_some() { options.prompt.clone() } else { options.words.clone() }
     // A mistyped or missing command must not set a model to work.
     if options.prompt.is_none() && given is .Some(word) && !word.trim().is_empty() && !word.trim().contains(" ") {
@@ -152,6 +182,10 @@ pub fn Options.text(options: Options) -> str fails { BadOption } {
     let prompt = (given ?? "").trim().clone()
     if prompt.is_empty() {
         fail BadOption { message: "--prompt/-p requires a non-empty prompt." }
+    }
+    if options.prompt.is_some() && !is_joined(args, options.prompt ?? "") && looks_like_option(prompt) {
+        let rest = if prompt == "-r" || prompt == "--resume" { "${prompt} <id>" } else { prompt.clone() }
+        fail BadOption { message: "-p takes what follows it as the prompt, and that is \"${prompt}\". Put the prompt there: gambit -p \"<prompt>\" ${rest}" }
     }
     prompt
 }
@@ -162,8 +196,11 @@ pub fn wants_help(args: Vec<str>) -> bool {
     is_prompt && (args[1] == "--help" || args[1] == "-h")
 }
 
-pub fn Options.start(options: Options) -> gambit.launch.Start {
+pub fn Options.start(options: Options) -> gambit.launch.Start fails { BadOption } {
     if options.resume is .Some(id) {
+        if id.trim().is_empty() {
+            fail BadOption { message: "-r without an id shows a list to choose from, which only works in a terminal and without a prompt. Add the id of the conversation, or use -c for the latest one." }
+        }
         return .Id(id.clone())
     }
     if options.latest { .Latest } else { .New }

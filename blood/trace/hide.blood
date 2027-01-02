@@ -1,0 +1,184 @@
+/// Keys in what gets into a page. A page is a file that people pass on, and an old conversation has whatever
+/// was in the files that were read.
+///
+/// This is the one place for it: everything of a conversation goes through `Hidden.clean` before it is
+/// written into a page.
+namespace gambit.trace
+
+/// How keys of well-known services begin.
+const KEY_STARTS: [str; 21] = ["sk-", "sk_live_", "rk_live_", "ghp_", "gho_", "ghu_", "ghs_", "github_pat_", "glpat-", "xoxb-", "xoxp-", "npm_", "AIza", "AKIA", "ASIA", "hf_", "gsk_", "xai-", ABSK, BEDROCK, JWT]
+/// Keys of Bedrock, for long and for a while. They are base64.
+const ABSK: str = "ABSK"
+const BEDROCK: str = "bedrock-api-key-"
+/// A login as a signed token: three parts with dots between them.
+const JWT: str = "eyJ"
+/// Shorter than this it is a name that only begins like one.
+const LEAST_KEY: u64 = 20
+
+/// What has to stay out: the keys Gambit has now. Those it had once are known by how they look.
+@derive(std.Eq)
+pub struct Hidden {
+    pub secrets: Vec<str> = [],
+    /// Knows also those of the project, and how else a key can be written.
+    pub vault: gambit.secrets.Vault = gambit.secrets.Vault {},
+}
+
+fn is_hex(text: str) -> bool {
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+            return false
+        }
+    }
+    !text.is_empty()
+}
+
+/// Whether the letter at `at` goes on with a word from before. A backslash before it can be the `\n` of JSON.
+fn is_inside(text: str, at: u64) -> bool { at > 0 && is_key_letter(text.byte(at - 1)) && !(at > 1 && text.byte(at - 2) == '\\') }
+
+fn is_key_letter(c: u8) -> bool { std.text.is_ascii_alnum(c) || c == '-' || c == '_' }
+
+/// Whether it looks like a key and not like the name of a program, which has no digits and capitals at once.
+/// Keys of OpenRouter have no capitals, but always one form.
+fn looks_like_key(word: str) -> bool {
+    if word.starts_with("sk-or-v1-") && word.len() >= 60 {
+        return true
+    }
+    // So have those of DeepSeek and others.
+    if word.starts_with("sk-") && word.len() >= 35 && is_hex(word[3..]) {
+        return true
+    }
+    if word.starts_with(JWT) && word.split(".").len() != 3 {
+        return false
+    }
+    // Words that begin like this are common, and these keys have one length.
+    if word.starts_with("ASIA") && (word.len() != 20 || word.contains("_") || word.contains("-")) {
+        return false
+    }
+    let (digits, capitals) = (false, false)
+    for i in 0..word.len() {
+        let c = word.byte(i)
+        digits = digits || (c >= '0' && c <= '9')
+        capitals = capitals || (c >= 'A' && c <= 'Z')
+    }
+    // Those of Hugging Face need not have digits.
+    word.len() >= LEAST_KEY && capitals && (digits || (word.starts_with("hf_") && word.len() >= 30))
+}
+
+/// Keys of Z.AI have no beginning of their own: 32 hex digits, a dot and 16 letters.
+fn find_dotted(text: str, mut places: Vec<(u64, u64)>) {
+    let from: u64 = 0
+    loop {
+        let dot = text.find_from(".", from) ?? break
+        from = dot + 1
+        let end = from
+        while end < text.len() && std.text.is_ascii_alnum(text.byte(end)) {
+            end += 1
+        }
+        if end - from == 16 && dot >= 32 && text.is_char_boundary(dot - 32) && is_hex(text[dot - 32..dot]) && !is_inside(text, dot - 32) {
+            places.push((dot - 32, end))
+        }
+    }
+}
+
+/// Private keys in files. In JSON their lines end with `\n`, and a tool may have put numbers before them. A quote
+/// ends the text they are in, so they end there at the latest.
+fn find_private(text: str, mut places: Vec<(u64, u64)>) {
+    let from: u64 = 0
+    loop {
+        let at = text.find_from("-----BEGIN ", from) ?? break
+        from = at + 11
+        let title = text.find_from("-----", from) ?? break
+        if title > from + 60 || !text[from..title].contains("PRIVATE KEY") {
+            continue
+        }
+        let start = title + 5
+        let end = start
+        while end < text.len() {
+            let c = text.byte(end)
+            if c == '\\' {
+                let next = end
+                while next < text.len() && text.byte(next) == '\\' {
+                    next += 1
+                }
+                if next >= text.len() || !(text.byte(next) == 'n' || text.byte(next) == 'r' || text.byte(next) == 't') {
+                    break
+                }
+                end = next + 1
+            } else if std.text.is_ascii_alnum(c) || c == '+' || c == '/' || c == '=' || c == '-' || c == '_' || c == ':' || c == ',' || c == '.' || c == '|' || c == ' ' || c == '\n' || c == '\r' || c == '\t' {
+                end += 1
+            } else {
+                break
+            }
+        }
+        if (try text[start..end].find("-----END ")) is .Ok(last) {
+            end = start + last
+        }
+        if end - start >= 40 {
+            places.push((start, end))
+        }
+        from = end
+    }
+}
+
+/// `text` without the half of a key at its end, when it was cut there: titles are, and older ones were saved so.
+fn without_half(text: str, secrets: Vec<str>) -> str {
+    if !text.ends_with("…") {
+        return text.clone()
+    }
+    let end = text.len() - "…".len()
+    let at = end
+    while at > 0 && text.byte(at - 1) > ' ' && text.byte(at - 1) != '"' && text.byte(at - 1) != '=' && text.byte(at - 1) < 128 {
+        at -= 1
+    }
+    let half = text[at..end]
+    let is_known = secrets.any { secret => secret.starts_with(half) }
+    for start in KEY_STARTS {
+        is_known = is_known || (half.starts_with(start) && half.len() >= start.len() + 4)
+    }
+    if is_known && half.len() >= 6 { "${text[0..at]}${HIDDEN}…" } else { text.clone() }
+}
+
+/// `text` without what looks like a key of a well-known service.
+fn without_lookalikes(text: str) -> str {
+    let places: Vec<(u64, u64)> = []
+    for start in KEY_STARTS {
+        let from: u64 = 0
+        loop {
+            let at = text.find_from(start, from) ?? break
+            let end = at
+            let is_base64 = start == ABSK || start == BEDROCK
+            while end < text.len() && (is_key_letter(text.byte(end)) || (is_base64 && (text.byte(end) == '+' || text.byte(end) == '/' || text.byte(end) == '=')) || (start == JWT && text.byte(end) == '.')) {
+                end += 1
+            }
+            // That one ends a sentence.
+            while end > at && text.byte(end - 1) == '.' {
+                end -= 1
+            }
+            from = std.num.max(end, at + start.len())
+            if !is_inside(text, at) && looks_like_key(text[at..end]) {
+                places.push((at, end))
+            }
+        }
+    }
+    find_dotted(text, mut places)
+    find_private(text, mut places)
+    if places.is_empty() {
+        return text.clone()
+    }
+    places.sort_by { a, b => a.0.cmp(b.0) }
+    let out = ""
+    let from: u64 = 0
+    for (at, end) in places {
+        if at >= from {
+            out.push(text[from..at])
+            out.push(HIDDEN)
+            from = end
+        }
+    }
+    out.push(text[from..])
+    out
+}
+
+/// `text`, which may be JSON, as it can go into a page.
+pub fn Hidden.clean(hidden: Hidden, text: str) -> str { without_half(without_lookalikes(without(hidden.vault.hide_json(text), hidden.secrets)), hidden.secrets) }

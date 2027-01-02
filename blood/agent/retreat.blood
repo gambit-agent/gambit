@@ -1,0 +1,138 @@
+/// Going on after a model turned down a request as too long.
+namespace gambit.agent
+
+/// How often in a row, and in one turn, a request that was too long is asked again. A shorter one costs
+/// a summary and another request.
+const MAX_IN_A_ROW: u64 = 3
+const MAX_IN_A_TURN: u64 = 10
+
+/// What the user set for a model, or 0. With Ollama also when only its server can say how much of it counts,
+/// which `Model.window` asks.
+fn AgentConfig.set_window(cfg: AgentConfig, model: str) -> u64 needs { std.sys.Fs } {
+    let is_listed = model == cfg.model && cfg.window > 0
+    if !is_listed && gambit.providers.model_name(model).provider == gambit.providers.Provider.Ollama {
+        return 0
+    }
+    cfg.rules().window_of(model, 0, if is_listed { cfg.window_most } else { 0 })
+}
+
+/// The window of a model as far as is known: what the user, the front end or the provider says, or less once
+/// the model has turned down a request. 0 when nobody says it.
+fn AgentConfig.known_window(cfg: AgentConfig, model: str) -> u64 needs { Model, std.sys.Fs } {
+    let set = cfg.set_window(model)
+    cfg.keys.proven_window(model, if set > 0 { set } else if model == cfg.model && cfg.window > 0 { cfg.window } else { Model.window(model) })
+}
+
+/// The same, or what is assumed when nobody says it.
+fn AgentConfig.window_for(cfg: AgentConfig, model: str) -> u64 needs { Model, std.sys.Fs } {
+    let known = cfg.known_window(model)
+    if known == 0 { DEFAULT_WINDOW } else { known }
+}
+
+/// The window the conversation is fitted into. `window` is what was settled for the step, or 0.
+fn Room.held_window(room: Room, cfg: AgentConfig, model: str, window: u64) -> u64 {
+    let known = cfg.keys.proven_window(model, window)
+    if room.tight > 0 && (known == 0 || room.tight < known) { room.tight } else { known }
+}
+
+/// Notes that the model took a request, which Gambit takes for `estimated` tokens.
+fn Room.accepted(mut room: Room, cfg: AgentConfig, model: str, counted: u64, estimated: u64) {
+    room.refused = 0
+    cfg.keys.took(model, counted, estimated)
+    if room.tight > 0 {
+        room.tight = std.num.max(room.tight, std.num.max(counted, cfg.keys.counted_like(model, estimated)))
+    }
+}
+
+/// Makes `messages` shorter after `model` turned them down with `problem` in step `step`. `window` is
+/// what it was held to take, or 0, and `reported` what the provider counted for the step before. False
+/// when asking again would not help.
+///
+/// How much the model takes is in most of these errors, but each puts it differently, and some leave it
+/// out. So the window is held to be what it last took, or three quarters of what it turned down.
+fn Room.retreat(
+    mut room: Room,
+    cfg: AgentConfig,
+    board: Option<Board>,
+    model: str,
+    problem: gambit.providers.ChatError,
+    window: u64,
+    mut messages: Vec<gambit.providers.Message>,
+    step: u64,
+    reported: u64,
+    mut usage: gambit.providers.Usage,
+) -> bool needs { Frontend, Model, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    room.refused += 1
+    room.refused_in_all += 1
+    if room.refused > MAX_IN_A_ROW || room.refused_in_all > MAX_IN_A_TURN {
+        return false
+    }
+    // What was counted before a compaction in this very step is of a longer conversation.
+    let counted = if room.last == .Some(step) { 0 } else { room.counted(step, reported) }
+    let before = gambit.compaction.count_tokens(messages)
+    let estimated = room.overhead + before - std.num.min(room.withheld, before)
+    let size = std.num.max(cfg.keys.counted_like(model, estimated), counted)
+    let is_shared = problem.may_be_of_others()
+    // What the server itself says, or 0. Not what is assumed when it says nothing, nor what the user set, which
+    // can be too much.
+    let set = if is_shared { cfg.set_window(model) } else { 0 }
+    let told = if !is_shared { 0 } else if model == cfg.model && cfg.window > 0 { cfg.window } else if set > 0 { 0 } else { Model.window(model) }
+    // What the request is held against: the less of both, and not much where the server says nothing.
+    let least = if told > 0 { told } else { ASK_ABOVE * 3 / 2 }
+    if set > 0 {
+        least = std.num.min(least, set)
+    }
+    // It was tried again for a while by now. Next to others a short request fails as well, and making it
+    // shorter would not help.
+    if is_shared && size * 3 < least * 2 {
+        return false
+    }
+    let guess = if counted < size * 9 / 10 { std.num.max(counted, size * 3 / 4) } else { size * 3 / 4 }
+    let narrow = if window > 0 { std.num.min(guess, window) } else { guess }
+    let request = last_words(messages)
+    // It is another window, so what was given up before can work now.
+    room.rapid = 0
+    room.given_up = false
+    room.failed = .None
+    room.last = .None
+    room.is_crowded = is_shared
+    room.is_too_long = true
+    let was_counted = cfg.keys.has_counted(model)
+    messages = room.fit(cfg, board, model, narrow, std.mem.take(mut messages), estimated, step, size, mut usage)
+    room.is_crowded = false
+    room.is_too_long = false
+    if gambit.compaction.count_tokens(messages) >= before {
+        return false
+    }
+    // The summary can have been the first request that the provider counted. What was only estimated until then
+    // is brought to its measure, in which the window is kept.
+    if !was_counted && size > counted && cfg.keys.has_counted(model) {
+        guess = cfg.keys.counted_like(model, guess)
+        size = cfg.keys.counted_like(model, size)
+        narrow = if window > 0 { std.num.min(guess, window) } else { guess }
+    }
+    if !is_shared {
+        cfg.keys.narrow_window(model, narrow, size)
+    } else if told == 0 {
+        room.tight = narrow
+    }
+    let is_cut = !request.is_empty() && !messages.any { message => message.content == .Some(request.clone()) }
+    if is_cut {
+        Frontend.show(Event.Warning { text: "Your message is too long for ${model}, so its middle was left out." })
+    } else if !room.has_told {
+        Frontend.show(Event.Warning { text: "The conversation was too long for ${model}. Gambit made it shorter and goes on." })
+    }
+    room.has_told = true
+    true
+}
+
+/// What the user wrote last, or empty.
+fn last_words(messages: Vec<gambit.providers.Message>) -> str {
+    for i in 0..messages.len() {
+        let message = messages[messages.len() - 1 - i]
+        if gambit.compaction.is_request(message) {
+            return (message.content ?? "").clone()
+        }
+    }
+    ""
+}

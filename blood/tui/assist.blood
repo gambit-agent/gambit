@@ -96,7 +96,7 @@ fn changed_files(ready: gambit.launch.Ready, session: str) -> Vec<ChangedFile> n
 }
 
 /// Takes a conversation apart as it is saved, which also works while a turn runs.
-fn measure_window(known: gambit.launch.Ready, hub: gambit.mcp.Hub, id: str, model: str, window: u64, mode: gambit.permissions.Mode) -> gambit.launch.Breakdown needs {
+fn measure_window(known: gambit.launch.Ready, hub: gambit.mcp.Hub, id: str, model: str, window: (u64, u64), mode: gambit.permissions.Mode, board: gambit.agent.Board) -> gambit.launch.Breakdown needs {
     std.sys.Fs,
     std.sys.Process,
     std.sys.Clock,
@@ -104,11 +104,11 @@ fn measure_window(known: gambit.launch.Ready, hub: gambit.mcp.Hub, id: str, mode
     let ready = known.clone()
     ready.agent.can_ask = true
     ready.agent.model = model.clone()
-    let session = gambit.session.Session { id: id.clone(), data_dir: ready.data_dir.clone(), project: ready.agent.workspace.root.clone() }
+    let session = gambit.session.Session { id: id.clone(), data_dir: ready.data_dir.clone(), project: ready.agent.workspace.root.clone(), vault: ready.agent.workspace.vault }
     let records = session.records() ?? []
     session.goal = gambit.session.goal_in(records)
     ready.brief(session, mode)
-    gambit.launch.measure(ready, session, .Some(hub), window)
+    gambit.launch.measure(ready, session, .Some(hub), window.0, window.1, .Some(board))
 }
 
 /// Asks providers what they have, once at the start and then when told to.
@@ -180,7 +180,7 @@ const FAR_CLIPBOARD: str = "Images cannot be pasted over SSH. Copy the file to t
 
 /// Does chores until the UI closes the channel. While someone signs in, it asks now and then
 /// whether they are done.
-pub fn assist(chores: std.sync.Channel<Chore>, inbox: std.sync.Sink<Msg>, waker: terminal.Waker, ready: gambit.launch.Ready, hub: gambit.mcp.Hub, clipboard: Clipboard, review: gambit.guardian.Watch) needs {
+pub fn assist(chores: std.sync.Channel<Chore>, inbox: std.sync.Sink<Msg>, waker: terminal.Waker, ready: gambit.launch.Ready, hub: gambit.mcp.Hub, clipboard: Clipboard, review: gambit.guardian.Watch, board: gambit.agent.Board) needs {
     crypto.Crypto,
     std.tasks.Tasks,
     terminal.TermWakeSys,
@@ -297,11 +297,11 @@ pub fn assist(chores: std.sync.Channel<Chore>, inbox: std.sync.Sink<Msg>, waker:
                     tell(line, Msg.Insert { text: text.clone() })
                 }
             }
-            .KeepInput(text) => if !inputs.keep(text) {
+            .KeepInput(text) => if !inputs.keep(text, ready.agent.workspace.vault) {
                 tell(line, Msg.Fault { text: "Could not save the prompt for later sessions." })
             },
             .ReadAgent { session, id } => {
-                let records = gambit.session.agent_records(gambit.agent.task_folder(ready.data_dir, session, id))
+                let records = gambit.session.agent_records(gambit.agent.task_folder(ready.data_dir, session, id), ready.agent.workspace.vault)
                 tell(line, Msg.AgentRead { id: id.clone(), blocks: blocks_for(records, wants_sharp(ready.image_protocol)) })
             }
             .ListProviders => tell_providers(line, keys),
@@ -313,7 +313,7 @@ pub fn assist(chores: std.sync.Channel<Chore>, inbox: std.sync.Sink<Msg>, waker:
                 let (text, ok) = gambit.launch.answer_rules(ready, argument)
                 tell(line, if ok { Msg.Page { text, chart: .None } } else { Msg.Fault { text } })
             }
-            .ListSettings => tell(line, Msg.Settings { rows: gambit.launch.setting_rows(ready.data_dir), changed: "", note: "", ok: true }),
+            .ListSettings => tell(line, Msg.Settings { rows: gambit.launch.setting_rows(ready.data_dir), compact: gambit.config.compact_rules(ready.data_dir), changed: "", note: "", ok: true }),
             .ChangeSetting { name, value } => {
                 let (note, ok): (str, bool) = match gambit.launch.change_setting(ready, name, value) {
                     .Ok(text) => (text.clone(), true),
@@ -321,13 +321,13 @@ pub fn assist(chores: std.sync.Channel<Chore>, inbox: std.sync.Sink<Msg>, waker:
                 }
                 let changed = if ok { name.clone() } else { "" }
                 gambit.launch.settle_review(ready.data_dir, review, changed)
-                tell(line, Msg.Settings { rows: gambit.launch.setting_rows(ready.data_dir), changed, note, ok })
+                tell(line, Msg.Settings { rows: gambit.launch.setting_rows(ready.data_dir), compact: gambit.config.compact_rules(ready.data_dir), changed, note, ok })
             }
             .AnswerSettings { argument } => {
                 let (text, ok) = gambit.launch.answer_settings(ready, argument)
                 let changed = if ok { gambit.launch.changed_setting(argument) } else { "" }
                 gambit.launch.settle_review(ready.data_dir, review, changed)
-                tell(line, Msg.Settings { rows: gambit.launch.setting_rows(ready.data_dir), changed, note: "", ok: true })
+                tell(line, Msg.Settings { rows: gambit.launch.setting_rows(ready.data_dir), compact: gambit.config.compact_rules(ready.data_dir), changed, note: "", ok: true })
                 tell(line, if ok { Msg.Page { text, chart: .None } } else { Msg.Fault { text } })
             }
             .AutoReview { argument } => {
@@ -353,7 +353,7 @@ pub fn assist(chores: std.sync.Channel<Chore>, inbox: std.sync.Sink<Msg>, waker:
                 }
                 tell(line, Msg.ChangesCounted { session: session.clone(), changes })
             }
-            .ShowTree => tell(line, Msg.Note { text: "Conversations:\n\n${gambit.session.tree(ready.data_dir, ready.agent.workspace.root)}" }),
+            .ShowTree => tell(line, Msg.Note { text: "Conversations:\n\n${gambit.session.tree(ready.data_dir, ready.agent.workspace.root, ready.agent.workspace.vault)}" }),
             .McpLogin { name } => {
                 // A second sign-in replaces the first.
                 let old = std.mem.replace(mut mcp_login, .None)
@@ -407,12 +407,12 @@ pub fn assist(chores: std.sync.Channel<Chore>, inbox: std.sync.Sink<Msg>, waker:
             .Export { session, model, argument } => {
                 let chosen = ready.clone()
                 chosen.agent.model = model.clone()
-                let target = gambit.session.Session { id: session.clone(), data_dir: ready.data_dir.clone(), project: ready.agent.workspace.root.clone() }
+                let target = gambit.session.Session { id: session.clone(), data_dir: ready.data_dir.clone(), project: ready.agent.workspace.root.clone(), vault: ready.agent.workspace.vault }
                 let (text, ok) = gambit.launch.export_conversation(chosen, target, argument)
                 tell(line, if ok { Msg.Note { text } } else { Msg.Fault { text } })
             }
             .Context { session, model, window, mode } => {
-                let chart = measure_window(ready, hub, session, model, window, mode)
+                let chart = measure_window(ready, hub, session, model, window, mode, board)
                 tell(line, Msg.Page { text: chart.details(), chart: .Some(chart) })
             }
             .Connect { provider, typed, trusting } => if gambit.providers.find_definition(provider) is .Some(about) {
@@ -442,7 +442,7 @@ pub fn assist(chores: std.sync.Channel<Chore>, inbox: std.sync.Sink<Msg>, waker:
                 tell(line, Msg.Fault { text: "Could not save this in config.json." })
             },
             // Those of other tasks.
-            .ListModels(_) | .ListHosts(_) | .Upgrade => (),
+            .ListModels(_) | .ListHosts(_) | .FindSaid(_) | .Upgrade => (),
         }
     }
 }

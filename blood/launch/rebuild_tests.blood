@@ -1,0 +1,186 @@
+namespace gambit.launch
+
+const TALK: str = "11111111-1111-4111-8111-111111111111"
+const HELPER: str = "22222222-2222-4222-8222-222222222222"
+
+priv fn said_line(time: str, role: str, content: str, more: str = "") -> str {
+    "{\"kind\":\"message\",\"id\":\"${time}${role}\",\"role\":\"${role}\",\"content\":${std.json.encode(content)},\"timestamp\":\"2027-01-01T10:00:${time}Z\"${if more.is_empty() { "" } else { ",${more}" }}}"
+}
+
+priv fn tool_line(time: str, id: str, result: str) -> str {
+    said_line(time, "tool", "read: done", "\"metadata\":{\"toolCallId\":\"${id}\",\"toolName\":\"read\",\"toolArgs\":{\"path\":\"${id}.ts\"},\"toolResult\":${std.json.encode(result)},\"toolStatus\":\"completed\"}")
+}
+
+priv fn used_line(time: str, source: str, input: u64, more: str = "") -> str {
+    "{\"at\":\"2027-01-01T10:00:${time}Z\",\"source\":\"${source}\",\"modelId\":\"anthropic:claude\",\"input\":${input},\"cacheRead\":7,\"cacheWrite\":0,\"output\":5,\"costUsd\":0.5,\"basis\":\"estimated\"${more}}"
+}
+
+priv fn keep_talk(records: Vec<str>, usage: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let folder = gambit.paths.join("/d/conversations", TALK)
+    std.sys.Fs.make_dir_all(folder)?
+    std.sys.write_text(gambit.paths.join(folder, "transcript.jsonl"), "${std.text.join(records, "\n")}\n")?
+    std.sys.write_text(gambit.paths.join(folder, "usage.jsonl"), "${std.text.join(usage, "\n")}\n")?
+}
+
+priv fn attribute(line: std.json.Value, name: str) -> str {
+    if line.get_view("attributes") is .Some(all) && all.get_view(name) is .Some(one) { one.as_str() ?? one.encode() } else { "-" }
+}
+
+/// A request in short: purpose, step, how sure its numbers are, tokens, how many messages it had, and its answer.
+priv fn in_short(recorded: gambit.trace.Recorded) -> Vec<str> {
+    let out: Vec<str> = []
+    let (names, sizes): (Vec<str>, Vec<u64>) = ([], [])
+    let head = ""
+    for line in recorded.requests {
+        let value = std.json.Value.parse(line) ?? continue
+        if line.starts_with("{\"kind\":\"start\"") {
+            let own = line.split("{\"part\":").len() - 1
+            let before: u64 = if value.get_view("base") is .Some(base) && base.get_view("first") is .Some(first) { (first.as_u64() ?? 0) / 2 } else { 0 }
+            head = "${attribute(value, "gambit.purpose")} ${attribute(value, "gambit.step")} ${attribute(value, "gambit.numbers")} ${before}+${own}"
+        } else {
+            let answer = if value.get_view("answer") is .Some(one) { one.encode() } else { "" }
+            let calls = answer.split("\"name\":").len() - 1
+            let text = if value.get_view("answer") is .Some(one) && one.get_view("text") is .Some(words) { words.as_str() ?? "" } else { "" }
+            out.push("${head} ${attribute(value, "gen_ai.usage.input_tokens")} ${text} ${calls}")
+        }
+    }
+    out
+}
+
+test "usage belongs to the answer that is saved after it" {
+    provide { std.sys.MemFs } {
+        keep_talk([
+            said_line("00", "user", "Look"), said_line("05.1", "assistant", "", "\"metadata\":{\"reasoningText\":\"Hm\"}"), said_line("05.2", "assistant", "I look"), tool_line("06", "a", "text a"), tool_line("07", "b", "text b"),
+            tool_line("12", "c", "text c"), said_line("20.1", "assistant", "Done"), said_line("30", "user", "And now?"), said_line("35.1", "assistant", "Nothing"),
+        ], [used_line("05", "conversation", 100), used_line("08", "review", 9), used_line("10", "conversation", 200), used_line("20", "conversation", 300), used_line("35", "conversation", 400), used_line("38", "conversation", 500)])?
+        // Two calls of one answer stay together, and the next step has them with their results.
+        assert in_short(rebuild("/d", TALK, gambit.trace.Hidden {})) == [
+            "conversation 1 sure 0+1 100 I look 2", "conversation 2 sure 1+3 200  1", "conversation 3 sure 4+2 300 Done 0", "conversation 1 sure 6+2 400 Nothing 0",
+            // It was counted, and nothing came of it. A turn that was undone looks like this, too.
+            "conversation 2 unsure 8+1 500  0", "review - sure 0+0 9  0",
+        ]
+    }
+}
+
+test "a note that is saved with the answer was in the request, and two steps are two answers" {
+    provide { std.sys.MemFs } {
+        keep_talk([said_line("00", "user", "Look"), said_line("05.05", "user", "A hook says", "\"hidden\":true"), said_line("05.1", "assistant", "Done"), said_line("09", "user", "Errors", "\"hidden\":true")], [used_line("05", "conversation", 100), used_line("20", "conversation", 200)])?
+        assert in_short(rebuild("/d", TALK, gambit.trace.Hidden {})) == ["conversation 1 sure 0+2 100 Done 0", "conversation 2 unsure 2+2 200  0"]
+        // After an empty answer the same is news for the next request.
+        keep_talk([said_line("00", "user", "Look"), said_line("05.05", "user", "Errors", "\"hidden\":true"), said_line("08.1", "assistant", "Done")], [used_line("05", "conversation", 100), used_line("08", "conversation", 200)])?
+        assert in_short(rebuild("/d", TALK, gambit.trace.Hidden {})) == ["conversation 1 unsure 0+1 100  0", "conversation 2 sure 1+1 200 Done 0"]
+        // The usage of the second step could not be saved. One that does not say its step stays with the one before.
+        let lines: Vec<str> = []
+        for (time, id, step) in [("06", "a", 3u64), ("07", "b", 0), ("08", "c", 4)] {
+            lines.push(if step == 0 { tool_line(time, id, "x") } else { tool_line(time, id, "x").replace("\"toolName\"", "\"toolStep\":${step},\"toolName\"") })
+        }
+        keep_talk([said_line("00", "user", "Look"), lines[0].clone(), lines[1].clone(), lines[2].clone()], [used_line("05", "conversation", 100)])?
+        assert in_short(rebuild("/d", TALK, gambit.trace.Hidden {})) == ["conversation 1 sure 0+1 100  2", "conversation 2 none 1+3 -  1"]
+    }
+}
+
+/// The messages that the last request begins with after a summary, each whole.
+priv fn kept_messages(made: gambit.trace.Recorded) -> Vec<str> {
+    let starts = made.requests.filter { line => line.starts_with("{\"kind\":\"start\"") }
+    let last = starts[starts.len() - 1]
+    // It does not build on one before the summary.
+    if last.contains("\"base\":") {
+        return []
+    }
+    let out: Vec<str> = []
+    let pieces = last.split("{\"part\":\"")
+    for i in 1..pieces.len() {
+        let hash = pieces[i][0..pieces[i].find("\"") ?? 0].clone()
+        out.push((made.parts.find { line => line.contains(hash) } ?? "").clone())
+    }
+    out
+}
+
+test "what a summary keeps has its thinking still" {
+    provide { std.sys.MemFs } {
+        let summary = "\"hidden\":true,\"metadata\":{\"compactionSummary\":true,\"keptMessages\":2}"
+        keep_talk([said_line("00", "user", "Look"), said_line("05.1", "assistant", "", kept("reasoning")), tool_line("06", "a", "text a"), said_line("12", "user", "[Context compaction] short", summary), said_line("15.1", "assistant", "Yes")],
+            [thought(100), used_line("15", "conversation", 60)])?
+        let made = rebuild("/d", TALK, gambit.trace.Hidden {})
+        // So it is the same message as before, and there once.
+        assert made.parts.filter({ line => line.contains("tool_calls") }).len() == 1
+        // The summary, the request it pins, the answer and its result.
+        let sent = kept_messages(made)
+        assert sent.len() == 4 && sent[2].contains("thinking_tokens\\\":901") && sent[2].contains("A summary") && !sent[3].contains("thinking_tokens")
+    }
+}
+
+test "two answers with the same thought keep their own numbers over a summary" {
+    provide { std.sys.MemFs } {
+        let summary = "\"hidden\":true,\"metadata\":{\"compactionSummary\":true,\"keptMessages\":4}"
+        keep_talk([said_line("00", "user", "Look"), said_line("05.1", "assistant", "", kept("reasoning")), tool_line("06", "a", "x"), said_line("08.1", "assistant", "", kept("reasoning")), tool_line("09", "b", "x"), said_line("12", "user", "[Context compaction] short", summary), said_line("15.1", "assistant", "Yes")],
+            [thought(100), thought(200).replace(":05Z", ":08Z").replace("905", "105"), used_line("15", "conversation", 60)])?
+        let sent = kept_messages(rebuild("/d", TALK, gambit.trace.Hidden {}))
+        assert sent.len() == 6 && sent[2].contains("thinking_tokens\\\":901") && sent[4].contains("thinking_tokens\\\":101")
+    }
+}
+
+/// Thinking as it is saved, with an item of this kind for the provider.
+priv fn kept(kind: str) -> str { "\"metadata\":{\"reasoningText\":\"A summary\",\"original\":{\"model\":\"openai:gpt\",\"items\":${std.json.encode("[{\"type\":\"${kind}\",\"encrypted_content\":\"x\"}]")},\"calls\":1}}" }
+
+priv fn thought(input: u64) -> str { used_line("05", "conversation", input).replace("\"output\":5", "\"output\":905") }
+
+test "costs without tokens, thinking and cut results are told" {
+    provide { std.sys.MemFs } {
+        keep_talk([said_line("00", "user", "Look"), said_line("05.1", "assistant", "", kept("reasoning")), tool_line("06", "a", "text a${gambit.session.CUT_NOTE}"), said_line("20.1", "assistant", "Done")],
+            [thought(100), used_line("07", "search", 0).replace("\"output\":5", "\"output\":0"), used_line("20", "conversation", 200)])?
+        let made = rebuild("/d", TALK, gambit.trace.Hidden {})
+        let whole = "${std.text.join(made.requests, "\n")}\n${std.text.join(made.parts, "\n")}"
+        // A search has no tokens, and was paid for all the same.
+        assert whole.split("\"gambit.cost_usd\":0.5").len() == 4 && whole.split("gen_ai.usage.input_tokens").len() == 3
+        // All of the 905 but the call, whose name and arguments have 19 letters.
+        assert whole.contains("\\\"reasoning\\\":\\\"A summary\\\"") && whole.contains("\\\"thinking_tokens\\\":901") && whole.split("is_cut").len() == 2
+        // What nobody knows the price of costs not nothing.
+        keep_talk([said_line("00", "user", "Look"), said_line("05.1", "assistant", "Done")], [used_line("05", "conversation", 100).replace("estimated", "unknown"), used_line("09", "conversation", 100)])?
+        let lines = rebuild("/d", TALK, gambit.trace.Hidden {}).requests
+        assert lines[1].contains("\"gambit.cost_unknown\":true") && !lines[1].contains("cost_usd") && lines[2].contains("a turn that was undone") && !lines[0].contains("undone")
+        // Without thinking in what goes back, none is claimed.
+        keep_talk([said_line("00", "user", "Look"), said_line("05.1", "assistant", "", kept("message")), tool_line("06", "a", "text a")], [thought(100)])?
+        assert !std.text.join(rebuild("/d", TALK, gambit.trace.Hidden {}).parts, "\n").contains("thinking_tokens")
+    }
+}
+
+test "where the order does not tell, it is said" {
+    provide { std.sys.MemFs } {
+        // The TypeScript version wrote a call down while the answer still came.
+        keep_talk([said_line("00", "user", "Look"), tool_line("04", "a", "x"), said_line("09", "assistant", "Done")], [used_line("05", "conversation", 100), used_line("10", "conversation", 200)])?
+        assert in_short(rebuild("/d", TALK, gambit.trace.Hidden {})) == ["conversation 1 unsure 0+1 100  1", "conversation 2 unsure 1+2 200 Done 0"]
+        // Words come at once after their usage, or are not its own.
+        keep_talk([said_line("00", "user", "Look"), said_line("30", "assistant", "Much later")], [used_line("05", "conversation", 100)])?
+        assert in_short(rebuild("/d", TALK, gambit.trace.Hidden {})) == ["conversation 1 unsure 0+1 100 Much later 0"]
+        // Older and imported conversations have no usage at all.
+        keep_talk([said_line("00", "user", "Look"), tool_line("04", "a", "x"), said_line("09", "assistant", "Done")], [])?
+        assert in_short(rebuild("/d", TALK, gambit.trace.Hidden {})) == ["conversation 1 none 0+1 -  1", "conversation 2 none 1+2 - Done 0"]
+        keep_talk([said_line("00", "user", "Look")], [])?
+        assert rebuild("/d", TALK, gambit.trace.Hidden {}).requests.is_empty() && rebuild("/d", "../x", gambit.trace.Hidden {}).requests.is_empty()
+    }
+}
+
+test "after a summary the messages begin anew, and agents hang where they were started" {
+    provide { std.sys.MemFs } {
+        let summary = "\"hidden\":true,\"metadata\":{\"compactionSummary\":true,\"keptMessages\":2}"
+        keep_talk([said_line("00", "user", "Look"), tool_line("06", "a", "x"), said_line("10.1", "assistant", "Done"), said_line("12", "user", "[Context compaction] short", summary), said_line("13", "user", "More"), said_line("15.1", "assistant", "Yes")],
+            [used_line("05", "conversation", 100), used_line("10", "conversation", 200), used_line("11", "summary", 50), used_line("15", "conversation", 60), used_line("07", "agent", 30, ",\"taskId\":\"${HELPER}\""), used_line("08", "agent", 31, ",\"taskId\":\"gone\"")])?
+        let folder = gambit.agent.task_folder("/d", TALK, HELPER)
+        std.sys.Fs.make_dir_all(folder)?
+        let task = gambit.agent.Task { id: HELPER, kind: .Agent, title: "Helper sk-Made0up0Key0For0A0Test", status: .Completed, background: false, session: TALK, role: "explorer" }
+        std.sys.write_text(gambit.paths.join(folder, "task.json"), "{\"task\":${std.json.encode(task)},\"ran_ns\":0,\"output\":\"\",\"agent\":null,\"repeats\":null,\"review\":null,\"flow\":null}")?
+        std.sys.write_text(gambit.paths.join(folder, "transcript.jsonl"), "${said_line("06", "user", "Help with secret-of-mine")}\n${said_line("07.1", "assistant", "Helped")}\n")?
+        let made = rebuild("/d", TALK, gambit.trace.Hidden { secrets: ["secret-of-mine"] })
+        // The summary, the request it pins, the two that were kept with the call one of them answers, and what
+        // the user said then.
+        assert in_short(made) == ["conversation 1 sure 0+1 100  1", "conversation 2 sure 1+2 200 Done 0", "conversation 1 sure 0+6 60 Yes 0", "summary - sure 0+0 50  0", "agent 1 sure 0+1 30 Helped 0", "agent - sure 0+0 31  0"]
+        for line in made.parts {
+            assert !line.contains("secret-of-mine")
+        }
+        for line in made.requests {
+            assert !line.contains("sk-Made")
+        }
+        assert made.requests[8].contains("\"gen_ai.agent.id\":\"${HELPER}\"") && made.requests[8].contains("\"gen_ai.agent.name\":\"explorer\"")
+    }
+}

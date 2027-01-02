@@ -20,7 +20,7 @@ Gambit is a coding agent for the terminal, written in Blood and shipped as one p
 
 | Thing | Value |
 |---|---|
-| Start | `gambit` (terminal UI), `gambit -p "<prompt>"`, `gambit acp`, `gambit install`, `gambit update`, `gambit --version` |
+| Start | `gambit` (terminal UI), `gambit -p "<prompt>"`, `gambit acp`, `gambit install`, `gambit update`, `gambit trace`, `gambit --version` |
 | User data | `~/.gambit`, or the folder in `GAMBIT_DATA_HOME` |
 | Settings | `~/.gambit/config.json`; there is none per project |
 | Project files | `.gambit/` (agents, commands, prompts, skills, `plugins/`, `hooks.json`, `permissions.json`), `.agents/skills/`, `.claude/agents/`, `AGENTS.md`, `system.prompt.md` |
@@ -28,15 +28,16 @@ Gambit is a coding agent for the terminal, written in Blood and shipped as one p
 | Mode at the start | Auto-accept in a trusted folder, otherwise Normal |
 | Built-in agents | `default`, `explorer`, `reviewer`, `worker` |
 | Undo | `Esc Esc` takes back the last message with its file changes; `/redo` brings it back |
-| Long conversations | Older messages are summarized when the model's window is 85% full, or with `/compact` |
+| Long conversations | Older messages are summarized when the model's window is 85% full (`compactAt` in `config.json`), or with `/compact` |
+| Keys | Those Gambit knows are shown to the model as `[hidden: NAME]`. Always on |
 
 ## References
 
 | File | Read it for |
 |---|---|
-| `references/cli-and-tui.md` | Flags, `-p`, output formats, updating, providers and models, slash commands, keys, mentions, side conversations, undo, costs, context |
+| `references/cli-and-tui.md` | Flags, `-p`, output formats, updating, providers and models, slash commands, keys, mentions, side conversations, undo, costs, context, notifications, `gambit trace` |
 | `references/tools-and-agents.md` | Tools, scripts, background work, agents, `@agent`, teams, workflows, loops, `/swarm`, `/review`, worktrees |
-| `references/permissions-and-hooks.md` | Permission modes, rules, auto-review, sandbox, trusted folders, hooks |
+| `references/permissions-and-hooks.md` | Permission modes, rules, auto-review, hidden keys, sandbox, trusted folders, hooks |
 | `references/extensibility.md` | Plugins, skills, own commands, templates, memory, MCP servers, project docs |
 | `references/acp.md` | Gambit inside editors |
 

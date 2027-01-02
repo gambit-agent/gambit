@@ -1,0 +1,38 @@
+/// Other ways to write a path: `~/notes.md`, and `/c/Users/me` as Git Bash prints it. A call is written
+/// plainly once, before hooks, rules and tools look at it, so all of them mean the same file.
+namespace gambit.tools
+
+/// `path` without these and without short names of Windows, as it is otherwise.
+fn plain_path(ws: Workspace, path: str) -> str needs { std.sys.Fs } {
+    let plain = gambit.paths.meant(ws.root, ws.home, path, ws.folders())
+    if !(std.os.target() is .Windows) || !gambit.paths.to_slash(plain).split("/").any({ part => gambit.paths.is_short_name(part) }) {
+        return plain
+    }
+    // One that cannot be told stays as it is, and the tool refuses it.
+    let at = gambit.paths.locate(ws.root, plain, ws.folders())
+    if !at.refused.is_empty() { plain } else if gambit.paths.is_absolute(plain.trim()) { gambit.paths.to_slash(at.full) } else { gambit.paths.display(ws.root, at.full) }
+}
+
+/// The arguments of a call with plain paths, and as they are for a call that names none. Everything that
+/// judges or runs the call has to take these: looked up a second time, `~` could be another folder. What is in
+/// a patch stays as it is; see `patch_targets`.
+pub fn plain_arguments(ws: Workspace, name: str, arguments: str) -> str needs { std.sys.Fs } {
+    let tool = canonical_id(name)
+    let field = if tool == "bash" { "workdir" } else { "path" }
+    // Parsed once more only for a path that changes: what is written can be large.
+    if if tool == "bash" || tool == "patchFile" { !arguments.contains("\"${field}\"") } else { !call_facts(tool, arguments).paths.any({ path => plain_path(ws, path) != path }) } {
+        return arguments.clone()
+    }
+    let .Object { keys, values } = std.json.Value.parse(arguments) ?? std.json.Value.Null else { return arguments.clone() }
+    let at = keys.view_of().to_vec().find_index({ key => key == field }) ?? return arguments.clone()
+    let path = values.get(at).as_str() ?? return arguments.clone()
+    let plain = plain_path(ws, path)
+    if plain == path {
+        return arguments.clone()
+    }
+    let out = std.json.object()
+    for i in 0..keys.len() {
+        out.push(keys.get(i).clone(), if keys.get(i) == field { std.json.Value.Str { value: plain.clone() } } else { values.get(i).clone() })
+    }
+    out.finish().encode()
+}

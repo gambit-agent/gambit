@@ -1,0 +1,47 @@
+namespace gambit.config
+
+test "a window can be set for a model, and a wrong one is told and costs nothing else" {
+    let text = "{\"compactAt\":\"70%\",\"models\":{\"custom:a\":{\"contextWindow\":32768,\"compactAt\":\"60%\"},\"custom:b\":{\"contextWindow\":\"32k\"},\"c\":{\"contextWindow\":\"1,000,000\"},\"d\":{\"contextWindow\":null},\"e\":7,\"f\":{\"contextWindow\":4000.0}}}"
+    let .Some(rules) = compact_rules_in(text) else { assert false; return }
+    assert rules.windows == [("custom:a", 32_768), ("custom:b", 32_000), ("c", 1_000_000), ("f", LEAST_WINDOW)] && rules.problems.is_empty()
+    assert rules.window("custom:a") == 32_768 && rules.window("custom") == 0 && rules.window("d") == 0
+    for wrong in ["0", "-5", "\"abc\"", "[1]", "true", "{}", "\"50%\"", "3000", "3999", "1e99"] {
+        let .Some(rules) = compact_rules_in("{\"compactAt\":\"70%\",\"models\":{\"m\":{\"contextWindow\":${wrong},\"compactAt\":\"60%\"},\"n\":{\"contextWindow\":40000}}}") else { assert false; return }
+        assert rules.window("m") == 0 && rules.of("m") == .Share { percent: 60.0 } && rules.window("n") == 40_000 && rules.of("n") == .Share { percent: 70.0 }
+        assert rules.problems.len() == 1 && rules.problems[0].starts_with("`models.m.contextWindow` in config.json is not used: ")
+    }
+}
+
+test "what was set comes before what a list says, up to what the model can take" {
+    let rules = CompactRules { windows: [("m", 64_000)] }
+    assert rules.window_of("m", 0, 0) == 64_000 && rules.window_of("m", 32_768, 0) == 64_000 && rules.window_of("m", 200_000, 0) == 64_000
+    assert rules.window_of("m", 32_768, 40_000) == 40_000 && rules.window_of("m", 32_768, 131_072) == 64_000
+    assert rules.window_of("other", 32_768, 40_000) == 32_768 && rules.window_of("other", 0, 0) == 0
+}
+
+test "an entry counts for every way to write its model, and the exact one comes first" {
+    let text = "{\"models\":{\"a/b\":{\"contextWindow\":40000,\"compactAt\":\"60%\"},\"a/b:nitro\":{\"contextWindow\":50000,\"compactAt\":\"70%\"},\"ollama:m\":{\"contextWindow\":20000},\"ollama:n:latest\":{\"contextWindow\":30000},\"custom:x\":{\"contextWindow\":60000}}}"
+    let rules = compact_rules_in(text) ?? CompactRules {}
+    assert rules.window("a/b") == 40_000 && rules.window("a/b:floor") == 40_000 && rules.window_entry("a/b:nitro") == .Some(("a/b:nitro", 50_000)) && rules.window("a/b:free") == 0
+    assert rules.of("a/b:nitro") == .Share { percent: 70.0 } && rules.explain("a/b:nitro", 200_000).contains("`models.a/b:nitro.compactAt`") && rules.explain("a/b:floor", 200_000).contains("`models.a/b.compactAt`")
+    assert rules.window("ollama:m:latest") == 20_000 && rules.window("ollama:n") == 30_000 && rules.window("ollama:m:7b") == 0
+    // A name of its own, whatever it ends with.
+    assert rules.window("custom:x:nitro") == 0 && rules.window("custom:X") == 0
+    assert rules.ids == ["a/b", "a/b:nitro", "ollama:m", "ollama:n:latest", "custom:x"]
+}
+
+priv fn hint_for(settings: str, model: str) -> str { (compact_rules_in(settings) ?? CompactRules {}).window_hint(model) }
+
+test "the user is told what to write for a window, and never to write what is there already" {
+    let whole = hint_for("{\"theme\":\"nord\"}", "custom:my \"x\"")
+    assert whole == "put `\"models\": { \"custom:my \\\"x\\\"\": { \"contextWindow\": 32768 } }` into config.json"
+    let text = whole.split("`")[1].clone()
+    assert (compact_rules_in("{ ${text} }") ?? CompactRules {}).window("custom:my \"x\"") == 32_768
+    for there in ["{}", "{\"custom:b\":{\"compactAt\":\"60%\"}}", "{\"custom:b\":{}}", "{\"custom:b\":{\"contextWindow\":5}}"] {
+        assert hint_for("{\"models\":${there}}", "custom:a") == "add `\"custom:a\": { \"contextWindow\": 32768 }` to `models` in config.json"
+    }
+    for wrong in ["5", "null", "\"abc\""] {
+        assert hint_for("{\"models\":{\"custom:a\":{\"contextWindow\":${wrong}}}}", "custom:a") == "change `contextWindow` of `\"custom:a\"` under `models` in config.json to a number such as 32768"
+    }
+    assert hint_for("{\"models\":{\"ollama:m\":{\"compactAt\":\"60%\"}}}", "ollama:m:latest") == "add `\"contextWindow\": 32768` to `\"ollama:m\"` under `models` in config.json"
+}

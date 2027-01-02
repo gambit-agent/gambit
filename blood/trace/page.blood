@@ -1,0 +1,364 @@
+/// The page that shows what was recorded: one file without a server, a network or anything from elsewhere.
+///
+/// It has text of web pages, files and programs in it. So nothing of that is ever part of the HTML: it is
+/// JSON that cannot end its element, and the script puts it on the page as text. The policy lets only the
+/// one script and the one style sheet of Gambit in, by their hashes, and nothing be loaded or sent.
+namespace gambit.trace
+
+/// How a page begins. Only a file that begins like this is replaced by a new one.
+pub const PAGE_START: str = "<!doctype html>\n<!-- gambit trace -->\n"
+
+/// What the page is made of, in `page` beside this file.
+pub const PAGE_FILES: [str; 2] = ["page.css", "page.js"]
+
+/// What is said about the conversation as a whole.
+@derive(std.Eq, std.Show, std.Json)
+pub struct About {
+    pub conversation: str,
+    pub title: str = "",
+    pub project: str = "",
+    /// Of Gambit.
+    pub version: str = "",
+    /// Wall clock, in milliseconds.
+    pub made: i64 = 0,
+    /// `recorded`, or `saved` when the page is made from what is saved of every conversation.
+    pub source: str = "recorded",
+    /// There is a recording, which the page leaves out because the user wants to see what is saved.
+    pub has_recording: bool = false,
+    /// Requests of the conversation that were not recorded, when others were.
+    pub missing: u64 = 0,
+    /// What the conversation cost by its usage, in US dollars. 0 when no usage is saved.
+    pub spent: f64 = 0.0,
+    /// How many of its lines are searches on the web, which have no tokens, and what those cost.
+    pub searches: u64 = 0,
+    pub searched: f64 = 0.0,
+    /// Letters that were left out of long texts, because the page would be too large.
+    pub left_out: u64 = 0,
+    /// How large the page is, when it is larger than it should be all the same. Otherwise 0.
+    pub too_large: u64 = 0,
+}
+
+/// What was recorded for a conversation: lines of JSON.
+@derive(std.Eq, std.Show)
+pub struct Recorded {
+    pub requests: Vec<str> = [],
+    pub parts: Vec<str> = [],
+    /// Lines that cannot be read, as when Gambit was killed while it wrote one.
+    pub damaged: u64 = 0,
+}
+
+/// When something was recorded last, or `.None` when nothing was.
+pub fn recorded_at(folder: str) -> Option<i64> needs { std.sys.Fs } {
+    let stat = std.sys.Fs.stat(gambit.paths.join(folder, REQUESTS)) ?? return .None
+    if stat.len == 0 { .None } else { .Some(stat.modified.ns) }
+}
+
+fn good_lines(path: str, mut damaged: u64) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<str> = []
+    if !std.sys.Fs.exists(path)? {
+        return out
+    }
+    let bytes = std.bytes.Bytes.new()
+    std.sys.Fs.read_into(path, mut bytes)?
+    for line in std.text.from_utf8_lossy(bytes.view_of()).split("\n") {
+        if line.trim().is_empty() {
+            continue
+        }
+        if (try std.json.Value.parse(line)) is .Ok(value) && value.is_object() {
+            out.push(line.clone())
+        } else {
+            damaged += 1
+        }
+    }
+    out
+}
+
+pub fn read(folder: str) -> Recorded needs { std.sys.Fs } fails { std.sys.IoError } {
+    let damaged: u64 = 0
+    let requests = good_lines(gambit.paths.join(folder, REQUESTS), mut damaged)?
+    let parts = good_lines(gambit.paths.join(folder, PARTS), mut damaged)?
+    Recorded { requests, parts, damaged }
+}
+
+/// JSON that can stand in an element of a page. A `<` is always inside of a text there, and without one
+/// nothing can end the element or begin another.
+fn in_page(json: str) -> str { json.replace("<", "\\u003c") }
+
+/// How many bytes a text takes in a page: each `<` takes six there.
+fn page_len(text: str) -> u64 {
+    let count: u64 = 0
+    for i in 0..text.len() {
+        if text.byte(i) == '<' {
+            count += 1
+        }
+    }
+    text.len() + count * 5
+}
+
+/// Most of what a page holds. A browser takes more, but not gladly.
+pub const PAGE_LIMIT: u64 = 20_000_000
+/// What stays of a long text, at least and at most.
+const LEAST_TEXT: u64 = 300
+const MOST_TEXT: u64 = 1_000_000
+/// Stands where a text was cut, with how many bytes are gone. The page counts them all the same.
+const CUT: str = "\u{1}cut:"
+
+/// What was cut so far.
+struct Gone {
+    bytes: u64 = 0,
+    /// The texts, by their hashes.
+    texts: Set<str> = Set.new(),
+    /// Count a text only when it was not cut before: an answer is in the next request, too.
+    only_new: bool = false,
+}
+
+/// How long the texts are that could be cut, and how many bytes each takes in its line: what is escaped takes
+/// more, in a part twice.
+fn long_texts(value: std.json.Value, is_part: bool, mut out: Vec<(u64, u64)>) {
+    match value {
+        .Str { value: text } => if text.len() > LEAST_TEXT + 100 {
+            let coded = std.json.encode(text)
+            out.push((text.len(), page_len(if is_part { std.json.encode(coded) } else { coded })))
+        },
+        .List { .. } => for i in 0..value.len() {
+            if value.at_view(i) is .Some(one) {
+                long_texts(one.to_owned(), is_part, mut out)
+            }
+        },
+        .Object { values, .. } => for i in 0..values.len() {
+            long_texts(values.get(i), is_part, mut out)
+        },
+        _ => (),
+    }
+}
+
+/// Cuts long texts anywhere in a value.
+fn cut_texts(value: std.json.Value, most: u64, mut gone: Gone) -> std.json.Value {
+    match value {
+        .Str { value: text } => {
+            if text.len() <= most + 100 {
+                return value.clone()
+            }
+            let end = text.floor_char_boundary(most)
+            if gone.texts.insert(hash_of(text)) || !gone.only_new {
+                gone.bytes += text.len() - end
+            }
+            .Str("${text[0..end]}${CUT}${text.len() - end}")
+        }
+        .List { .. } => {
+            let parts: Vec<str> = []
+            for i in 0..value.len() {
+                if value.at_view(i) is .Some(one) {
+                    parts.push(cut_texts(one.to_owned(), most, mut gone).encode())
+                }
+            }
+            std.json.Value.parse("[${std.text.join(parts, ",")}]") ?? .Null
+        }
+        .Object { keys, values } => {
+            let out = std.json.object()
+            for i in 0..keys.len() {
+                out.push(keys.get(i), cut_texts(values.get(i).clone(), most, mut gone))
+            }
+            out.finish()
+        }
+        _ => value.clone(),
+    }
+}
+
+fn cut_part(line: str, most: u64, mut gone: Gone) -> str {
+    let value = std.json.Value.parse(line) ?? return line.clone()
+    let (hash, text) = match (value.get_view("part"), value.get_view("text")) {
+        (.Some(a), .Some(b)) => (a.as_str() ?? "", b.as_str() ?? ""),
+        _ => return line.clone(),
+    }
+    let inner = std.json.Value.parse(text) ?? return line.clone()
+    part_line(hash, cut_texts(inner, most, mut gone).encode()).trim_end().clone()
+}
+
+/// A line with texts that could be cut.
+struct Sized {
+    len: u64,
+    texts: Vec<(u64, u64)>,
+}
+
+fn sized(line: str, is_part: bool) -> Sized {
+    let out = Sized { len: page_len(line), texts: [] }
+    if line.len() <= LEAST_TEXT + 100 {
+        return out
+    }
+    let value = std.json.Value.parse(line) ?? return out
+    if is_part && value.get_view("text") is .Some(text) {
+        // The part is JSON in a text.
+        value = std.json.Value.parse(text.as_str() ?? "") ?? return out
+    }
+    long_texts(value, is_part, mut out.texts)
+    out
+}
+
+/// About how long a line gets when no text is longer than `most`.
+fn Sized.cut_to(line: Sized, most: u64) -> u64 {
+    let less: u64 = 0
+    for (long, coded) in line.texts {
+        less += if long > most + 100 { coded * (long - most) / long } else { 0 }
+    }
+    line.len - std.num.min(less, line.len)
+}
+
+fn total_of(lines: Vec<str>) -> u64 {
+    let sum: u64 = 0
+    for line in lines {
+        sum += page_len(line)
+    }
+    sum
+}
+
+/// How many bytes of a page it takes.
+pub fn Recorded.size(recorded: Recorded) -> u64 { total_of(recorded.parts) + total_of(recorded.requests) }
+
+/// A recording that fits into a page: of the longest texts only the beginning stays. Answers with how many
+/// bytes were left out. With very many requests it can still be too large, as `size` says.
+pub fn Recorded.fitted(recorded: Recorded, limit: u64) -> (Recorded, u64) {
+    let (fitting, gone, _) = recorded.fit(limit)
+    (fitting, gone)
+}
+
+/// The same, with how often it was cut.
+fn Recorded.fit(recorded: Recorded, limit: u64) -> (Recorded, u64, u64) {
+    if recorded.size() <= limit {
+        return (recorded.clone(), 0, 0)
+    }
+    let sizes: Vec<Sized> = recorded.parts.map { line => sized(line, true) }
+    sizes.append_move(recorded.requests.map { line => sized(line, false) })
+    // What has to be escaped is not spread evenly, so the first try can be a little too long.
+    let wanted = limit
+    let (top, tries): (u64, u64) = (MOST_TEXT, 0)
+    loop {
+        let (most, over) = (LEAST_TEXT, top)
+        while over - most > 100 {
+            let middle = (most + over) / 2
+            let sum: u64 = 0
+            for line in sizes {
+                sum += line.cut_to(middle)
+            }
+            if sum <= wanted {
+                most = middle
+            } else {
+                over = middle
+            }
+        }
+        let (cut, gone) = recorded.cut_to(most)
+        let size = cut.size()
+        if size <= limit || most == LEAST_TEXT {
+            return (cut, gone, tries + 1)
+        }
+        wanted -= std.num.min(wanted, (size - limit) * 2)
+        // Each try cuts more than the one before. Every one takes as long as the first, so there are only a few.
+        tries += 1
+        top = if tries < 3 { most } else { std.num.max(most / 2, LEAST_TEXT) }
+        if top <= LEAST_TEXT + 100 {
+            // The last try: shorter than this no text gets, whether it fits or not.
+            top = LEAST_TEXT
+        }
+    }
+}
+
+/// A recording without what is behind the first `most` bytes of each text, and how many bytes that is.
+fn Recorded.cut_to(recorded: Recorded, most: u64) -> (Recorded, u64) {
+    let gone = Gone {}
+    let parts: Vec<str> = []
+    for line in recorded.parts {
+        parts.push(if line.len() > most + 100 { cut_part(line, most, mut gone) } else { line.clone() })
+    }
+    gone.only_new = true
+    let requests: Vec<str> = []
+    for line in recorded.requests {
+        let value: Option<std.json.Value> = if line.len() > most + 100 { try { .Some(std.json.Value.parse(line)?) } catch { std.json.Bad { .. } => .None } } else { .None }
+        requests.push(if value is .Some(found) { cut_texts(found, most, mut gone).encode() } else { line.clone() })
+    }
+    (Recorded { requests, parts, damaged: recorded.damaged }, gone.bytes)
+}
+
+fn policy_hash(text: str) -> str { "'sha256-${std.enc.base64_str(std.crypto.sha256(std.bytes.of_str(text)), .Standard)}'" }
+
+/// The numbers of one request.
+@derive(std.Eq, std.Show)
+pub struct Counted {
+    /// Milliseconds since 1970.
+    pub at: i64,
+    pub purpose: str,
+    pub model: str,
+    pub input: u64,
+    pub cached: u64,
+    pub output: u64,
+    /// US dollars.
+    pub cost: f64,
+    /// False when nobody knows what it cost.
+    pub has_price: bool = true,
+}
+
+/// One conversation in a page over many.
+@derive(std.Eq, std.Show)
+pub struct Overview {
+    pub id: str,
+    pub title: str,
+    pub project: str,
+    pub is_recorded: bool = false,
+    pub requests: Vec<Counted> = [],
+}
+
+pub fn page(about: About, recorded: Recorded) -> str {
+    let data = std.bytes.Bytes.new()
+    data.push_str("{\"about\":${in_page(std.json.encode(about))},\"damaged\":${recorded.damaged},\"requests\":[\n")
+    push_lines(mut data, recorded.requests)
+    data.push_str("],\"parts\":[\n")
+    push_lines(mut data, recorded.parts)
+    data.push_str("]}")
+    page_with(data.into_str_lossy())
+}
+
+/// The page over many conversations, with numbers only.
+pub fn overview_page(about: About, all: Vec<Overview>, hidden: Hidden) -> str {
+    // Each name once: there are many requests, and few purposes and models.
+    let names: Vec<str> = []
+    let lines: Vec<str> = []
+    for one in all {
+        let rows: Vec<str> = []
+        for each in one.requests {
+            let places: Vec<u64> = [each.purpose.clone(), each.model.clone()].map { name => names.find_index({ known => known == name }) ?? { names.push(name.clone()); names.len() - 1 } }
+            rows.push("[${each.at},${places[0]},${places[1]},${each.input},${each.cached},${each.output},${if each.has_price { std.json.Value.from_f64(each.cost).encode() } else { "null" }}]")
+        }
+        lines.push("{\"id\":${std.json.encode(one.id)},\"title\":${std.json.encode(hidden.clean(one.title))},\"project\":${std.json.encode(one.project)},\"isRecorded\":${one.is_recorded},\"requests\":[${std.text.join(rows, ",")}]}")
+    }
+    let data = std.bytes.Bytes.new()
+    data.push_str("{\"about\":${in_page(std.json.encode(about))},\"names\":${in_page(std.json.encode(names))},\"overview\":[\n")
+    push_lines(mut data, lines)
+    data.push_str("]}")
+    page_with(data.into_str_lossy())
+}
+
+/// `data` is JSON that went through `in_page`.
+fn page_with(data: str) -> str {
+    let (style, script) = (asset("page.css"), asset("page.js"))
+    let out = std.bytes.Bytes.new()
+    out.push_str(PAGE_START)
+    out.push_str("<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n")
+    out.push_str("<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; script-src ${policy_hash(script)}; style-src ${policy_hash(style)}; base-uri 'none'; form-action 'none'\">\n")
+    out.push_str("<meta name=\"referrer\" content=\"no-referrer\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>Gambit trace</title>\n<style>")
+    out.push_str(style)
+    out.push_str("</style>\n</head>\n<body>\n<noscript>This page needs JavaScript. It loads nothing and sends nothing.</noscript>\n")
+    out.push_str("<script type=\"application/json\" id=\"recorded\">")
+    out.push_str(data)
+    out.push_str("</script>\n<script>")
+    out.push_str(script)
+    out.push_str("</script>\n</body>\n</html>\n")
+    out.into_str_lossy()
+}
+
+fn push_lines(mut out: std.bytes.Bytes, lines: Vec<str>) {
+    for i in 0..lines.len() {
+        if i > 0 {
+            out.push_str(",\n")
+        }
+        out.push_str(in_page(lines[i]))
+    }
+}

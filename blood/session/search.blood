@@ -1,0 +1,387 @@
+/// Looks for words in what was said in saved conversations. Without an index: reading all of them again
+/// takes less than half a second for 1.7 GB, and nothing can be out of date or stay behind.
+///
+/// Only what people and agents said counts. What tools gave back, thinking, hidden text and attached files
+/// do not: most of it is not what anyone remembers, and it is where keys are.
+namespace gambit.session
+
+/// What whoever searches must not see, such as keys. Many tasks ask it at the same time.
+pub shareable service Hiding {
+    /// The text without that. Every text goes through here once, before it is matched, cut or shown: so
+    /// nobody finds out a key piece by piece, or gets to see half of one.
+    fn hide(move text: str) -> str;
+}
+
+/// Without the keys that are known. Whoever searches has looked for new ones.
+pub layer Hiding.Keys(vault: gambit.secrets.Vault): Hiding {
+    fn hide(move text: str) -> str { vault.hide_latest(text) }
+}
+
+/// Everything as it is.
+pub layer Hiding.Nothing: Hiding {
+    fn hide(move text: str) -> str { text }
+}
+
+/// Who said something that was found.
+@derive(std.Eq, std.Show, Copy)
+pub enum Speaker {
+    User,
+    Gambit,
+    /// An agent, in its report.
+    Agent,
+    /// Nobody: it is the title.
+    Title,
+}
+
+/// A place where the words were found.
+@derive(std.Eq, std.Show)
+pub struct Passage {
+    /// Id of the record. Empty for a title.
+    pub record: str,
+    pub by: Speaker,
+    /// When it was said, as RFC 3339.
+    pub time: str,
+    /// The sentence around one of the words, in one line and safe to show in a terminal.
+    pub text: str,
+    /// Where that word begins in `text`.
+    pub at: u64,
+}
+
+@derive(std.Eq, std.Show)
+pub struct Found {
+    pub summary: Summary,
+    /// Latest first, `MAX_PASSAGES` at most. The title comes last.
+    pub passages: Vec<Passage>,
+}
+
+/// Passages that are kept of one conversation.
+pub const MAX_PASSAGES: u64 = 3
+
+/// Most bytes of a passage before the word and after it.
+const BEFORE: u64 = 120
+const AFTER: u64 = 240
+
+/// Longest record that is read. Pictures are saved in theirs.
+const MAX_LINE: u64 = 1_000_000_000
+
+/// A conversation with all that was found in it, before forks are compared with what they came from.
+struct Seen {
+    found: Found,
+    /// Ids of all records that have the words, not only of those that are kept.
+    records: Vec<str>,
+}
+
+/// What Claude Code writes around what is not from the user, in messages of theirs: commands of the shell and
+/// what they printed, news of background work, and notes for the model.
+const FOREIGN_TAGS: [str; 9] = [
+    "<bash-input>", "<bash-stdout>", "<bash-stderr>", "<bash-exit-code>", "<local-command-stdout>", "<local-command-stderr>",
+    "<local-command-caveat>", "<task-notification>", "<system-reminder>",
+]
+
+/// What may be found of something the user sent. Of an imported message with something foreign in it nothing
+/// is: where that ends is not worth guessing.
+fn typed_part(text: str, is_imported: bool) -> str {
+    if is_imported {
+        for tag in FOREIGN_TAGS {
+            if text.contains(tag) {
+                return ""
+            }
+        }
+    }
+    // What is attached to a message comes after it.
+    gambit.mentions.typed_text(text)
+}
+
+/// What may be found of something Gambit said.
+fn answer_part(text: str) -> str {
+    // Until July 2026 thinking was saved in front of an answer, or without one, with nothing to tell where it
+    // ends. The model and the screen get all of it. Here such an answer is missed rather than thinking shown.
+    if text.starts_with("Reasoning:\n") { "" } else { text.clone() }
+}
+
+/// What may be found of a report.
+fn report_part(text: str) -> str {
+    // The result of a command is its output. A workflow or a loop can also hand on what a tool gave back.
+    if text.starts_with("Background ") && !text.starts_with("Background agent \"") && !text.starts_with("Background review \"") {
+        return ""
+    }
+    // Other work that goes on is named at the end, a command by all of its text.
+    let end = text.find("\n\nStill working: \"") ?? text.len()
+    text[0..end].clone()
+}
+
+fn has_context(record: Record) -> bool { if record.metadata is .Some(data) { data.turnContext.is_some() } else { false } }
+
+/// Who said this record, when it is something a search may find.
+fn speaker_of(record: Record, before: Option<view Record>) -> Option<Speaker> {
+    if (record.hidden ?? false) || is_local(record) || record.content.trim().is_empty() {
+        return .None
+    }
+    match record.role {
+        "user" => .Some(.User),
+        "assistant" => {
+            // What a command of the user printed is saved as if Gambit had said it. A prompt that only begins
+            // like a command has been saved with what the model was told beside it.
+            let is_output = if before is .Some(asked) { asked.role == "user" && !has_context(asked) && asked.content.starts_with("!") } else { false }
+            if is_output { .None } else { .Some(.Gambit) }
+        }
+        "system" => {
+            let is_report = if record.metadata is .Some(data) { data.runtimeNotice ?? false } else { false }
+            if is_report { .Some(.Agent) } else { .None }
+        }
+        _ => .None,
+    }
+}
+
+/// Where each word is first found in `text`, or nothing unless all are there.
+fn places_in(text: str, words: [str]) -> Option<Vec<u64>> {
+    let out: Vec<u64> = []
+    for word in words {
+        out.push(fuzzy.exact_at(word, text, .Insensitive)?)
+    }
+    if out.is_empty() { .None } else { .Some(out) }
+}
+
+/// The place to show: the one with the most other words close to it, or else that of the longest word, which
+/// is rarely one like "the".
+fn best_of(places: Vec<u64>, words: [str]) -> u64 {
+    let best: (u64, u64, u64) = (0, 0, places[0])
+    for i in 0..places.len() {
+        let at = places[i]
+        let close = places.filter({ other => other + BEFORE >= at && other <= at + AFTER }).len()
+        if close > best.0 || close == best.0 && words[i].len() > best.1 {
+            best = (close, words[i].len(), at)
+        }
+    }
+    best.2
+}
+
+/// Whether all of `words` are in `text`, as a search looks for them.
+pub fn has_words(text: str, words: [str]) -> bool { places_in(text, words).is_some() }
+
+fn is_gap(c: u8) -> bool { c == ' ' || c == '\n' || c == '\t' || c == '\r' }
+
+/// Whether a sentence ends with the byte at `i`.
+fn ends_sentence(text: str, i: u64) -> bool {
+    let c = text.byte(i)
+    c == '\n' || (c == '.' || c == '!' || c == '?') && (i + 1 == text.len() || is_gap(text.byte(i + 1)))
+}
+
+/// The sentence around `at`, and where that is in it. A long one is cut, with `…` where something is missing.
+fn sentence_at(text: str, at: u64) -> (str, u64) {
+    let least = text.floor_char_boundary(if at > BEFORE { at - BEFORE } else { 0 })
+    let from = at
+    while from > least && !ends_sentence(text, from - 1) {
+        from -= 1
+    }
+    let cut_before = from == least && least > 0 && !ends_sentence(text, least - 1)
+    if cut_before {
+        // Not in the middle of a word, unless there is nothing but one.
+        let next = from
+        while next < at && !is_gap(text.byte(next)) {
+            next += 1
+        }
+        if next < at {
+            from = next
+        }
+    }
+    let most = text.floor_char_boundary(std.num.min(at + AFTER, text.len()))
+    let to = at
+    while to < most && !ends_sentence(text, to) {
+        to += 1
+    }
+    let is_cut = to == most && most < text.len()
+    if to < most && text.byte(to) != '\n' {
+        to += 1
+    }
+    // With a letter in place of the word, which keeps a gap before it.
+    let before = in_one_line("${text[from..at]}x")
+    before = before[0..before.len() - 1].clone()
+    if cut_before {
+        before = "…${before}"
+    }
+    let start = before.len()
+    before.push(in_one_line(text[at..to]))
+    if is_cut {
+        before.push("…")
+    }
+    (before, start)
+}
+
+fn passage_of(record: str, by: Speaker, time: str, text: str, places: Vec<u64>, words: [str]) -> Passage {
+    let (shown, at) = sentence_at(text, best_of(places, words))
+    Passage { record: record.clone(), by, time: time.clone(), text: shown, at }
+}
+
+/// What a search needs of a record. The rest is passed over: outputs and pictures are most of a transcript,
+/// and with a thread for each processor they would fill hundreds of megabytes.
+@derive(std.Json)
+struct Spoken {
+    kind: str = "message",
+    id: str = "",
+    role: str = "",
+    content: str = "",
+    timestamp: str = "",
+    hidden: Option<bool> = .None,
+    metadata: Option<SpokenData> = .None,
+}
+
+@derive(std.Json)
+struct SpokenData {
+    reasoningText: Option<str> = .None,
+    localOutput: Option<bool> = .None,
+    runtimeNotice: Option<bool> = .None,
+    turnContext: Option<str> = .None,
+}
+
+/// The same records as `read_records`, with no more than is in `Spoken`, and nothing of what tools did.
+fn read_spoken(path: str) -> Vec<Record> needs { std.sys.Fs } fails { std.sys.IoError, std.io.TooLong } {
+    let lines = std.io.FdLineReader.new(std.sys.Fs.open(path, .Read)?, path, std.io.Options.bounded(MAX_LINE))
+    defer std.io.FdLineReader.close_quiet(move lines)
+    let out: Vec<Record> = []
+    while lines.next_line_bytes()? is .Some(line) {
+        // Nobody waits for the rest of a long one either.
+        if std.tasks.scope_cancelled() {
+            break
+        }
+        let parsed: Option<Spoken> = try { .Some(std.json.decode_bytes<Spoken>(line)?) } catch { std.json.Bad { .. } => .None }
+        let Spoken { kind, id, role, content, timestamp, hidden, metadata } = parsed ?? continue
+        if kind == "turn" || role.is_empty() {
+            continue
+        }
+        let data: Option<Metadata> = if metadata is .Some(more) { .Some(Metadata { reasoningText: more.reasoningText.clone(), localOutput: more.localOutput, runtimeNotice: more.runtimeNotice, turnContext: more.turnContext.clone() }) } else { .None }
+        out.push(Record { kind, id, role, content, timestamp, hidden, metadata: data })
+    }
+    out
+}
+
+/// Looks through one conversation.
+fn look_in(place: str, id: str, project: str, unassigned: bool, words: [str]) -> Option<Seen> needs { std.sys.Fs, Hiding } {
+    let meta = meta_in(place, project, unassigned)?
+    let records = read_spoken(gambit.paths.join(place, "transcript.jsonl")) ?? []
+    for i in 0..records.len() {
+        if records[i].role != "tool" {
+            // Older versions saved thinking in front of an answer.
+            let text = if records[i].role == "assistant" { spoken_text(records[i]) } else { std.mem.take(mut records[i].content) }
+            records[i].content = Hiding.hide(move text)
+        }
+    }
+    let summary = Summary { parent: (meta.forkedFrom ?? "").clone(), imported: (meta.importedFrom ?? "").clone(), ..summarize(id, records)? }
+    let passages: Vec<Passage> = []
+    let found: Vec<str> = []
+    for back in 1..=records.len() {
+        let i = records.len() - back
+        let .Some(by) = speaker_of(records[i], if i > 0 { records.get_view(i - 1) } else { .None }) else { continue }
+        let text = match by {
+            .User => typed_part(records[i].content, !summary.imported.is_empty()),
+            .Gambit => answer_part(records[i].content),
+            _ => report_part(records[i].content),
+        }
+        let .Some(places) = places_in(text, words) else { continue }
+        found.push(records[i].id.clone())
+        if passages.len() < MAX_PASSAGES {
+            passages.push(passage_of(records[i].id, by, records[i].timestamp, text, places, words))
+        }
+    }
+    // It can be the beginning of such a message. One more than is kept: those before it may belong to the
+    // conversation this one was forked from.
+    if places_in(typed_part(summary.title, !summary.imported.is_empty()), words) is .Some(places) {
+        passages.push(passage_of("", .Title, summary.updated, summary.title, places, words))
+    }
+    if passages.is_empty() && found.is_empty() { .None } else { .Some(Seen { found: Found { summary, passages }, records: found }) }
+}
+
+/// The first conversation of a line of forks. One that is gone still stands for its forks.
+fn origin_of(id: str, parents: std.Map<str, str>) -> str {
+    let at = id.clone()
+    // A damaged file could lead in a circle.
+    for _ in 0..parents.len() {
+        let .Some(parent) = parents.lookup(at) else { break }
+        at = parent
+    }
+    at
+}
+
+/// How many forks lie between a conversation and the first of its line.
+fn depth_of(id: str, parents: std.Map<str, str>) -> u64 {
+    let at = id.clone()
+    let depth: u64 = 0
+    while depth < parents.len() && parents.lookup(at) is .Some(parent) {
+        at = parent
+        depth += 1
+    }
+    depth
+}
+
+/// A record, the same in all copies of it. Ids are unique, and then a fork that was deleted from the middle of
+/// a line changes nothing. Old records are numbered, in every conversation from 1 on: those only count
+/// within one line.
+fn key_of(origin: str, record: str) -> str { if is_id(record) { record.clone() } else { "${origin}/${record}" } }
+
+fn shortened(found: Found) -> Found {
+    let out = found.clone()
+    out.passages.truncate(MAX_PASSAGES)
+    out
+}
+
+/// A fork begins with a copy of all that was said before. That counts for the conversation it came from.
+fn once_each(move all: Vec<Seen>) -> Vec<Found> {
+    let parents = std.Map.new<str, str>()
+    for one in all {
+        if !one.found.summary.parent.is_empty() {
+            parents.insert(one.found.summary.id.clone(), one.found.summary.parent.clone())
+        }
+    }
+    if parents.is_empty() {
+        return all.map { one => shortened(one.found) }
+    }
+    let out: Vec<Found> = []
+    let order: Vec<(u64, u64)> = []
+    for i in 0..all.len() {
+        order.push((depth_of(all[i].found.summary.id, parents), i))
+    }
+    order.sort_by { a, b => a.0.cmp(b.0) }
+    let taken = std.Set.new<str>()
+    for (_, i) in order {
+        let origin = origin_of(all[i].found.summary.id, parents)
+        let found = all[i].found.clone()
+        found.passages.retain { one => one.record.is_empty() || !taken.contains(key_of(origin, one.record)) }
+        for record in all[i].records {
+            taken.insert(key_of(origin, record))
+        }
+        if !found.passages.is_empty() {
+            out.push(shortened(found))
+        }
+    }
+    out
+}
+
+/// The conversations in which one message, or the title, has all of `words`, the latest first. Capitals make
+/// no difference. It looks at the same conversations as `list`.
+///
+/// What comes back is not complete when the task that searches was cancelled.
+pub fn search(data_dir: str, root: str, unassigned: bool, words: [str]) -> Vec<Found> needs { std.sys.Fs, std.tasks.Tasks, Hiding } {
+    if words.len() == 0 {
+        return []
+    }
+    let project = gambit.paths.project_root(root)
+    let dir = conversations_dir(data_dir)
+    let ids: Vec<str> = []
+    for entry in std.sys.Fs.list(dir) ?? [] {
+        if entry.kind is .Dir {
+            ids.push(entry.name.clone())
+        }
+    }
+    let looked = std.tasks.par_map_dynamic<str, Option<Seen>>(ids, 1) { id =>
+        if std.tasks.scope_cancelled() { .None } else { look_in(gambit.paths.join(dir, id), id, project, unassigned, words) }
+    }
+    let all: Vec<Seen> = []
+    for one in looked {
+        if one is .Some(seen) {
+            all.push(seen.clone())
+        }
+    }
+    let out = once_each(move all)
+    out.sort_by { a, b => b.summary.updated.cmp(a.summary.updated) }
+    out
+}

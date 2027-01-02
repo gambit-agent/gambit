@@ -15,7 +15,7 @@ fn write_down(board: Board, id: str, home: str, event: Event) needs { Archive } 
     if home.is_empty() {
         return
     }
-    let problem = Archive.note(home, event)
+    let problem = Archive.note(home, event, board.vault())
     if problem is .Some(text) {
         tell_news(board, id, Event.Warning { text: text.clone() })
     }
@@ -119,7 +119,7 @@ fn run_agent(board: Board, number: u64, task: Task, move work: AgentWork, home: 
     work.config.git.variables = std.mem.take(mut commons.variables)
     work.config.hooks.put_env(std.mem.take(mut commons.env))
     if work.asleep {
-        work.history = Archive.recall(home.folder)
+        work.history = Archive.recall(home.folder, work.config.workspace.vault)
         // It was closed before it had begun.
         if work.history.is_empty() && work.first != prompt {
             prompt = "${work.first}\n\n${prompt}"
@@ -183,7 +183,7 @@ fn run_agent(board: Board, number: u64, task: Task, move work: AgentWork, home: 
                 prompt = "${prompt}\n\n${gambit.hooks.context_text(started.context)}"
             }
         }
-        if !home.folder.is_empty() && Archive.told(home.folder, prompt) is .Some(problem) {
+        if !home.folder.is_empty() && Archive.told(home.folder, prompt, cfg.workspace.vault) is .Some(problem) {
             tell_news(board, task.id, Event.Warning { text: problem.clone() })
         }
         if refused is .Some(why) { not_run("A hook of the user kept this agent from starting: ${why}") } else { run_prompt(cfg, .Some(board), std.mem.take(mut work.history), prompt) }
@@ -254,7 +254,7 @@ fn Board.take_handed(board: Board, number: u64) -> Vec<u64> {
 }
 
 /// Does a job, and notes that it can be cleared away.
-fn run_job(board: Board, number: u64, id: u64) needs {
+fn run_job(board: Board, number: u64, id: u64, traces: std.sync.Mutex<gambit.trace.Ledger>) needs {
     crypto.Crypto,
     http.Client,
     Archive,
@@ -273,7 +273,7 @@ fn run_job(board: Board, number: u64, id: u64) needs {
     let next = number
     loop {
         board.state.with { mut state => state.helpers.push(next) }
-        run_work(board, next)
+        run_work(board, next, traces)
         // The end of an agent calls the next one of its batch. This thread is awake and has nothing
         // to do, so it runs that one itself: handing it to the dispatcher would wake two threads.
         let called = board.take_handed(next)
@@ -296,7 +296,7 @@ fn run_job(board: Board, number: u64, id: u64) needs {
     board.state.with { mut state => state.ended.push(id) }
 }
 
-fn run_work(board: Board, number: u64) needs {
+fn run_work(board: Board, number: u64, traces: std.sync.Mutex<gambit.trace.Ledger>) needs {
     crypto.Crypto,
     http.Client,
     Archive,
@@ -314,10 +314,10 @@ fn run_work(board: Board, number: u64) needs {
 } {
     match board.what_is(number, std.sys.Clock.wall().ns) {
         .Wire => {
-            let _ = board.send_request(number, number)
+            let _ = board.send_request(number, number, traces)
             // It stays for the requests that come next, so that nobody has to start a task for each.
             while board.next_request(number) is .Some(wire) {
-                let _ = board.send_request(wire, number)
+                let _ = board.send_request(wire, number, traces)
             }
             return
         }
@@ -497,8 +497,11 @@ fn carry_out(board: Board, number: u64) needs {
             }
             log.settle(folder, path)
             let notice = Capture.finish(move log, path)
+            // It can have brought new files with keys, and what it printed is cut from here on.
+            workspace.vault.search(true)
             match outcome {
-                .Ok((text, code)) => {
+                .Ok((printed, code)) => {
+                    let text = workspace.vault.hide(printed.clone())
                     let error = if code == 0 { "" } else { "it exited with code ${code}" }
                     let result = if notice.is_empty() { text } else { preview_command(text, notice) }
                     board.finish(number, if code == 0 { .Completed } else { .Failed }, result, error, std.sys.Clock.now())
@@ -573,6 +576,7 @@ pub fn dispatch(
     std.os.Libc,
     std.sys.ProcSys,
 } {
+    let traces = std.sync.Mutex.new(gambit.trace.Ledger.new("${std.sys.Clock.wall().ns} ${std.perf.now_ns()}"))
     scope {
         // An agent takes a thread for itself, one for its request and one for a command. Were they all
         // taken by agents, no request could be sent, and everyone would wait for ever.
@@ -591,7 +595,7 @@ pub fn dispatch(
             let board = Board { state, queue, changed, trees, tally, news, asks, outer }
             jobs += 1
             match board.take_place(number) {
-                .Begin(begun) => running.push_linear(Job { id: jobs, number: begun, task: fork { run_job(Board { state, queue, changed, trees, tally, news, asks, outer }, begun, jobs) } }),
+                .Begin(begun) => running.push_linear(Job { id: jobs, number: begun, task: fork { run_job(Board { state, queue, changed, trees, tally, news, asks, outer }, begun, jobs, traces) } }),
                 .Write => running.push_linear(Job { id: 0, number: 0, task: fork { write_waiting(Board { state, queue, changed, trees, tally, news, asks, outer }) } }),
                 .Wait => (),
             }
@@ -620,4 +624,5 @@ pub fn dispatch(
             std.tasks.Task.cancel(move task)
         })
     }
+    let _ = std.sync.Mutex.into_inner(move traces)
 }

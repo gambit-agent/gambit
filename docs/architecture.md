@@ -10,7 +10,7 @@ How Gambit is put together. Guides for parts of it: [`acp.md`](acp.md), [`hooks.
 flowchart TD
   APP["gambit.app<br/>reads the arguments"]
   TUI["gambit.tui<br/>terminal UI"]
-  CLI["gambit.cli<br/>gambit -p"]
+  CLI["gambit.cli<br/>gambit -p, gambit trace"]
   ACP["gambit.acp<br/>gambit acp"]
   UPD["gambit.update<br/>install, update"]
   LAUNCH["gambit.launch<br/>startup, commands, start of a turn"]
@@ -18,7 +18,9 @@ flowchart TD
   TOOLS["gambit.tools, web, mcp, script"]
   GUARD["gambit.permissions, hooks"]
   MODELS["gambit.providers, accounts"]
-  SAVED["gambit.session, usage, changes, memory"]
+  KEYS["gambit.secrets"]
+  PATHS["gambit.paths<br/>where a path leads"]
+  SAVED["gambit.session, usage, changes, memory, trace"]
 
   APP --> TUI
   APP --> CLI
@@ -33,6 +35,12 @@ flowchart TD
   AGENT --> GUARD
   AGENT --> MODELS
   LAUNCH --> SAVED
+  TOOLS --> KEYS
+  MODELS --> KEYS
+  SAVED --> KEYS
+  TOOLS --> PATHS
+  GUARD --> PATHS
+  KEYS --> PATHS
 ```
 
 The three front ends share everything below `gambit.launch`. Each implements the service `Frontend`
@@ -44,9 +52,11 @@ network.
 
 | Package | Job | Built on |
 |---|---|---|
-| `gambit.paths` | Path rules of the host, home, project root, which `bash` | `std.path` |
+| `gambit.host` | What the environment says: the home folder, and which `bash` | `gambit.paths` |
+| `gambit.paths` | Path rules of the host, project root. Reads no environment. `locate` gives each file its one name, or refuses it, before rules and tools look at it | `std.path` |
 | `gambit.files` | Text files people edit too, with a YAML header | `yaml` |
 | `gambit.config` | `.env`, environment and `~/.gambit` settings | `config` |
+| `gambit.secrets` | Which keys there are, a mark in the place of each in what the model and the disk get, and the key back in files | `regex`, `std.hot` |
 | `gambit.providers` | Models of all providers behind one request and one answer: chat completions, OpenAI's responses, Anthropic's messages, Ollama's chat, Bedrock's Converse | `http`, `crypto`, `s3.sigv4`, `schedule`, `std.Json` |
 | `gambit.accounts` | Keys and logins, ChatGPT sign-in, lists of models with windows and prices | `http` |
 | `gambit.tools` | What the model can do. One struct per tool gives parser and JSON Schema | `walk`, `regex`, `diff`, `std.JsonSchema` |
@@ -57,8 +67,8 @@ network.
 | `gambit.memory` | Saved memories, and how the model is told | |
 | `gambit.script` | Scripts of the model that call tools | `lua` |
 | `gambit.skills` | Installed and built-in skills and their instructions | `html` |
-| `gambit.pack` | Puts the built-in skills and the schemas of the tools into the source. Only for working on Gambit | |
-| `gambit.prompt` | System prompt: built-in text, workspace, project docs, environment. `fit` leaves out what is about tools someone does not have | |
+| `gambit.pack` | Puts the built-in skills, the page of `gambit trace` and the schemas of the tools into the source. Only for working on Gambit | |
+| `gambit.prompt` | System prompt: built-in text, workspace, project docs, environment. The built-in text is put together from what the run has (`lean.blood`), and in `gambit -p` without what needs someone at the screen | |
 | `gambit.mentions` | `@file` in a message: suggesting and attaching | `walk`, `fuzzy` |
 | `gambit.permissions` | Modes, rules, trust, reading shell commands | `walk` globs |
 | `gambit.guardian` | Auto-review: a model that judges a call before the user is asked | |
@@ -71,7 +81,7 @@ network.
 | `gambit.loops` | Prompts that come again: times as people write them, and what each step changes | |
 | `gambit.review` | What a review looks at, what its agents are told, what becomes of their findings, and what changed in a repository since the last turn | `gambit.pipes`, the `git` program, and `gh` for pull requests when it is there |
 | `gambit.agent` | The turn loop, behind the `Frontend` and `Model` services, and the board: agents and commands running beside it, each in a task of its own | `std.tasks`, `std.sync` |
-| `gambit.session` | Saved conversations | `std.Uuid` |
+| `gambit.session` | Saved conversations, and searching what was said in them | `std.Uuid`, `fuzzy` |
 | `gambit.bell` | Waking a task that waits, any number of times. `std.sync.WaitFlag` works only once | `std.sync` |
 | `gambit.acp` | `gambit acp`: conversations inside of editors | `jsonrpc` |
 | `gambit.image_ready` | An image in a form and size that models take | `image` |
@@ -80,11 +90,12 @@ network.
 | `gambit.commands` | Commands and templates people write as files, and filling them in | |
 | `gambit.changes` | What Gambit's tools changed in files: noted on disk, listed as diffs, undone and redone | `diff`, `std.compress` |
 | `gambit.usage` | What requests cost, by conversation and day, and the limit on it | |
+| `gambit.trace` | Requests to models as they were sent, when the user wants them recorded, and the page that shows them | |
 | `gambit.launch` | Startup, the start of a turn and commands shared by both front ends | |
 | `gambit.markdown` | Markdown and code as styled lines | `md`, `syntax`, `mermaid`, `ui.tokens` |
 | `gambit.app` | `gambit`, the one program: opens the UI, runs `-p`, or updates | |
 | `gambit.update` | `gambit update`, and the update offered in the terminal UI | `http`, `semver`, `cli` derive |
-| `gambit.cli` | `gambit -p` | `cli` derive |
+| `gambit.cli` | `gambit -p` and `gambit trace` | `cli` derive |
 | `gambit.tui` | Terminal UI | `tui`, `fuzzy`, `diff`, `git` |
 | `gambit.tune` | Has clang make the program small and still fast. Only for building Gambit | |
 
@@ -123,10 +134,18 @@ conversation, searches in many files, edits, scripts, images, many agents, a pro
    Hooks may hold it back. The model is told the time, the mode, what runs in the background and what
    changed in the repository since its last turn (`blood/launch/begin.blood`). That is saved with the
    message and not put into the system prompt, where it would cost the provider's cache.
+   For the same reason the system prompt and the list of tools are settled with the first request and
+   kept. A new server, skill, memory or goal is told at the end (`blood/agent/start.blood`).
+   What they have follows from the window of the model, and so does the length of results
+   (`blood/agent/compose.blood`). A server of the user's own is asked for its window before that. The start is
+   made anew when the window has become too small for it, or is no longer small.
 2. `gambit.agent.run_turn` asks the model, runs the tools it calls, and goes on until it answers
    without calling any, or 200 steps are over. Between two steps it reads new messages of the user and
    reports of agents, checks the spending limit, and summarizes older messages when the window is 85%
-   full (`gambit.compaction`).
+   full, or from `compactAt` on (`gambit.compaction`). While the provider still has the conversation in its
+   cache, the request for the summary begins like the last one, so that most of it is read from there.
+   When the model turns a request down as too long, it summarizes too and asks again
+   (`blood/agent/retreat.blood`).
    With `--max-minutes` the model is told a few times how much is left. On Linux the environment in the
    system prompt has the processors and the memory it may use, also in a container
    (`blood/prompt/capacity.blood`). That is read once and shared by agents.
@@ -136,7 +155,12 @@ conversation, searches in many files, edits, scripts, images, many agents, a pro
 
 There is one way from the model to a tool, also for scripts, workflows, `useTool` and agents:
 
-`PreToolUse` hooks and plugins, then `allowed-tools` and the limits of the agent, then permission rules (deny, ask,
+First the list of the run: an agent, `--agent` or `--allowed-tools` leaves it only some tools, and a call of any other
+is refused, whatever the model was offered (`blood/agent/given.blood`). No hook, rule or answer of the user lifts that.
+Then its path is written in full (`blood/tools/spelling.blood`), so that all who follow mean the same file.
+For a call that reads, it is also looked up where that file really is. What is allowed later is about this place, and the
+tool opens no other (`read_place` in `blood/tools/files.blood`).
+Then `PreToolUse` hooks and plugins, then `allowed-tools` and the limits of the agent, then permission rules (deny, ask,
 allow), then the permission mode. Where these leave the decision to the user, auto-review (`gambit.guardian`) may
 answer first when it is on, and otherwise the user is asked. Then the tool runs, commands in the sandbox
 (`gambit.sandbox`) when that is on. Then `PostToolUse` hooks and plugins, which can replace the result.
@@ -146,8 +170,11 @@ answer first when it is on, and otherwise the user is asked. Then the tool runs,
 - Edits of the same file wait for each other (`Drafts`), so agents that work side by side lose
   nothing. What was just written is remembered instead of read again.
 - What tools change is noted in `gambit.changes`, for the change viewer and for undo.
-- Tools of large MCP servers, and rarely used ones, are only named in a request. `findTools` and
-  `useTool` load and call them.
+- Tools of large MCP servers, and those that most tasks do not need, are only named in a request.
+  `findTools` and `useTool` load and call them. Gambit's own come in groups, each with its instructions
+  (`blood/agent/subsystems.blood`).
+- Keys are replaced by marks in every result before hooks, the model or the disk get it. The file tools put
+  them back, and a command or server never gets a mark (`gambit.secrets`).
 
 ## The board: agents and other work beside a conversation
 

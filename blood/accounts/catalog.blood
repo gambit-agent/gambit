@@ -15,6 +15,11 @@ struct SavedList {
     models: Vec<gambit.providers.ModelInfo> = [],
 }
 
+fn is_recent(list: SavedList) -> bool needs { std.sys.Clock } {
+    let now = wall_ms()
+    list.at <= now && now - list.at < LIST_LIFE_MS
+}
+
 fn Keys.list_file(keys: Keys, provider: gambit.providers.Provider) -> str {
     gambit.paths.join(gambit.paths.join(keys.data_dir, "cache"), "models-${gambit.providers.definition(provider).id}.json")
 }
@@ -37,6 +42,7 @@ fn Keys.save_list(keys: Keys, provider: gambit.providers.Provider, list: SavedLi
 fn Keys.drop_models(keys: Keys, provider: gambit.providers.Provider) needs { std.sys.Fs } {
     std.sys.Fs.remove(keys.list_file(provider)) ?? ()
     keys.forget_lists()
+    keys.forget_proven(provider)
 }
 
 /// What to offer before the provider has been asked: its list from last time, however old, or else
@@ -50,11 +56,20 @@ pub fn Keys.first_models(keys: Keys, provider: gambit.providers.Provider) -> Vec
 /// The window the user wants for all models of Ollama, or 0.
 fn Keys.wished_window(keys: Keys) -> u64 { std.num.parse_u64(keys.variable("GAMBIT_OLLAMA_CONTEXT_LENGTH") ?? "") ?? 0 }
 
+/// And for all models of LM Studio.
+fn Keys.studio_window(keys: Keys) -> u64 { std.num.parse_u64(keys.variable("GAMBIT_LMSTUDIO_CONTEXT_LENGTH") ?? "") ?? 0 }
+
 /// The list as it counts now. The saved one stays as the server told it, so it is right again once
 /// the wish is gone.
 fn Keys.as_wished(keys: Keys, provider: gambit.providers.Provider, move models: Vec<gambit.providers.ModelInfo>) -> Vec<gambit.providers.ModelInfo> {
-    let size = keys.wished_window()
-    if provider != gambit.providers.Provider.Ollama || size == 0 { models } else { models.map { model => gambit.providers.with_window(model, size) } }
+    let size = if provider == gambit.providers.Provider.Ollama { keys.wished_window() } else if provider == gambit.providers.Provider.LMStudio { keys.studio_window() } else { 0 }
+    if size == 0 {
+        models
+    } else if provider == gambit.providers.Provider.Ollama {
+        models.map { model => gambit.providers.with_window(model, size) }
+    } else {
+        models.map { model => gambit.providers.ModelInfo { context_length: size, ..model.clone() } }
+    }
 }
 
 /// The provider's models, fresh from there.
@@ -107,6 +122,7 @@ fn Keys.finish_fetch(keys: Keys, provider: gambit.providers.Provider, move model
             }
             let model = gambit.providers.model_name(models[i].id)
             let twin = twin_in(openrouter, model)
+            models[i].window_by_name = if twin is .Some(found) { found.context_length == 0 } else { true }
             models[i].context_length = if twin is .Some(found) && found.context_length > 0 { found.context_length } else { gambit.providers.usual_window(model) }
             if provider == gambit.providers.Provider.Bedrock && twin is .Some(found) {
                 models[i].prices = found.prices.clone()
@@ -128,14 +144,13 @@ fn Keys.known_models(keys: Keys, provider: gambit.providers.Provider) -> Vec<gam
     std.sys.Fs,
 } {
     let saved = keys.saved_list(provider)
-    let now = wall_ms()
-    if saved.at <= now && now - saved.at < LIST_LIFE_MS {
+    if is_recent(saved) {
         return saved.models.clone()
     }
     match try keys.fetch_models_plain(provider) {
         .Ok(models) => models,
         .Err(_) => {
-            keys.save_list(provider, SavedList { at: now + RETRY_AFTER_MS - LIST_LIFE_MS, models: saved.models.clone() })
+            keys.save_list(provider, SavedList { at: wall_ms() + RETRY_AFTER_MS - LIST_LIFE_MS, models: saved.models.clone() })
             saved.models.clone()
         }
     }
@@ -210,7 +225,65 @@ fn Keys.usual_window(keys: Keys, model: gambit.providers.ModelName) -> u64 needs
     gambit.providers.usual_window(model)
 }
 
-/// Tokens a model takes in, or 0 when that cannot be found out.
+/// The same going by the list from last time alone, so that nothing is asked. 0 when it does not say.
+pub fn Keys.saved_window(keys: Keys, id: str) -> u64 needs { std.sys.Fs } {
+    if keys.data_dir.is_empty() {
+        return 0
+    }
+    if find_model(keys.saved_list(gambit.providers.model_name(id).provider).models, id) is .Some(found) { found.context_length } else { 0 }
+}
+
+/// What `config.json` says about the window of a model, or 0.
+fn Keys.set_window(keys: Keys, id: str) -> u64 needs { std.sys.Fs } {
+    if keys.data_dir.is_empty() { 0 } else { (gambit.config.compact_rules(keys.data_dir) ?? gambit.config.CompactRules {}).window(id) }
+}
+
+/// Whether the window of a model only goes by its name, because no list says it.
+pub fn Keys.is_window_by_name(keys: Keys, id: str) -> bool needs { std.sys.Fs } {
+    let model = gambit.providers.model_name(id)
+    if find_model(keys.saved_list(model.provider).models, id) is .Some(found) && found.context_length > 0 {
+        return found.window_by_name
+    }
+    let has_twin = if twin_in(keys.saved_list(.OpenRouter).models, model) is .Some(twin) { twin.context_length > 0 } else { false }
+    !has_twin && gambit.providers.usual_window(model) > 0
+}
+
+/// What a request goes by when no list that is at hand says the window of a model: a variable, what OpenRouter says
+/// about the same model, or the name. 0 when none of them says it. Asks nobody.
+pub fn Keys.window_without_list(keys: Keys, id: str) -> u64 needs { std.sys.Fs } {
+    let model = gambit.providers.model_name(id)
+    let wished = if model.provider == gambit.providers.Provider.LMStudio { keys.studio_window() } else if model.provider == gambit.providers.Provider.Ollama { keys.wished_window() } else { 0 }
+    if wished > 0 {
+        return wished
+    }
+    if twin_in(keys.saved_list(.OpenRouter).models, model) is .Some(twin) && twin.context_length > 0 {
+        return twin.context_length
+    }
+    gambit.providers.usual_window(model)
+}
+
+/// Those of `ids` that their provider's list, as it was saved last, does not name. Without a list nobody knows.
+pub fn Keys.unlisted(keys: Keys, ids: Vec<str>) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for id in ids {
+        let models = keys.saved_list(gambit.providers.model_name(id).provider).models
+        if !models.is_empty() && gambit.providers.find_listed(models, id).is_none() {
+            out.push(id.clone())
+        }
+    }
+    out
+}
+
+/// The variable that a window of `size` comes from, if one is set for it.
+pub fn Keys.window_variable(keys: Keys, id: str, size: u64) -> Option<str> {
+    match gambit.providers.model_name(id).provider {
+        .Ollama => if keys.wished_window() > 0 { .Some("GAMBIT_OLLAMA_CONTEXT_LENGTH") } else { .None },
+        .LMStudio => if size > 0 && keys.studio_window() == size { .Some("GAMBIT_LMSTUDIO_CONTEXT_LENGTH") } else { .None },
+        _ => .None,
+    }
+}
+
+/// Tokens a model takes in, or 0 when that cannot be found out. What the user set comes first.
 pub fn Keys.window(keys: Keys, id: str) -> u64 needs {
     crypto.Crypto,
     http.Tls,
@@ -221,18 +294,22 @@ pub fn Keys.window(keys: Keys, id: str) -> u64 needs {
     std.sys.Fs,
 } {
     let model = gambit.providers.model_name(id)
+    let set = keys.set_window(id)
+    // What an Ollama server can take is asked below.
+    if set > 0 && model.provider != gambit.providers.Provider.Ollama {
+        return set
+    }
     let is_local = model.provider == gambit.providers.Provider.LMStudio
-    if is_local && keys.variable("GAMBIT_LMSTUDIO_CONTEXT_LENGTH") is .Some(text) {
-        let size = std.num.parse_u64(text) ?? 0
-        if size > 0 {
-            return size
-        }
+    if is_local && keys.studio_window() > 0 {
+        return keys.studio_window()
     }
     // An Ollama server is asked only about the one model in use.
     if model.provider == gambit.providers.Provider.Ollama {
-        let wished = keys.wished_window()
+        let wished = if set > 0 { set } else { keys.wished_window() }
+        // One that did not answer a moment ago is not waited for again.
+        let is_silent = if keys.served_lately(id) is .Some(known) { !known.has_answered } else { false }
         match try keys.access(.Ollama) {
-            .Ok(access) => {
+            .Ok(access) => if !is_silent {
                 let size = gambit.providers.ollama_window(access, model.name, wished)
                 if size > 0 {
                     return size
@@ -244,12 +321,129 @@ pub fn Keys.window(keys: Keys, id: str) -> u64 needs {
         return if wished > 0 { wished } else { gambit.providers.OLLAMA_FALLBACK_CONTEXT }
     }
     // At home a model may have been loaded with another window since.
-    let own = if is_local { keys.fetch_models_plain(model.provider) ?? [] } else { keys.known_models(model.provider) }
+    // One that did not answer a moment ago is not waited for again.
+    let is_silent = if keys.served_lately(id) is .Some(known) { !known.has_answered } else { false }
+    let own = if is_silent { keys.saved_list(model.provider).models } else if is_local { keys.fetch_models_plain(model.provider) ?? [] } else { keys.known_models(model.provider) }
     if find_model(own, id) is .Some(found) && found.context_length > 0 {
         return found.context_length
     }
     keys.usual_window(model)
 }
+
+/// An answer is good for this long. A server can be started anew with another window.
+const SERVED_LIFE_MS: u64 = 600_000
+/// The same for one that did not come: a server can still be loading its model.
+const SILENT_LIFE_MS: u64 = 60_000
+/// The longest wait for an answer when nothing is known.
+const SERVED_MS: u64 = 45_000
+
+/// The window a server of the user's own gives a model now, or 0 when it does not say. It is asked once for some time.
+/// When the list from last time has the model, the answer is waited for a second. Otherwise it is waited for as long as
+/// for any list, because the conversation begins with what fits. With `again` it is asked in any case.
+pub fn Keys.served_window(keys: Keys, id: str, again: bool = false) -> u64 needs {
+    crypto.Crypto,
+    http.Tls,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    http.HostLookup,
+    std.sys.Fs,
+} {
+    let model = gambit.providers.model_name(id)
+    if model.provider == gambit.providers.Provider.LMStudio && keys.studio_window() > 0 {
+        return keys.studio_window()
+    }
+    let set = if model.provider == gambit.providers.Provider.Ollama { keys.set_window(id) } else { 0 }
+    let wished = if set > 0 { set } else if model.provider == gambit.providers.Provider.Ollama { keys.wished_window() } else { 0 }
+    if !is_own_server(model.provider) {
+        return 0
+    }
+    // Before anything that was said, because it may have been another server.
+    let reached = try keys.access(model.provider)
+    if !again && keys.served_lately(id) is .Some(known) && known.wished == wished {
+        return known.size
+    }
+    let list = keys.saved_list(model.provider)
+    let is_ollama = model.provider == gambit.providers.Provider.Ollama
+    let is_known = is_recent(list) || (if find_model(list.models, id) is .Some(found) { found.context_length >= gambit.providers.LEAST_WINDOW } else { false })
+    let said: Option<u64> = match reached {
+        .Ok(access) => if is_known || model.provider != gambit.providers.Provider.Custom {
+            gambit.providers.served_window(model, access, wished, if is_known { gambit.providers.NEAR_MS } else { SERVED_MS })
+        } else if (try gambit.providers.list_models_plain(model.provider, access)) is .Ok(models) {
+            // The next run has it then, and need not wait.
+            list = SavedList { at: wall_ms(), models: models.clone() }
+            keys.save_list(model.provider, list)
+            let found = if find_model(models, id) is .Some(one) { one.context_length } else { 0 }
+            .Some(if found < gambit.providers.LEAST_WINDOW { 0 } else { found })
+        } else { .None },
+        .Err(_) => .None,
+    }
+    let size = said ?? 0
+    keys.keep_served(Served { id: id.clone(), wished, at: wall_ms(), size, has_answered: said.is_some() })
+    // The list is believed for a day, by whoever does not ask, and nobody has to wait for it once more.
+    if said.is_none() && !is_ollama && !is_recent(list) {
+        keys.save_list(model.provider, SavedList { at: wall_ms() + SILENT_LIFE_MS - LIST_LIFE_MS, models: list.models.clone() })
+    }
+    if size > 0 && !is_ollama && !list.models.any({ one => one.id == id && one.context_length == size }) {
+        if list.models.find_index({ one => one.id == id }) is .Some(at) {
+            list.models[at].context_length = size
+            list.models[at].window_by_name = false
+        } else {
+            list.models.push(gambit.providers.ModelInfo { id: id.clone(), name: model.name.clone(), context_length: size })
+        }
+        keys.save_list(model.provider, list)
+    }
+    size
+}
+
+/// What a server said about the window of a model.
+@derive(std.Eq, std.Show)
+struct Served {
+    id: str,
+    wished: u64,
+    at: u64,
+    size: u64,
+    has_answered: bool,
+}
+
+/// Whether what is behind a provider is a server of the user's own.
+pub fn is_own_server(provider: gambit.providers.Provider) -> bool { provider == gambit.providers.Provider.Custom || provider == gambit.providers.Provider.LMStudio || provider == gambit.providers.Provider.Ollama }
+
+/// What is known while it still holds.
+fn Keys.served_lately(keys: Keys, id: str) -> Option<Served> needs { std.sys.Clock } {
+    let .Some(known) = keys.served(id) else { return .None }
+    let now = wall_ms()
+    if known.at <= now && now - known.at < (if known.has_answered { SERVED_LIFE_MS } else { SILENT_LIFE_MS }) { .Some(known) } else { .None }
+}
+
+fn Keys.served(keys: Keys, id: str) -> Option<Served> {
+    if keys.cache == 0 {
+        return .None
+    }
+    let got: Option<Option<Served>> = std.hot.try_with_box_mut(keys.cache, { mut cache: SeenCache =>
+        for one in cache.served {
+            if one.id == id {
+                return .Some(one.clone())
+            }
+        }
+        .None
+    })
+    got ?? .None
+}
+
+fn Keys.keep_served(keys: Keys, said: Served) {
+    for _ in 0..(if keys.cache == 0 { 0 } else { TRIES }) {
+        if std.hot.try_with_box_mut(keys.cache, { mut cache: SeenCache =>
+            cache.served.retain { one => one.id != said.id }
+            cache.served.push(said.clone())
+        }) is .Some(_) {
+            return
+        }
+    }
+}
+
+/// What its server last said about the window of a model while the program ran, or 0. Asks nobody.
+pub fn Keys.last_served(keys: Keys, id: str) -> u64 { if keys.served(id) is .Some(known) { known.size } else { 0 } }
 
 /// When a list was last seen to be what it was.
 @derive(Copy, std.Eq, std.Show)
@@ -283,6 +477,12 @@ struct SeenCache {
     saved: Vec<SeenSaved> = [],
     /// Models that turned down images while the program ran, whatever a list says.
     refused: Vec<str> = [],
+    /// Models of which the user knows that nobody says their window.
+    assumed: Vec<str> = [],
+    /// How much models really took in; see `Keys.took`.
+    proven: Vec<Proven> = [],
+    /// What servers of the user's own said about their windows.
+    served: Vec<Served> = [],
 }
 
 /// Which file `config.json` was when it was read: its size, its times and its number on the disk.
@@ -334,8 +534,12 @@ fn Keys.remember_saved(keys: Keys, id: str, mark: FileMark, value: Credential) {
         return
     }
     let _ = std.hot.try_with_box_mut(keys.cache, { mut cache: SeenCache =>
-        // Of an older file nothing is kept.
-        cache.saved.retain { one => one.mark == mark && one.id != id }
+        // Another Gambit can have connected another server, of which nothing is known yet.
+        if cache.saved.any({ one => one.id == id && one.value.baseURL != value.baseURL }) {
+            cache.proven.retain { one => gambit.providers.definition(gambit.providers.model_name(one.id).provider).id != id }
+            cache.served.retain { one => gambit.providers.definition(gambit.providers.model_name(one.id).provider).id != id }
+        }
+        cache.saved.retain { one => one.id != id }
         cache.saved.push(SeenSaved { id: id.clone(), mark, value: value.clone() })
     })
 }
