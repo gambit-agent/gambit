@@ -13,6 +13,10 @@ const ASK_ABOVE: u64 = 16_000
 const FREE_PART: u64 = 8
 const RAPID_STEPS: u64 = 3
 const MAX_RAPID: u64 = 3
+/// Steps to wait after a summary that could not be had, while there is still much room. Near the end of
+/// the window it is tried again whenever the conversation has grown by this part of it.
+const RETRY_STEPS: u64 = 10
+const RETRY_PART: u64 = 20
 
 /// What was removed to make room.
 @derive(std.Eq, std.Show, Copy)
@@ -33,6 +37,11 @@ struct Room {
     last: Option<u64> = .None,
     rapid: u64 = 0,
     given_up: bool = false,
+    /// What the user wants to be summarized from is too little beside the instructions and tools, so that only
+    /// the window counts for the rest of the turn.
+    is_only_window: bool = false,
+    /// The step in which the conversation could not be summarized, and how long it was.
+    failed: Option<(u64, u64)> = .None,
     /// The user knows that a hook keeps the conversation from being shortened.
     is_held: bool = false,
     /// Whether the last compaction made room worth having.
@@ -76,15 +85,26 @@ pub fn Board.running_lines(board: Board, session: str) -> Vec<str> {
     board.tasks(session).filter({ task => !task.status.is_over() && task.background && task.started_by.is_empty() }).map { task => task.line(std.perf.now_ns()) }
 }
 
-/// The todo list as the last call set it.
+const TODOS: str = "Todo list, as last set with updateTodos:\n"
+
+/// The todo list as the last call set it, which can be in an earlier summary by now.
 fn todo_lines(messages: Vec<gambit.providers.Message>) -> str {
     let list: Vec<gambit.tools.Todo> = []
+    let is_set = false
     for message in messages {
         for call in message.tool_calls {
             if call.function.name == "updateTodos" && (try gambit.tools.parse_args<gambit.tools.TodosArgs>(call.function.arguments)) is .Ok(args) {
                 list = args.todos
+                is_set = true
             }
         }
+    }
+    if !is_set {
+        // Up to the empty line that ends it.
+        let state = gambit.compaction.last_state(messages)
+        let at = state.find(TODOS) ?? return ""
+        let rest = state[at + TODOS.len()..]
+        return rest[0..rest.find("\n\n") ?? rest.len()].trim().clone()
     }
     let lines: Vec<str> = list.map { todo =>
         let mark = match todo.status {
@@ -92,7 +112,7 @@ fn todo_lines(messages: Vec<gambit.providers.Message>) -> str {
             .in_progress => "[~]",
             .pending => "[ ]",
         }
-        "${mark} ${todo.content}"
+        "${mark} ${gambit.files.one_line(todo.content)}"
     }
     std.text.join(lines, "\n")
 }
@@ -108,7 +128,7 @@ fn session_state(cfg: AgentConfig, board: Option<Board>, messages: Vec<gambit.pr
     }
     let todos = todo_lines(messages)
     if !todos.is_empty() {
-        parts.push("Todo list, as last set with updateTodos:\n${todos}")
+        parts.push("${TODOS}${todos}")
     }
     let plan = gambit.tools.read_plan(cfg.workspace)
     if !plan.is_empty() {
@@ -177,7 +197,7 @@ fn summarize(
             trouble = note.trouble.clone()
             note.text.clone()
         }
-    })
+    }, window)
     usage = spent
     if held_back.is_some() {
         return Shortened { held_back }
@@ -256,28 +276,40 @@ fn Room.fit(
     if room.given_up || window == 0 {
         return messages
     }
-    let limit = compact_limit(window, cfg.compact_at)
-    if size < limit {
+    let most = compact_limit(window, 0)
+    let limit = if room.is_only_window { most } else { compact_limit(window, cfg.compact_at) }
+    if size < limit || room.waits(window, most, size, step) {
         return messages
     }
     let is_rapid = if room.last is .Some(last) { step - last <= RAPID_STEPS && !room.has_helped } else { false }
     room.rapid = if is_rapid { room.rapid + 1 } else { 0 }
     if room.rapid >= MAX_RAPID {
-        room.given_up = true
-        return messages
+        room.rapid = 0
+        if limit == most {
+            room.given_up = true
+            return messages
+        }
+        room.is_only_window = true
+        Frontend.show(Event.Warning { text: "Summaries from ${limit} tokens on (`compactAt`) make hardly any room, because instructions and tools alone take ${room.overhead}. Gambit waits until ${most} for the rest of this turn." })
+        if size < most {
+            return messages
+        }
+        limit = most
     }
     let left = std.num.max(limit / 4, limit - std.num.min(room.overhead, limit))
     // Where the provider counts more than the estimate, allow less.
     let allowed = if counted > estimated { left * estimated / counted } else { left }
     let done = summarize(cfg, board, room, window, messages, allowed, if room.is_crowded { .Crowded } else { .Full }, "", mut usage)
+    let is_close = size >= most
     if done.held_back is .Some(why) && !room.is_held {
         room.is_held = true
-        Frontend.show(Event.Warning { text: "The conversation is almost too long for the model, but a hook keeps it from being compacted: ${why}" })
+        Frontend.show(Event.Warning { text: if is_close { "The conversation is almost too long for the model, but a hook keeps it from being compacted: ${why}" } else { "A hook keeps the conversation from being compacted: ${why}" } })
     }
     if done.trouble is .Some(why) && room.trouble.is_none() && !room.is_crowded && size < window {
-        Frontend.show(Event.Warning { text: "The conversation is almost too long for the model and could not be summarized: ${why}\nGambit goes on while there is room, and tries again." })
+        Frontend.show(Event.Warning { text: "${if is_close { "The conversation is almost too long for the model and" } else { "Older messages" }} could not be summarized: ${why}\nGambit goes on while there is room, and tries again later." })
     }
     room.trouble = done.trouble.clone()
+    room.failed = if done.trouble.is_some() || done.held_back.is_some() { .Some((step, size)) } else { .None }
     match done.messages {
         .Some(shorter) => {
             room.last = .Some(step)
@@ -288,6 +320,16 @@ fn Room.fit(
         }
         .None => messages,
     }
+}
+
+/// Whether it is too soon to try again after a summary that could not be had. It costs a request or runs a
+/// hook each time. Without room in the window it is always tried.
+fn Room.waits(room: Room, window: u64, most: u64, size: u64, step: u64) -> bool {
+    let .Some((at, before)) = room.failed else { return false }
+    if size >= window || (size >= most && before < most) {
+        return false
+    }
+    if size >= most { size < before + window / RETRY_PART } else { step < at + RETRY_STEPS }
 }
 
 /// How a compaction the user asked for went.
