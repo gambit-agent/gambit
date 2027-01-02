@@ -69,3 +69,29 @@ test "what agents say and what is typed is kept without keys" {
         assert log.keep("use ${KEY}", vault) && log.earlier() == ["use ${MARK}"]
     }
 }
+
+/// A call as the model wrote it, and fields that nobody has thought of yet.
+priv fn newer_line() -> str {
+    "{\"kind\":\"message\",\"id\":\"1\",\"role\":\"tool\",\"content\":\"bash: done\",\"timestamp\":\"2027-01-01T00:00:00Z\",\"metadata\":{\"toolCallId\":\"c\",\"toolName\":\"bash\",\"toolArgs\":{\"command\":\"echo ${KEY}\",\"original\":\"${KEY}\"},\"toolResult\":\"ok\",\"toolMade\":{\"name\":\"bash\",\"arguments\":\"{ \\\"command\\\" : \\\"echo ${KEY} ab/\\\\\\\"cd\\\\\\\"/0123456789\\\" }\"},\"later\":[{\"deep\":[\"${KEY}\",1.50,true,null]},{\"${KEY}\":2}],\"original\":{\"model\":\"m\",\"items\":\"[1]\",\"calls\":1}},\"new\":\"${KEY}\"}"
+}
+
+test "a key is hidden in every field of a record, also in one that is added later" {
+    let vault = knowing()
+    let line = newer_line()
+    let clean = line_without_keys(vault, line)
+    assert !clean.contains("0123456789") && !vault.finds(clean)
+    // Everything else is as it was, and in its place.
+    let expected = line.replace(" ab/\\\\\\\"cd\\\\\\\"/0123456789", " [hidden: ODD_PASSWORD]").replace(KEY, MARK)
+    assert clean == expected
+    assert line_without_keys(vault, "{\"kind\":\"message\",\"content\":\"half ${KEY}") == "{\"kind\":\"message\",\"content\":\"half ${MARK}"
+    provide { Machine } {
+        std.sys.Fs.make_dir_all("/repo/.git")?
+        let session = start("/data", "/repo", vault)?
+        session.add_user("hi")?
+        std.sys.write_text(session.transcript_path(), "${std.sys.Fs.read_text(session.transcript_path())?}${line}\n")?
+        assert !std.json.encode(session.records()?).contains("0123456789") && session.records()?.len() == 2
+        // A copy keeps what only a newer version knows, without the key.
+        let (copy, _) = session.fork()?
+        assert std.sys.Fs.read_text(copy.transcript_path())?.contains(expected)
+    }
+}

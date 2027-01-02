@@ -109,35 +109,51 @@ pub struct Record {
     pub metadata: Option<Metadata> = .None,
 }
 
-/// A record with marks in the place of keys. Thinking that its provider has signed cannot be changed, so
-/// with a key in it that is left out: the words of it stay.
-fn without_keys(vault: gambit.secrets.Vault, record: Record) -> Record {
-    let clean = Record { content: vault.hide_latest(record.content.clone()), ..record.clone() }
-    if record.metadata is .Some(data) {
-        clean.metadata = .Some(Metadata {
-            toolArgs: value_without_keys(vault, data.toolArgs),
-            toolResult: value_without_keys(vault, data.toolResult),
-            toolPreamble: text_without_keys(vault, data.toolPreamble),
-            reasoningText: text_without_keys(vault, data.reasoningText),
-            turnContext: text_without_keys(vault, data.turnContext),
-            original: if data.original is .Some(kept) && !vault.finds(kept.items) { data.original.clone() } else { .None },
-            ..data.clone()
-        })
+/// A line of a transcript with marks in the place of keys, in every text of it, whatever field it is in: one
+/// that is added later, or that only a newer version knows, is hidden without anybody thinking of it.
+///
+/// Thinking that its provider has signed (`metadata.original`) cannot be changed, so with a key in it that is
+/// left out. The words of it stay.
+fn line_without_keys(vault: gambit.secrets.Vault, line: str) -> str {
+    let record = std.json.Value.parse(line) catch {
+        // Half a line can have a key in it all the same.
+        std.json.Bad { .. } => return vault.hide_latest(line.clone())
     }
-    clean
+    value_without_keys(vault, record, .Record).encode()
 }
 
-fn text_without_keys(vault: gambit.secrets.Vault, text: Option<str>) -> Option<str> { if text is .Some(said) { .Some(vault.hide_latest(said.clone())) } else { .None } }
+/// Where in a record a value is.
+@derive(std.Eq, Copy)
+enum Depth {
+    Record,
+    Metadata,
+    Below,
+}
 
-fn value_without_keys(vault: gambit.secrets.Vault, value: Option<std.json.Value>) -> Option<std.json.Value> {
-    let .Some(known) = value else { return .None }
-    // A text is looked through as it is, because JSON in it would be written in JSON twice.
-    if known.as_str() is .Some(text) {
-        return .Some(std.json.Value.Str { value: vault.hide_latest(text.clone()) })
+fn value_without_keys(vault: gambit.secrets.Vault, value: std.json.Value, depth: Depth) -> std.json.Value {
+    match value {
+        .Str(text) => .Str { value: vault.hide_latest(text.clone()) },
+        .List(items) => {
+            let out: Vec<std.json.Value> = []
+            for i in 0..items.len() {
+                out.push(value_without_keys(vault, items.get(i), .Below))
+            }
+            std.json.Value.List { items: out.items }
+        }
+        .Object { keys, values } => {
+            let out = std.json.object()
+            for i in 0..keys.len() {
+                let (key, entry) = (keys.get(i).clone(), values.get(i).clone())
+                let clean = value_without_keys(vault, entry, if depth == .Record && key == "metadata" { .Metadata } else { .Below })
+                if depth == .Metadata && key == "original" && clean != entry {
+                    continue
+                }
+                out.push(vault.hide_latest(key), clean)
+            }
+            out.finish()
+        }
+        _ => value.clone(),
     }
-    let text = known.encode()
-    let clean = vault.hide_latest(text.clone())
-    if clean == text { .Some(known.clone()) } else { .Some(std.json.Value.parse(clean) ?? std.json.Value.Str { value: clean.clone() }) }
 }
 
 /// A record made now.
