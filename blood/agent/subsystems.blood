@@ -19,6 +19,8 @@ struct Subsystem {
     /// What the descriptions of its tools do not say.
     guide: str = "",
     words: str = "",
+    /// It is there from the start while the window has room. The others wait until somebody asks for them.
+    is_usual: bool = false,
 }
 
 /// How a swarm is led. Kept in the conversation, so it still holds when the reports of the agents arrive
@@ -78,7 +80,9 @@ For a server that was added a moment ago, use `list-mcp-tools` and `call-mcp-too
 """
 
 /// Each with the words that lead to it, besides its name and those of its tools. People do not say `schedule`.
-const SUBSYSTEMS: [(str, str, str, str, str); 11] = [
+///
+/// Those below the line are usual. What is in none of them is always there: `read`, `edit`, `write`, `bash` and `grep`.
+const SUBSYSTEMS: [(str, str, str, str, str); 19] = [
     ("agents", "others that work for you, one or many at once", "spawnAgent runAgents runForEach sendMessage listTasks getTaskStatus", AGENTS_GUIDE,
         "agent subagent subagents parallel delegate delegation explorer reviewer worker workers"),
     ("teams", "agents that share tasks and write to each other", "startTeam teamTasks messageTeam", TEAMS_GUIDE, "team teammates"),
@@ -93,14 +97,25 @@ const SUBSYSTEMS: [(str, str, str, str, str); 11] = [
     ("mcp", "add, list and manage MCP servers", "list-mcp-servers add-mcp-server remove-mcp-server toggle-mcp-server list-mcp-tools call-mcp-tool list-mcp-resources list-mcp-resource-templates read-mcp-resource list-mcp-prompts get-mcp-prompt", SERVERS_GUIDE, "server servers"),
     ("terminal", "type into a command that runs in the background", "writeStdin", "", "tty stdin interactive"),
     ("patches", "apply a diff to files", "patchFile", "", "patch diff"),
+    // ------
+    ("files", "find files by their names", "glob", "", "file names"),
+    ("background", "wait for commands in the background, read what they print, and stop them", "waitForTasks readTaskOutput cancelTask", "", "wait stop job jobs task tasks output"),
+    ("todos", "show the user a list of the steps", "updateTodos", "", "todo list steps"),
+    ("questions", "ask the user, with choices", "askUserQuestion", "", "question ask user choices"),
+    ("web", "read pages and search", "webFetch webSearch", "", "page pages internet url search online"),
+    ("code", "definitions, uses and errors from a language server", "lsp", "", "definition references symbols"),
+    ("pictures", "look at an image", "viewImage", "", "picture image images screenshot"),
+    ("commands", "commands of the user and the project", "slashCommand", "", "command slash"),
 ]
+/// Where the usual ones begin.
+const FIRST_USUAL: u64 = 11
 
 fn has_word(words: str, word: str) -> bool { words.split(" ").any { one => one == word } }
 
 fn subsystems() -> Vec<Subsystem> {
     let out: Vec<Subsystem> = []
     for (name, about, tools, guide, words) in SUBSYSTEMS {
-        out.push(Subsystem { name: name.clone(), about: about.clone(), tools: tools.clone(), guide: guide.trim().clone(), words: words.clone() })
+        out.push(Subsystem { name: name.clone(), about: about.clone(), tools: tools.clone(), guide: guide.trim().clone(), words: words.clone(), is_usual: out.len() >= FIRST_USUAL })
     }
     out
 }
@@ -129,27 +144,35 @@ fn subsystem_of(tool: str) -> Option<Subsystem> {
     .None
 }
 
-/// Whether the catalog of skills has one that is not built in.
-fn has_own_skills(catalog: str) -> bool { catalog.lines().any { line => line.starts_with("- ") && !line.contains(" (builtin) — ") } }
+/// Whether there are skills besides the built-in ones, going by the catalog.
+fn has_own_skills(tools: Vec<gambit.providers.ToolDef>) -> bool {
+    let .Some(tool) = find_tool(tools, "activateSkill") else { return false }
+    tool.function.description.lines().any { line => line.starts_with("And: ") || (line.starts_with("- ") && !line.contains(" (builtin) — ")) }
+}
 
-/// Which tools are sent in full at the start, and which are loaded when they are needed.
-fn hold_back(cfg: AgentConfig, tools: Vec<gambit.providers.ToolDef>) -> (Vec<gambit.providers.ToolDef>, Vec<gambit.providers.ToolDef>) {
-    let has_many = weigh(tools.filter { tool => !server_prefix(tool.function.name).is_empty() }) > cfg.direct_tools
-    let there: Vec<str> = subsystems_in(tools).map { one => one.name.clone() }
+/// Which tools are sent in full at the start, and which are loaded when they are needed. What there is no room
+/// for even then is in neither.
+fn hold_back(cfg: AgentConfig, tools: Vec<gambit.providers.ToolDef>, fit: Fit) -> (Vec<gambit.providers.ToolDef>, Vec<gambit.providers.ToolDef>) {
+    let servers = tools.filter { tool => !server_prefix(tool.function.name).is_empty() }
+    let names_servers = fit.size_of(SERVERS) == 0 || weigh(servers) > cfg.direct_tools
+    let levels: Vec<(str, Level)> = subsystems().map { one => (one.name.clone(), one.level(tools, fit)) }
     let direct: Vec<gambit.providers.ToolDef> = []
     let waiting: Vec<gambit.providers.ToolDef> = []
     for tool in tools {
         let name = tool.function.name
-        // Somebody who lists the tools of a run or an agent asks for them.
-        let is_usual = cfg.named.contains(name) || (name == "activateSkill" && has_own_skills(tool.function.description))
-        let can_wait = if subsystem_of(name) is .Some(one) { there.contains(one.name) } else { false }
-        if (can_wait && !is_usual) || (has_many && !server_prefix(name).is_empty()) {
-            waiting.push(said_once(tool))
-        } else {
-            direct.push(said_once(tool))
+        let level = if cfg.named.contains(name) {
+            // Somebody who lists the tools of a run or an agent asks for them.
+            Level.Loaded
+        } else if subsystem_of(name) is .Some(one) {
+            levels[levels.find_index({ known => known.0 == one.name }) ?? 0].1
+        } else if names_servers && !server_prefix(name).is_empty() { Level.Named } else { Level.Loaded }
+        match level {
+            .Loaded => direct.push(said_once(tool)),
+            .Named => waiting.push(said_once(tool)),
+            .Hidden => (),
         }
     }
-    if weigh(waiting) < MIN_SAVED { (tools.map { tool => said_once(tool) }, []) } else { (direct, waiting) }
+    if fit.parts.len() == ORDER.len() && weigh(waiting) < MIN_SAVED { (tools.map { tool => said_once(tool) }, []) } else { (direct, waiting) }
 }
 
 /// Those that wait, with what they belong to.

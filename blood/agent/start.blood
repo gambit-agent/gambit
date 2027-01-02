@@ -50,8 +50,8 @@ fn find_tool(tools: Vec<gambit.providers.ToolDef>, name: str) -> Option<gambit.p
 
 /// The start as it would be now.
 fn begin_now(cfg: AgentConfig, outside: Vec<gambit.providers.ToolDef>, with_board: bool, mode: str = "") -> Start needs { std.sys.Fs } {
-    let (tools, waiting) = offered_tools(cfg, outside, with_board)
-    let start = Start { session: cfg.session.clone(), model: cfg.model.clone(), system: sent_prompt(cfg, cfg.system_prompt, tools, waiting, mode == hook_mode(.AutoAccept)), tools, waiting, parts: [], fixed: "" }
+    let Composed { tools, waiting, system, left_out: _ } = begin(cfg, outside, with_board, cfg.system_prompt, mode == hook_mode(.AutoAccept))
+    let start = Start { session: cfg.session.clone(), model: cfg.model.clone(), system, tools, waiting, parts: [], fixed: "" }
     for (name, text) in cfg.changing {
         if name == gambit.prompt.FIXED {
             start.fixed = text.clone()
@@ -210,9 +210,11 @@ fn note_between(known: Vec<Part>, now: Vec<Part>) -> str {
 }
 
 /// Whether the conversation can go on with the start it has. Another model has cached nothing of it, and
-/// other instructions have to be read.
-fn Start.still_holds(kept: Start, now: Start) -> bool {
-    kept.model == now.model && kept.fixed == now.fixed && (find_tool(kept.tools, USE_TOOL).is_some() || all_tools(now).all({ tool => find_tool(kept.tools, tool.function.name).is_some() }))
+/// other instructions have to be read. A `window` that has become smaller needs a smaller start.
+fn Start.still_holds(kept: Start, now: Start, window: u64 = 0) -> bool {
+    let size = overhead_of(kept.system, kept.tools)
+    let fits = window == 0 || size <= window * START_SHARE / 100 || size <= overhead_of(now.system, now.tools)
+    fits && kept.model == now.model && kept.fixed == now.fixed && (find_tool(kept.tools, USE_TOOL).is_some() || all_tools(now).all({ tool => find_tool(kept.tools, tool.function.name).is_some() }))
 }
 
 fn Board.kept_start(board: Board, session: str) -> Option<Start> {
@@ -251,7 +253,7 @@ fn settle_start(cfg: AgentConfig, board: Option<Board>, outside: Vec<gambit.prov
     }
     let kept: Option<Start> = shared.kept_start(cfg.session)
     let start = now.clone()
-    if kept is .Some(first) && (if cfg.side { first.model == now.model } else { first.still_holds(now) }) {
+    if kept is .Some(first) && (if cfg.side { first.model == now.model } else { first.still_holds(now, cfg.keys.proven_window(cfg.model, cfg.window)) }) {
         start = Start { waiting: all_tools(now).filter { tool => find_tool(first.tools, tool.function.name).is_none() }, ..first.clone() }
     } else if !cfg.side {
         shared.keep_start(now)

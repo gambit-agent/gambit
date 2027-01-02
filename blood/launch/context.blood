@@ -68,6 +68,8 @@ pub struct Breakdown {
     pub waiting_tokens: u64 = 0,
     /// Size of the last request and its reply, as the provider counted it. 0 when there was none.
     pub measured: u64 = 0,
+    /// What the start goes without, or has in short, because the window is small.
+    pub left_out: Vec<str> = [],
     /// MCP servers that have not been asked for their tools yet.
     pub unasked: Vec<str> = [],
 }
@@ -205,7 +207,11 @@ pub fn measure(ready: Ready, session: gambit.session.Session, hub: Option<gambit
 
 /// The sizes of a request. `outside` are the tools of the web and of MCP servers.
 fn take_apart(ready: Ready, messages: Vec<gambit.providers.Message>, outside: Vec<gambit.providers.ToolDef>, window: u64) -> Breakdown needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
-    let (direct, waiting) = gambit.agent.offered_tools(ready.agent, outside, true)
+    let briefing = ready.briefing.clone()
+    let text = briefing.text(ready.agent.model)
+    // As the front end has it, or as it was asked for.
+    let cfg = gambit.agent.AgentConfig { window, docs: briefing.docs.clone(), doc_files: briefing.doc_files.clone(), changing: briefing.changing(), ..ready.agent.clone() }
+    let gambit.agent.Composed { tools: direct, waiting, system, docs, memories: memory, left_out } = gambit.agent.begin(cfg, outside, true, text)
     let (own, servers): (u64, u64) = (0, 0)
     let tools: Vec<Sized> = []
     for tool in direct {
@@ -217,10 +223,7 @@ fn take_apart(ready: Ready, messages: Vec<gambit.providers.Message>, outside: Ve
         }
         tools.push(Sized { name: tool.function.name.clone(), tokens: size })
     }
-    let briefing = ready.briefing.clone()
-    let (_, docs, memory) = briefing.sizes(ready.agent.model)
-    // The instructions as they are sent: what is left out for the tools of this run is all there.
-    let instructions = gambit.agent.sent_prompt(ready.agent, briefing.text(ready.agent.model), direct, waiting).len() - docs - memory
+    let instructions = system.len() - docs - memory
     let parts: Vec<(Part, u64)> = [
         (Part.Instructions, tokens_in(instructions)), (Part.Docs, tokens_in(docs)), (Part.Memory, tokens_in(memory)), (Part.Tools, own), (Part.Servers, servers),
     ]
@@ -233,7 +236,7 @@ fn take_apart(ready: Ready, messages: Vec<gambit.providers.Message>, outside: Ve
     }
     let room = if window == 0 { USUAL_WINDOW } else { window }
     Breakdown {
-        parts, used, window: room, compact_at: room * gambit.agent.FULL_AT / 100,
+        parts, used, window: room, compact_at: gambit.agent.full_at(room), left_out,
         tools: largest(tools), results: largest(results), items: largest(items),
         waiting: waiting.len(), waiting_tokens: tokens_in(std.json.encode(waiting).len()),
     }
@@ -308,6 +311,9 @@ pub fn Breakdown.details(b: Breakdown) -> str {
     }
     if b.waiting > 0 {
         out.push("${b.waiting} more tools are loaded only when needed, which keeps ${gambit.usage.count_text(b.waiting_tokens)} tokens out of every request.")
+    }
+    if !b.left_out.is_empty() {
+        out.push("The window is small, so the start goes without: ${std.text.join(b.left_out, ", ")}. Tools among these can still be loaded, and files can be read.")
     }
     let notes = "Sizes are estimates."
     if b.measured > 0 {
