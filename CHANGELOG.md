@@ -43,6 +43,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - When a llama.cpp server has no room for more requests, Gambit says so, waits up to half a minute and tries again.
 - `gambit -r` without an id opens the list of conversations. Before, it ended with an error.
 - `gambit -p` followed by an option, such as `gambit -p --verbose`, says what is wrong. Before, the option was sent to the model as the prompt.
+- `gambit -p` with `--permission-mode Plan` can write its plan file. Before, it was told of the file and then refused. See [docs/headless.md](docs/headless.md#plan-mode).
 - `/context` with `gambit -p` shows the window of the model. Before, it always showed 128,000 tokens.
 - **The files of installed skills are found however their path is written**: as `~/x`, and on Windows as `/c/x`. All file tools and the `workdir` of `bash` take such paths, except in the header of a patch, and hooks get the full path. A skill in your home folder that is a link can be read, too. See [docs/skills.md](docs/skills.md#where-they-are-found).
 - A rule whose path ends in a letter such as `ü`, as in `Read(notes/menü)`, no longer ends Gambit.

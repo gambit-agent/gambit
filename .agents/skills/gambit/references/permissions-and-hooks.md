@@ -16,7 +16,7 @@ The skill `gambit-config` has the file formats.
 - `Shift+Tab` goes Auto-accept, Normal, Plan. `/mode <mode>` takes any of them. The mode is not saved.
 - With `-p` nobody can answer, so what would be asked is denied.
 - Agents are bound by the same mode and rules as the conversation.
-- **Plan mode:** the model looks around, writes a plan into `~/.gambit/plans/` and asks for approval with `exitPlanMode`. Approval brings the earlier mode back.
+- **Plan mode:** the model looks around, writes a plan into `~/.gambit/plans/` and asks for approval with `exitPlanMode`. Approval brings the earlier mode back. With `-p` there is no approval: the model writes the plan file and ends with its answer.
 
 ## Rules
 

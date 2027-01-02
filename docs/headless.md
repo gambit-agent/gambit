@@ -35,6 +35,10 @@ The prompt comes right after `-p`, and the other options after it or before `-p`
 
 A model has to be chosen: with `--model`, with an earlier `/model` in the terminal UI, or with the variable `GAMBIT_MODEL`. In CI, set the key of its provider as a [variable](configuration.md#environment-variables), too.
 
+## Plan mode
+
+With `--permission-mode Plan`, Gambit looks around and changes nothing in your project. It can write its plan into a file in `~/.gambit/plans/` (or `plans/` in `GAMBIT_DATA_HOME`). Nobody is there to approve it, so the run ends with its answer. To get the plan itself in the output, ask for it in the prompt.
+
 ## Commands
 
 The prompt can also be a command, such as `gambit -p "/review"`, `gambit -p "/swarm ..."` or `gambit -c -p "/export"`. Those that work here are `/agents`, `/auto-review`, `/compact`, `/context`, `/cost`, `/export`, `/goal`, `/hooks`, `/import` (only the list), `/lsp`, `/mcp` with `login` and `logout`, `/memory`, `/permissions`, `/plugins`, `/recap`, `/rename`, `/review`, `/sandbox`, `/settings`, `/skill`, `/swarm`, `/team`, `/tree`, `/workflow` and [your own](guide.md#your-own-commands). `!command` and `# note` work, too.
