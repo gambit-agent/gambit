@@ -964,7 +964,7 @@ function drawDetail() {
       h("h2", null, `${one.agent ? nodeName(one.agent) : "Conversation"}, ${purposeText(one).toLowerCase()}`, extraText(one) && `, ${extraText(one)}`),
       h("p", { class: "note" }, `${day(one.at)}, ${clock(one.at)}. ${one.model}, ${one.provider}.`),
       one.failed && h("p", { class: "problem" }, one.end.status.message || one.end["error.type"]),
-      one.isSaved && h("p", { class: "unknown" }, one.isMute ? "Only the numbers of this request are saved." : "This request was not recorded. It is put together from what is saved of the conversation, without the prompt and the tools."),
+      one.isSaved && h("p", { class: "unknown" }, one.isMute ? "Only the numbers of this request are saved." : `${recorded.about.has_recording ? "What was recorded of this request is left out here." : "This request was not recorded."} It is put together from what is saved of the conversation, without the prompt and the tools.`),
       one.isSaved && one.numbers === "unsure" && h("p", { class: "unknown" }, "The numbers may belong to another step of this turn: answers and usage were saved in an order that does not tell."),
       one.isSaved && one.numbers === "none" && h("p", { class: "unknown" }, "No usage is saved for this answer, so its tokens and its cost are not known. It can also be several answers in a row."),
       one.attributes["gambit.note"] && h("p", { class: "unknown" }, one.attributes["gambit.note"]),
@@ -995,7 +995,7 @@ function sectionTree(sections) {
 }
 
 const lacks = (...said) => h("div", { class: "empty" }, said.map(text => h("p", null, text)))
-const HOW_TO = "To have it from now on, turn recording on: /settings trace on, or GAMBIT_TRACE=1 for one run."
+const HOW_TO = recorded.about.has_recording ? "Without --saved the page has what was recorded." : "To have it from now on, turn recording on: /settings trace on, or GAMBIT_TRACE=1 for one run."
 const definedProvider = one => one.isSaved ? "" : one.provider
 
 function promptView(one) {
@@ -1324,7 +1324,7 @@ const columns = h("div", { class: "columns", "aria-hidden": "true" }), key = h("
 function notices(about) {
   const unsure = requests.filter(one => one.isSaved && one.numbers === "unsure").length, none = requests.filter(one => one.isSaved && one.numbers === "none").length
   return h("div", { class: "notices" },
-    about.source === "saved" && h("p", { class: "unknown" }, h("b", null, "This conversation was not recorded."), " The page is made from what is saved of every conversation: messages, calls, results, times, tokens and costs are real. The system prompt, the tools and the exact requests are not saved anywhere, so they are missing.",
+    about.source === "saved" && h("p", { class: "unknown" }, h("b", null, about.has_recording ? "The recording is left out of this page." : "This conversation was not recorded."), " The page is made from what is saved of every conversation: messages, calls, results, times, tokens and costs are real. The system prompt, the tools and the exact requests are not saved anywhere, so they are missing.",
       unsure > 0 && ` Of ${plural(unsure, "request")} it is not certain which step the numbers belong to: they have a ? before them.`, none > 0 && ` For ${plural(none, "answer")} no usage is saved.`),
     about.missing > 0 && h("p", { class: "unknown" }, `${plural(about.missing, "request")} of this conversation ${about.missing === 1 ? "was" : "were"} not recorded and ${about.missing === 1 ? "is" : "are"} missing here. gambit trace ${about.conversation} --saved shows all of them, without prompt and tools.`),
     about.left_out > 0 && h("p", { class: "unknown" }, `Long texts are cut: ${sizeText(about.left_out)} are left out to keep the page small. Their sizes still count. With --whole everything is in it.`),

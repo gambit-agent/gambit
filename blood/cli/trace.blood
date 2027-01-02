@@ -110,8 +110,15 @@ fn counted_in(data_dir: str, id: str) -> Vec<gambit.trace.Counted> needs { std.s
     }
 }
 
+/// A saved time where the user is, to the minute.
+fn local_minute(text: str) -> str needs { std.sys.Clock } {
+    let .Ok(time) = try std.time.parse_rfc3339(text) else { return "" }
+    let offset = std.sys.Clock.zone_offset(time) ?? 0
+    std.time.format_civil(std.time.utc(std.time.Timestamp { ns: time.ns + offset * 1_000_000_000 }), "%Y-%m-%d %H:%M")
+}
+
 /// The last conversations of a project as lines of text.
-fn list_conversations(data_dir: str, root: str, hidden: gambit.trace.Hidden) -> str needs { std.sys.Fs } {
+fn list_conversations(data_dir: str, root: str, hidden: gambit.trace.Hidden) -> str needs { std.sys.Fs, std.sys.Clock } {
     let all = gambit.session.list(data_dir, root, false)
     if all.is_empty() {
         return "There is no conversation in this project yet."
@@ -127,7 +134,7 @@ fn list_conversations(data_dir: str, root: str, hidden: gambit.trace.Hidden) -> 
             cost += each.cost
         }
         let is_recorded = gambit.trace.recorded_at(gambit.trace.folder_of(data_dir, one.id)).is_some()
-        let day = one.updated[0..one.updated.floor_char_boundary(std.num.min(one.updated.len(), 16))].clone().replace("T", " ").clone()
+        let day = local_minute(one.updated)
         // Nothing is known of the tokens of old conversations and of imported ones.
         rows.push((one.id.clone(), day, if counted.is_empty() { "-" } else { std.text.show(counted.len()) }, if counted.is_empty() { "-" } else { gambit.usage.count_text(largest) }, if counted.is_empty() { "-" } else { gambit.usage.money(cost) }, if is_recorded { "recorded" } else { "" }))
         titles.push(gambit.files.shorten(gambit.files.one_line(hidden.clean(one.title)), 60))
@@ -183,7 +190,7 @@ fn show_trace(options: TraceOptions) -> u8 needs { std.sys.Stdio, std.sys.Fs, st
     let (fitting, left_out): (gambit.trace.Recorded, u64) = if options.whole { (recorded.clone(), 0) } else { recorded.fitted(gambit.trace.PAGE_LIMIT) }
     let about = gambit.trace.About {
         conversation: found.id.clone(), title: hidden.clean(found.title), project: gambit.session.project_of(data_dir, found.id) ?? gambit.paths.project_root(root),
-        version: gambit.launch.VERSION.clone(), made, source, missing, left_out,
+        version: gambit.launch.VERSION.clone(), made, source, missing, left_out, has_recording: options.saved && gambit.trace.recorded_at(gambit.trace.folder_of(data_dir, found.id)).is_some(),
     }
     let usual = gambit.paths.join(gambit.paths.join(gambit.paths.join(data_dir, "conversations"), found.id), "trace.html")
     finish_page(options, own_path(options, here, usual), gambit.trace.page(about, fitting))?
