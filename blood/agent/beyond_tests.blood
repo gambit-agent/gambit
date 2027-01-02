@@ -62,6 +62,7 @@ test "file tools leave the folder without a question only where commands may" {
 test "pictures outside of the folder are opened without a question only where commands may" {
     provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", "/home/u")])?) } {
         let far = "/tmp/shot.png"
+        gambit.files.save(far, "x")?
         let asked = "asked: ${gambit.permissions.looking_at(far)}"
         assert outcome_of("viewImage", .AutoAccept, "{}", .None, [], far)? == "runs"
         for mode in [gambit.permissions.Mode.Normal, gambit.permissions.Mode.AcceptEdits, gambit.permissions.Mode.Plan] {
@@ -342,6 +343,44 @@ test "a search says which files it left out because a rule asks about them" {
     }
 }
 
+test "a link that has turned since the rules were asked opens nothing" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", "/home/u"), ("USERPROFILE", "/home/u")])?), Outside.Nothing } {
+        for path in ["/w/a.md", "/w/secrets/b.md"] {
+            gambit.files.save(path, "needle")?
+        }
+        std.sys.Fs.symlink("/w/a.md", "/w/link.md")?
+        gambit.files.save("/data/permission-rules.json", "{\"everywhere\":{\"deny\":[\"Read(secrets/**)\"]}}")?
+        let judge = gambit.permissions.Judge.new("/data", "/w")
+        let cfg = AgentConfig { judge: .Some(judge.clone()), ..config("m") }
+        let call = gambit.providers.ToolCall { id: "1", kind: "function", function: gambit.providers.FunctionCall { name: "read", arguments: "{\"path\":\"link.md\"}" } }
+        provide { Frontend.Ruled(judge) } {
+            assert do_call(cfg, .None, [], call, "", "m", [], 0).text.contains("1: needle") && run_plain(cfg, .None, call, "").text == "needle"
+            std.sys.Fs.remove("/w/link.md")?
+            std.sys.Fs.symlink("/w/secrets/b.md", "/w/link.md")?
+            for text in [do_call(cfg, .None, [], call, "", "m", [], 0).text.clone(), run_plain(cfg, .None, call, "").text.clone()] {
+                assert text.starts_with("Access denied: link.md may not be read by a permission rule")
+            }
+        }
+    }
+}
+
+test "agents are not started for files that a rule asks about, and the model hears of it" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", "/home/u"), ("USERPROFILE", "/home/u")])?) } {
+        for path in ["/w/docs/a.md", "/w/docs/secrets/b.md"] {
+            gambit.files.save(path, "x")?
+        }
+        gambit.files.save("/data/permission-rules.json", "{\"everywhere\":{\"ask\":[\"Read(**/secrets/**)\"]}}")?
+        let note = "(1 file left out, because a rule of the user asks about it. To ask, name one in a call.)"
+        provide { Frontend.Ruled(gambit.permissions.Judge.new("/data", "/w")) } {
+            assert files_for(config("m"), "docs/**/*.md")? == (["docs/a.md"], note.clone())
+            assert (try files_for(config("m"), "docs/secrets/*.md")) is .Err(error) && error.message == "No files match docs/secrets/*.md.\n${note}"
+            let notes: Vec<str> = []
+            let tasks = new_tasks(config("m"), gambit.tools.parse_args<LeadTasksArgs>("{\"action\":\"add\",\"tasks\":[{\"title\":\"{item}\",\"files\":\"docs/**/*.md\"}]}")?.tasks, 0, 0, mut notes)?
+            assert tasks.len() == 1 && notes == [note]
+        }
+    }
+}
+
 /// Allows everything, and shows what the rules let it.
 layer Frontend.Ruled(judge: view gambit.permissions.Judge): Frontend needs { std.sys.Fs } {
     fn show(event: Event) {}
@@ -361,6 +400,13 @@ test "nobody is asked about a file outside that is not there, and a rule says no
                     assert read_outcome(tool, mode, "{\"ask\":[\"Read(~/private/**)\"]}", .None, [], path)?.starts_with("asked: Read(~/private/**)")
                 }
             }
+        }
+        // By the name in the call: where a link leads is not told. And nobody decides about a picture that is not there.
+        std.sys.Fs.make_dir_all("/repo/app")?
+        std.sys.Fs.make_dir_all("/home/u/private")?
+        std.sys.Fs.symlink("/home/u/private", "/repo/app/link")?
+        for (tool, path) in [("read", "link/gone.md"), ("viewImage", "link/gone.png"), ("viewImage", "/home/u/gone.png")] {
+            assert read_outcome(tool, .Normal, "{}", .None, [], path)?.starts_with("File not found: ${path}")
         }
         // Whoever stays in the folder is not told what is outside.
         for path in ["/home/u/notes/gone.md", "/home/u/notes/a.md"] {

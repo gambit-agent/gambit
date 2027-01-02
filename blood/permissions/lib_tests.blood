@@ -543,6 +543,9 @@ test "a search leaves out what is forbidden and what a rule asks about" {
         // The question was about this folder.
         let asked = guard.asked_about("/home/me/mail/2026", "/home/me/mail/2026")
         assert asked.allows("/home/me/mail/2026/a", "/home/me/mail/2026/a") && !asked.allows("/home/me/private/a", "/home/me/private/a") && asked.asks("drafts/a", "/w/drafts/a")
+        // About one file it says nothing of the others.
+        let one = guard.asked_about("drafts/a", "/w/drafts/a")
+        assert one.allows("drafts/a", "/w/drafts/a") && one.asks("drafts/b", "/w/drafts/b") && one.asks("/home/me/mail/a", "/home/me/mail/a")
     }
 }
 
@@ -570,6 +573,38 @@ test "a rule about one name of a file holds for the other" {
         }
         let guard = ReadGuard.new(here(), [Rule { action: .Deny, text: "Read(~/keys/**)", source: .Here }], "grep")
         assert !guard.allows("/disk/keys[1]/a", "/disk/keys[1]/a") && guard.allows("/disk/a", "/disk/a")
+    }
+}
+
+test "what stops something does not go by capitals, on any system" {
+    provide { std.sys.MemFs } {
+        for (pattern, path) in [(".env", ".ENV"), ("secrets/**", "Secrets/a.md"), ("~/.ssh/**", "/home/u/.SSH/id"), ("/home/u/keys", "/HOME/u/Keys/a")] {
+            assert is_named(here(), pattern, names_of(here(), path), true)
+        }
+        assert is_named(here(), "Docs/**", names_of(here(), "docs/a.md"), false) == !(std.os.target() is .Linux)
+        assert evaluate(here(), [], gambit.tools.CallFacts { tool: "write", paths: [".GAMBIT/Permissions.json"] }) is .Some(said) && said.action == Action.Ask
+    }
+}
+
+test "a rule about a skill that is a link holds for the real folder" {
+    provide { std.sys.MemFs } {
+        for (path, text) in [("/home/u/dev/linked/SKILL.md", "---\nname: linked\ndescription: Helps\n---\nDo."), ("/home/u/dev/linked/refs/a.md", "a"), ("/home/u/shelf/own/SKILL.md", "---\nname: own\ndescription: Helps\n---\nDo.")] {
+            gambit.files.save(path, text)?
+        }
+        std.sys.Fs.make_dir_all("/w")?
+        std.sys.Fs.symlink("/home/u/dev/linked", "/home/u/shelf/linked")?
+        let place = Place { shelves: [gambit.skills.Shelf { scope: .User, dir: "/home/u/shelf" }], ..here() }
+        for path in ["/home/u/dev/linked/refs/a.md", "/home/u/shelf/linked/refs/a.md"] {
+            for pattern in ["~/shelf/**", "~/shelf/*/refs/**", "~/shelf/linked/refs/a.md"] {
+                assert is_named(place, pattern, names_of(place, path), true)
+                let guard = ReadGuard.new(place, [Rule { action: .Deny, text: "Read(${pattern})", source: .Here }], "grep")
+                assert !guard.allows(path, "/home/u/dev/linked/refs/a.md")
+            }
+            assert !is_named(place, "~/shelf/own/**", names_of(place, path), true)
+        }
+        assert !is_named(place, "~/shelf/**", names_of(place, "/home/u/dev/b.md"), true)
+        // What is allowed on the shelf is not allowed elsewhere.
+        assert !is_named(place, "~/shelf/**", names_of(place, "/home/u/dev/linked/refs/a.md"), false)
     }
 }
 

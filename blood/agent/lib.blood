@@ -520,7 +520,7 @@ fn clear_call(cfg: AgentConfig, board: Option<Board>, active: Vec<gambit.tools.A
     let is_picture = gambit.tools.canonical_id(call.function.name) == "viewImage"
     let permitted = if (is_picture || has_commands(cfg)) && !is_saved_output(cfg, call) { gambit.tools.read_beyond(cfg.workspace, call.function.name, call.function.arguments) ?? "" } else { "" }
     // Nobody has to decide about a file that is not there. Rules come first all the same.
-    let is_missing = !permitted.is_empty() && !is_picture && !gambit.files.exists(permitted)
+    let is_missing = !permitted.is_empty() && !gambit.files.exists(permitted)
     let leaves = if gambit.tools.changes_beyond(cfg.workspace, call.function.name, call.function.arguments) {
         gambit.permissions.LEAVING.clone()
     } else if !permitted.is_empty() && !is_missing {
@@ -537,7 +537,7 @@ fn clear_call(cfg: AgentConfig, board: Option<Board>, active: Vec<gambit.tools.A
         return .Err((plain_result(refusal_text(cfg, reason), false), .Failed))
     }
     if is_missing {
-        return .Err((plain_result("File not found: ${gambit.paths.to_slash(permitted)}", false), .Failed))
+        return .Err((plain_result(gambit.tools.missing_text(call.function.name, call.function.arguments), false), .Failed))
     }
     // The user may have stopped the turn instead of answering.
     if Frontend.stopped() {
@@ -629,15 +629,16 @@ fn run_call(cfg: AgentConfig, board: Option<Board>, offered: Vec<str>, asked: ga
     (told, status)
 }
 
-/// What a call may show, which searches ask, and others about what is outside of the folder.
-fn guard_for(root: str, call: gambit.providers.ToolCall, permitted: str) -> gambit.permissions.ReadGuard needs { Frontend, std.sys.Fs } {
+/// What a call may show, which searches ask, and others about what is outside of the folder or behind a link.
+fn guard_for(ws: gambit.tools.Workspace, call: gambit.providers.ToolCall, permitted: str) -> gambit.permissions.ReadGuard needs { Frontend, std.sys.Fs } {
     let facts = gambit.tools.call_facts(call.function.name, call.function.arguments)
-    if permitted.is_empty() && !gambit.tools.is_search(facts.tool) && facts.tool != "viewImage" && facts.tool != gambit.lsp.TOOL {
+    let is_read = facts.tool == "read" && (!permitted.is_empty() || facts.paths.any({ path => gambit.tools.reads_link(ws, path) }))
+    if !is_read && !gambit.tools.is_search(facts.tool) && facts.tool != "viewImage" && facts.tool != gambit.lsp.TOOL {
         return gambit.permissions.ReadGuard.shut()
     }
     let guard = Frontend.read_guard(facts.tool)
     for path in facts.paths {
-        let at = gambit.paths.locate(root, path)
+        let at = gambit.paths.locate(ws.root, path, ws.folders())
         guard = guard.asked_about(at.full, at.real)
     }
     guard
@@ -758,7 +759,7 @@ fn do_call(cfg: AgentConfig, board: Option<Board>, active: Vec<gambit.tools.Acti
         return gambit.tools.ToolResult { text: "The current model cannot see images, so viewImage is not available.", ok: false }
     }
     if Outside.run(call) is .Some(done) {
-        return done.clone()
+        return gambit.tools.ToolResult { text: joined(done.text, [done.note.clone()]), ..done.clone() }
     }
     if board is .Some(shared) && run_on_board(cfg, shared, active, call.function.name, call.function.arguments, messages, upto) is .Some(done) {
         return done.clone()
@@ -766,7 +767,7 @@ fn do_call(cfg: AgentConfig, board: Option<Board>, active: Vec<gambit.tools.Acti
     if saved_read(cfg, call) is .Some(result) {
         return result.clone()
     }
-    let guard = guard_for(cfg.workspace.root, call, permitted)
+    let guard = guard_for(cfg.workspace, call, permitted)
     let asking: u64 = 0
     let shown: Option<gambit.tools.Workspace> = if permitted.is_empty() { .None } else { .Some(gambit.tools.Workspace { permitted: permitted.clone(), ..cfg.workspace.clone() }) }
     let result = provide { gambit.tools.Drafts.OnBoard(board) } {

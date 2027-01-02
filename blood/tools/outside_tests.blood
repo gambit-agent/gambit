@@ -213,3 +213,29 @@ test "a script gets what was found line by line, and no note among it" {
         assert !execute_plain(Workspace { permitted: "/home/me/notes/disk.img", ..FAR.clone() }, "read", "{\"path\":\"/home/me/notes/disk.img\"}", { _, _ => true }, { => false }).ok
     }
 }
+
+/// A disk that says of files with `endless` in their name that they are empty, as Linux does of its own.
+layer std.sys.Fs.Sizeless: std.sys.Fs needs { std.sys.Fs } {
+    fn stat_follow_os(path: std.path.OsPath) -> std.sys.Stat fails { std.sys.IoError } {
+        let stat = std.sys.Fs.stat_follow_os(path)?
+        if path.display_safe().contains("endless") { std.sys.Stat { len: 0, ..stat } } else { stat }
+    }
+    ..
+}
+
+test "of a file that does not say how large it is only the beginning is read" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed } {
+        gambit.files.save("/w/endless.txt", "line é\n".repeat(200_000))?
+        gambit.files.save("/w/endless-short.txt", "all of it\n")?
+        gambit.files.save("/w/empty.txt", "")?
+        provide { std.sys.Fs.Sizeless, Drafts.Alone } {
+            let said = free_call("read", "{\"path\":\"endless.txt\",\"limit\":2}").text
+            assert said.contains("1: line é\n2: line é") && said.contains("of 125000.") && said.contains("so only its first 1 MB was read.)")
+            assert free_call("read", "{\"path\":\"endless-short.txt\"}").text.contains("1: all of it\n\n(End of file - total 1 lines)\n</content>") && free_call("read", "{\"path\":\"empty.txt\"}").text.contains("total 0 lines")
+            let plain = execute_plain(FAR, "read", "{\"path\":\"endless.txt\"}", { _, _ => true }, { => false })
+            assert !plain.ok && plain.text == "endless.txt does not say how large it is, and has more than 1 MB. Use bash for it."
+            assert execute_plain(FAR, "read", "{\"path\":\"endless-short.txt\"}", { _, _ => true }, { => false }).text == "all of it\n"
+            assert free_call("viewImage", "{\"path\":\"endless.txt\"}").text.starts_with("Cannot read image")
+        }
+    }
+}

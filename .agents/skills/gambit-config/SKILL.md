@@ -27,6 +27,8 @@ User files are in `$GAMBIT_DATA_HOME` when that is set, otherwise in `~/.gambit`
 | Spending limit for all conversations | `config.json`, `spendingLimit` | At once | `/cost limit <amount> everywhere` |
 | Model for summaries, keeping Claude's cache | `config.json` | With the next message | `/settings` |
 | Thinking, next steps, sandbox, images | `config.json` | After a restart | `/settings` |
+| Notifications | `config.json`, `notifications` | At once with the command, otherwise after a restart | `/settings notifications desktop\|bell\|off` |
+| Recording requests | `config.json`, `trace` | With the next message | `/settings trace on\|off`, or `GAMBIT_TRACE=1` for one run |
 | Auto-review | `config.json`, `autoReview` | At once with the command | `/auto-review on\|off` |
 | Provider keys | `config.json`, `providers` | At once | `/connect [provider]` |
 | Model, how hard it thinks, host | `~/.gambit/model-selection.json` | After a restart | `/model` |

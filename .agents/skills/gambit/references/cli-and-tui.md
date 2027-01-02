@@ -7,6 +7,7 @@ gambit [-c | -r [ID]] [--agent NAME] [--model ID]             open the terminal 
 gambit -p "<prompt>" [options]                                answer one prompt and exit
 gambit install [--install-dir PATH]                           copy this program to where the shell finds it
 gambit update [latest|VERSION]                                install another release
+gambit trace [ID | --list | --project | --all]                show what was sent to models, and what it cost
 gambit acp                                                    serve an editor
 gambit acp login                                              connect a provider of models, then exit
 gambit --help | --version
@@ -15,7 +16,7 @@ gambit --help | --version
 | Flag | Meaning |
 |---|---|
 | `-c`, `--continue` | Go on with the latest conversation of this project |
-| `-r`, `--resume [ID]` | Go on with a saved conversation; without an id, choose one (terminal UI) |
+| `-r`, `--resume [ID]` | Go on with a saved conversation; without an id, choose one (terminal UI). With `-p` it needs the id |
 | `--agent NAME` | Run the whole conversation as an agent; see below |
 | `-m`, `--model ID` | Model for this run instead of the saved choice |
 | `--permission-mode MODE` | `Normal`, `Plan`, `Auto-accept` or `acceptEdits` |
@@ -31,7 +32,7 @@ Opening a folder for the first time asks whether to trust it; see `permissions-a
 | `-p`, `--prompt`, `--print TEXT` | The prompt |
 | `--output-format text\|json\|stream-json` | `text` is the default; `json` prints one result line, `stream-json` one line per event |
 | `--events` | Same as `--output-format stream-json` |
-| `--verbose` | Show thinking and token usage; with `stream-json`, also tool calls, those of agents too |
+| `--verbose` | Show thinking, and at the end steps, tokens (input, cached, output) and cost; with `stream-json`, also tool calls, those of agents too |
 | `--include-partial-messages` | With `--verbose` and `stream-json`, text as it arrives |
 | `--allowed-tools LIST` | Only these tools, such as `Read,Grep,Bash(git log:*)` |
 | `--image PATH` | Attach an image; may be repeated |
@@ -45,9 +46,10 @@ Opening a folder for the first time asks whether to trust it; see `permissions-a
 | `--trust` | Trust the folder for this run |
 
 - The mode is Auto-accept unless `--permission-mode` says otherwise. What would have to be asked is denied.
+- The prompt comes right after `-p`; other options go after it or before `-p`.
 - A model must be chosen (`--model`, an earlier `/model`, or `GAMBIT_MODEL`) and its provider connected.
 - The run waits for background agents and goes on with their results. It does not wait for commands in the background: they end with it. When one that took too long still runs at the end, the model is told once and can wait for it.
-- `stream-json` prints `system` (init), `user`, `tool_use` and `tool_result` with `--verbose` (those of agents have `agent_id` and `agent`, its title; the result of a command has its `exit_code`), `stream_event` with partial messages, then `assistant` and `result`. `result` has `result`, `is_error`, `duration_ms`, `model`, `total_cost_usd` and `usage`. The last two are those of the whole run, with agents, workflows, searches, summaries and auto-review, but without what the conversation had cost before (`-c`, `--resume`).
+- `stream-json` prints `system` (init), `user`, `tool_use` and `tool_result` with `--verbose` (those of agents have `agent_id` and `agent`, its title; the result of a command has its `exit_code`), `stream_event` with partial messages, then `assistant` and `result`. `result` has `result`, `is_error`, `duration_ms`, `model`, `total_cost_usd`, `usage` and `steps` (how often the conversation asked the model, without agents and summaries). Cost and usage are those of the whole run, with agents, workflows, searches, summaries and auto-review, but without what the conversation had cost before (`-c`, `--resume`).
 - The exit code is 0 when it worked, otherwise not 0.
 - `/agents`, `/auto-review`, `/compact`, `/context`, `/cost`, `/export`, `/goal`, `/hooks`, `/import` (only lists), `/lsp`, `/mcp`, `/memory`, `/permissions`, `/plugins`, `/recap`, `/rename`, `/review`, `/sandbox`, `/settings`, `/skill`, `/swarm`, `/team`, `/tree`, `/workflow`, own commands, `!command` and `# note` work here too.
 
@@ -91,7 +93,7 @@ Type `/` for the list. Commands written as files are in it too.
 | `/clear` (`/reset`, `/new`) | Start a new conversation |
 | `/model [id]`, `/connect [provider]`, `/themes` | Choose a model, a provider, the colours |
 | `/mode [mode]` | Change the permission mode |
-| `/resume` | Open a saved conversation |
+| `/resume` | Open a saved conversation. Typing searches the titles and, from three letters on, what was said, but not thinking, output of tools or attached files |
 | `/compact [what matters]` | Summarize older messages now |
 | `/context` | Show what fills the model's window, and what would free room |
 | `/cost` | Show what the conversation cost, and today and the last 30 days |
@@ -161,6 +163,8 @@ PNG, JPEG, GIF, WebP and BMP up to 20 MB work, AVIF does not. Images are drawn i
 
 The sidebar shows todos, changes, running work and cost. It needs 112 columns.
 
+**Notifications:** while the terminal is not in front, Gambit calls the user when it asks something, and when work of 10 seconds or more has ended. `/settings notifications desktop|bell|off`. The terminal has to tell whether it is in front; tmux needs `focus-events on` and `bell`. A hook for `Notification` takes the place of the calls it is for. Terminals that know OSC 7501 are also told whether Gambit is idle, at work, waiting, done or failed.
+
 ## Side conversations
 
 `/side <question>` opens a view of its own, marked `SIDE`, that knows the conversation up to then. The main turn goes on. It can only read: files, searches, language servers and the web. More questions go to the same one. `Esc` closes it and stops only its own answer; `/side` alone opens the last one again. Nothing of it enters the main conversation, and it is not saved. It ends with the conversation it was asked in. Its cost counts there, in a line of its own.
@@ -172,6 +176,15 @@ The sidebar shows todos, changes, running work and cost. It needs 112 columns.
 ## Context and costs
 
 - When the window is 85% full, older messages are summarized. The user's requests, active skills, the plan, todos and running work are kept. `compactionModel` in `config.json` lets another model write the summary.
+- When a model turns a request down as too long, Gambit summarizes and asks again, up to three times in a row, and remembers the smaller window until it is closed. When no summary can be written now, the conversation stays as it is.
 - `/context` shows estimates, and what the provider counted for the last request.
 - OpenRouter tells the real cost. OpenAI, Anthropic, Bedrock and a custom provider are worked out from list prices (a custom server may also report its own cost). Requests without a known price add nothing to the total, so no limit stops them. ChatGPT, Codex, Z.AI, LM Studio and Ollama count as nothing.
 - At the spending limit Gambit asks whether to raise it, lift it or stop. A `-p` run stops.
+
+## What was sent to the model: `gambit trace`
+
+`gambit trace [conversation-id]` writes a page about a conversation, by default the newest of the project, and opens it in the browser: each request, what changed since the one before, cache, time and cost. `--list` prints the last 20 conversations with their ids. `--project` and `--all` make a page of what all conversations cost.
+
+- The system prompt, the tools and the exact requests are only there when they were recorded: `/settings trace on`, or `GAMBIT_TRACE=1` in the environment for one run. The status line then shows `recording`. Of `/side`, only numbers are recorded. Without a recording the page has messages, calls, results, tokens and costs.
+- `-o FILE` writes to another file, `--no-open` does not open it, `--saved` leaves out what was recorded, `--whole` cuts no long texts.
+- The page holds the whole conversation. Keys to providers and what looks like a well-known key are left out. The user should look at it before sharing it.

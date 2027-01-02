@@ -12,9 +12,9 @@ pub struct Target {
     pub display: str,
     /// Where it is after following links.
     real: str = "",
-    /// It is only reached because this call was permitted to. Then `path` has no link left either, and
-    /// `asked` is the path as the call names it.
+    /// It is only reached because this call was permitted to. Then `path` has no link left either.
     is_outside: bool = false,
+    /// The path as the call names it, in full.
     asked: str = "",
 }
 
@@ -56,7 +56,16 @@ fn is_inside(dir: str, at: gambit.paths.Located) -> bool needs { std.sys.Fs } {
 fn is_in_repository(ws: Workspace, at: gambit.paths.Located) -> bool needs { std.sys.Fs } { !ws.repository.is_empty() && gambit.paths.contains(ws.repository, ws.root) && is_inside(ws.repository, at) }
 
 /// What a result calls it: from the workspace when it is inside, and otherwise in full.
-fn target_of(ws: Workspace, at: gambit.paths.Located) -> Target { Target { display: gambit.paths.display(ws.root, at.full), path: at.full.clone(), real: at.real.clone() } }
+fn target_of(ws: Workspace, at: gambit.paths.Located) -> Target { Target { display: gambit.paths.display(ws.root, at.full), path: at.full.clone(), real: at.real.clone(), asked: at.full.clone() } }
+
+/// Whether a file or folder has another name than the one in the call, because of a link that is not one around
+/// the whole workspace. What the rules have said was about the place that the link led to at that moment.
+fn is_behind_link(root: str, full: str, real: str) -> bool needs { std.sys.Fs } {
+    !gambit.paths.same(full, real) && !gambit.paths.same(gambit.paths.display(root, full), gambit.paths.display(gambit.paths.locate(root, ".").real, real))
+}
+
+/// Whether `read` has to ask the rules again about what it opens; see `must_be_visible`.
+pub fn reads_link(ws: Workspace, path: str) -> bool needs { std.sys.Fs } { (try located(ws, path)) is .Ok(at) && is_behind_link(ws.root, at.full, at.real) }
 
 /// Has the vault look after a file that is opened, by the name in the call and by its real one: a link to a
 /// `.env` holds keys as well.
@@ -137,7 +146,7 @@ fn changeable(ws: Workspace, path: str) -> Target needs { std.sys.Fs } fails { T
 fn is_in_linked_skill(ws: Workspace, at: gambit.paths.Located) -> bool needs { std.sys.Fs } {
     // Whoever may not read the shelf gets none of its skills either, such as those who review a stranger's code.
     let shelves = ws.shelves.filter { shelf => ws.readable.any({ dir => gambit.paths.same(dir, shelf.dir) }) }
-    gambit.skills.linked_folders(shelves).any({ folder => gambit.paths.contains(folder, at.real) })
+    gambit.skills.linked_folders(shelves).any({ skill => gambit.paths.contains(skill.1, at.real) })
 }
 
 /// Like `editable`, but also allows the folders that may only be read, and the one place outside that was
@@ -148,7 +157,7 @@ pub fn readable(ws: Workspace, path: str) -> Target needs { std.sys.Fs } fails {
         fail ToolError { message: "Access denied: ${gambit.paths.to_slash(at.full)} ${HOLDS_KEYS}" }
     }
     if ws.readable.any({ dir => is_inside(dir, at) }) {
-        return Target { display: gambit.paths.to_slash(at.full), path: at.full, real: at.real }
+        return Target { display: gambit.paths.to_slash(at.full), ..target_of(ws, at) }
     }
     let target = target_of(ws, at)
     if is_plan(ws, at.full) || is_inside(ws.root, at) || ws.others.any({ dir => is_inside(dir, at) }) || is_in_repository(ws, at) || is_in_linked_skill(ws, at) {
@@ -160,7 +169,7 @@ pub fn readable(ws: Workspace, path: str) -> Target needs { std.sys.Fs } fails {
     if at.real != ws.permitted {
         fail ToolError { message: "Access denied: ${target.display} is another file now than the one that was permitted. Make the call again to ask for it." }
     }
-    Target { path: at.real.clone(), is_outside: true, asked: at.full, ..target }
+    Target { path: at.real.clone(), is_outside: true, ..target }
 }
 
 const HOLDS_KEYS: str = "holds keys, so no file tool shows or changes it."
@@ -301,22 +310,34 @@ fn is_folder(target: Target) -> bool needs { std.sys.Fs } { (try std.sys.Fs.stat
 
 fn read_path(ws: Workspace, args: ReadArgs, visible: |str, str| -> bool) -> str needs { Drafts, std.sys.Fs } fails { ToolError } {
     let target = readable(ws, args.path)?
-    must_be_visible(target, visible)?
+    must_be_visible(ws, target, visible)?
     if is_folder(target) {
-        return list_folder(target, args)?
+        let listed = list_folder(target, args)?
+        must_be_there(ws, target)?
+        return listed
     }
-    let _ = stat_file(target)?
+    let stat = stat_file(target)?
     let first = std.num.max(args.offset ?? 1, 1) - 1
     let size = std.num.max(args.limit ?? DEFAULT_READ_LIMIT, 1)
     let until = if size < std.u64.MAX - first { first + size } else { std.u64.MAX }
     learn_of(ws, target)
+    let note = ""
     let FilePage { rows, total } = match Drafts.recall(target.real) {
         .Some(text) => page_of(ws.vault.hide_lines(text.clone()), first, until),
-        .None => try { read_page(target.path, first, until, ws.vault)? } catch {
-            std.sys.IoError { kind, .. } => fail unread(target, kind),
-            std.Malformed { .. } => fail not_text(target),
+        .None => if hides_size(target, stat) {
+            let (text, is_cut) = read_start(target)?
+            if is_cut {
+                note = "\n(The file does not say how large it is, so only its first ${MAX_UNSIZED / 1_000_000} MB was read.)"
+            }
+            page_of(ws.vault.hide_lines(text), first, until)
+        } else {
+            try { read_page(target.real, first, until, ws.vault)? } catch {
+                std.sys.IoError { kind, .. } => fail unread(target, kind),
+                std.Malformed { .. } => fail not_text(target),
+            }
         },
     }
+    must_be_there(ws, target)?
     let (from, to) = page(total, args.offset, args.limit, target.display, "lines")?
     let footer = if to < total {
         "(Showing lines ${from + 1}-${to} of ${total}. Use offset=${to + 1} to continue.)"
@@ -324,14 +345,46 @@ fn read_path(ws: Workspace, args: ReadArgs, visible: |str, str| -> bool) -> str 
         "(End of file - total ${total} lines)"
     }
     let body = std.text.join(rows, "\n")
-    clip("<path>${target.display}</path>\n<type>file</type>\n<content>\n${body}\n\n${footer}\n</content>", MAX_RESULT_CHARS)
+    clip("<path>${target.display}</path>\n<type>file</type>\n<content>\n${body}\n\n${footer}${note}\n</content>", MAX_RESULT_CHARS)
 }
 
-/// Asks the rules once more about a file outside, now that nothing can change where its name leads.
-fn must_be_visible(target: Target, visible: |str, str| -> bool) fails { ToolError } {
-    if target.is_outside && !visible(target.asked, target.real) {
+/// Asks the rules once more where a link has led to. It can have turned since they were asked about the call, and
+/// from here on only `target.real` is opened.
+fn must_be_visible(ws: Workspace, target: Target, visible: |str, str| -> bool) needs { std.sys.Fs } fails { ToolError } {
+    if (target.is_outside || is_behind_link(ws.root, target.path, target.real)) && !visible(target.asked, target.real) {
         fail ToolError { message: "Access denied: ${target.display} may not be read by a permission rule." }
     }
+}
+
+/// Looks again after reading, before anything is told: a folder on the way can have become a link meanwhile.
+fn must_be_there(ws: Workspace, target: Target) needs { std.sys.Fs } fails { ToolError } {
+    if gambit.paths.locate(ws.root, target.real, ws.folders()).real != target.real {
+        fail ToolError { message: "Access denied: ${target.display} became another file while it was read. Make the call again." }
+    }
+}
+
+/// As much as is read of a file that does not say how large it is.
+const MAX_UNSIZED: u64 = 1_000_000
+
+/// Some files of the system say that they are empty and have no end, such as `/proc/self/pagemap`.
+fn hides_size(target: Target, stat: std.sys.Stat) -> bool { stat.len == 0 || (!(std.os.target() is .Windows) && ["/proc", "/sys"].any({ dir => gambit.paths.contains(dir, target.real) })) }
+
+/// The beginning of such a file, and whether there is more.
+fn read_start(target: Target) -> (str, bool) needs { std.sys.Fs } fails { ToolError } {
+    let data = std.bytes.Bytes.new()
+    try {
+        let fd = std.sys.Fs.open(target.real, .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        while data.len() <= MAX_UNSIZED && std.sys.Fs.read_at(fd, data.len(), MAX_UNSIZED + 1 - data.len(), mut data)? > 0 {}
+    } catch {
+        std.sys.IoError { kind, .. } => fail unread(target, kind)
+    }
+    let is_cut = data.len() > MAX_UNSIZED
+    let all = data.view_of()
+    let text = std.bytes.to_str(all[..if is_cut { std.bytes.utf8_safe_prefix_len(all, MAX_UNSIZED) } else { all.len() }]) catch {
+        std.Malformed { .. } => fail not_text(target)
+    }
+    (text, is_cut)
 }
 
 fn unread(target: Target, kind: std.sys.IoKind) -> ToolError { ToolError { message: "${if kind is .NotFound { "File not found" } else { "Cannot read file" }}: ${target.display}" } }
@@ -339,7 +392,15 @@ fn unread(target: Target, kind: std.sys.IoKind) -> ToolError { ToolError { messa
 fn not_text(target: Target) -> ToolError { ToolError { message: "Cannot read ${target.display}: file is not valid UTF-8" } }
 
 fn read_text(target: Target) -> str needs { std.sys.Fs } fails { ToolError } {
-    if stat_file(target)?.len > MAX_WHOLE {
+    let stat = stat_file(target)?
+    if hides_size(target, stat) {
+        let (text, is_cut) = read_start(target)?
+        if is_cut {
+            fail ToolError { message: "${target.display} does not say how large it is, and has more than ${MAX_UNSIZED / 1_000_000} MB. Use bash for it." }
+        }
+        return text
+    }
+    if stat.len > MAX_WHOLE {
         fail ToolError { message: "${target.display} is larger than ${MAX_WHOLE / 1_000_000} MB. Use bash for it." }
     }
     // It can have grown, or be another one since.
