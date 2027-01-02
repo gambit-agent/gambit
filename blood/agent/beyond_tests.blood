@@ -28,7 +28,8 @@ priv fn outcome_of(name: str, mode: gambit.permissions.Mode, rules: str, tools: 
     provide { Frontend.InMode(mode, judge) } {
         match clear_call(cfg, .None, active, call) {
             .Ok(_) => "runs",
-            .Err((result, _)) => result.text.clone(),
+            // The reason. What follows from it stands below.
+            .Err((result, _)) => result.text.lines()[0].clone(),
         }
     }
 }
@@ -138,7 +139,7 @@ priv fn at_home(name: str, arguments: str, rules: str, hooks: gambit.hooks.Hooks
                 assert ready.about.arguments == ready.call.function.arguments
                 ("runs", ready.call.function.arguments.clone())
             }
-            .Err((result, _)) => (result.text.clone(), ""),
+            .Err((result, _)) => (result.text.lines()[0].clone(), ""),
         }
     }
 }
@@ -227,6 +228,33 @@ test "a short name of Windows passes no rule" {
                 let .Err((result, _)) = provide { Frontend.InMode(.AutoAccept, judge) } { clear_call(cfg, .None, [], call) } else { assert false; return }
                 assert result.text.starts_with(said)
             }
+        }
+    }
+}
+
+/// Leaves the file `/asked` when somebody looks for the folder `~`.
+layer std.sys.Fs.Asked: std.sys.Fs needs { std.sys.Fs } {
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } {
+        if path.contains("~") {
+            std.sys.Fs.write("/asked", [])?
+        }
+        std.sys.Fs.stat(path)?
+    }
+    ..
+}
+
+test "nobody looks at the path of a tool that was not given" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", "/home/u")])?) } {
+        std.sys.Fs.make_dir_all("/w")?
+        let judge = gambit.permissions.Judge.new("/data", "/w")
+        let call = gambit.providers.ToolCall { id: "1", kind: "function", function: gambit.providers.FunctionCall { name: "read", arguments: "{\"path\":\"~/a.md\"}" } }
+        for (tools, is_asked) in [(["grep"].to_vec(), false), (["read"].to_vec(), true)] {
+            let cfg = AgentConfig { workspace: gambit.tools.Workspace { root: "/w", home: "/home/u" }, model: "m", judge: .Some(judge.clone()), tools: .Some(tools.clone()) }
+            provide { std.sys.Fs.Asked } {
+                let _ = cfg.plain_arguments("read", call.function.arguments)
+                assert provide { Frontend.InMode(.AutoAccept, judge) } { clear_call(cfg, .None, [], call) }.is_ok() == is_asked
+            }
+            assert std.sys.Fs.exists("/asked")? == is_asked
         }
     }
 }

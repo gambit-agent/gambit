@@ -146,7 +146,7 @@ pub enum Chore {
     /// Write the conversation as Markdown.
     Export { session: str, model: str, argument: str },
     /// Tell what fills the window of the model.
-    Context { session: str, model: str, window: u64, mode: gambit.permissions.Mode },
+    Context { session: str, model: str, window: (u64, u64), mode: gambit.permissions.Mode },
     /// Connect with what the user typed. `trusting` leaves out the check whether it is any good.
     Connect { provider: str, typed: str, trusting: bool },
     /// Sign in on a web page.
@@ -232,7 +232,10 @@ pub enum Msg {
     NoModels { reason: str },
     /// The settings as they are now, and what came of a change. `changed` is the setting that was saved,
     /// or empty.
-    Settings { rows: Vec<gambit.launch.SettingRow>, changed: str, note: str, ok: bool },
+    Settings { rows: Vec<gambit.launch.SettingRow>, changed: str, note: str, ok: bool, compact: Option<gambit.config.CompactRules> = .None },
+    /// From when on messages are summarized, as it counts after each request. `learned` is the window `model`
+    /// proved to have when it turned one down, or 0.
+    Summaries { rules: gambit.config.CompactRules, model: str, learned: u64 },
     /// Whether the turn that begins is recorded: somebody may have changed the file.
     Recording { is_on: bool },
     /// All providers have been asked.
@@ -327,6 +330,7 @@ pub struct Setup {
     pub themes: Vec<Palette> = [],
     pub show_thinking: bool = false,
     pub sidebar: bool = true,
+    pub compact: gambit.config.CompactRules = gambit.config.CompactRules {},
     /// Whether requests to models are recorded, and what `GAMBIT_TRACE` says about it, which comes first.
     pub recording: bool = false,
     pub recording_now: Option<bool> = .None,
@@ -534,8 +538,8 @@ pub struct AppState {
     pub paused: bool = false,
     pub drawer: Option<Drawer> = .None,
     pub recording: bool = false,
-    /// What the board knows of it.
-    pub recording_told: bool = false,
+    /// What the board does not know of it yet.
+    pub recording_wish: Option<bool> = .None,
     pub recording_now: Option<bool> = .None,
     pub sidebar: bool = true,
     pub todos: Vec<gambit.tools.Todo> = [],
@@ -578,6 +582,15 @@ pub struct AppState {
     pub settings_note: str = "",
     pub settings_failed: bool = false,
     pub setting_index: u64 = 0,
+    /// The setting whose value is being typed in the dialog, or empty.
+    pub setting_typed: str = "",
+    /// What of it was last sent to be saved.
+    pub setting_sent: str = "",
+    pub setting_input: tui.TextInputState,
+    /// From when on messages are summarized.
+    pub compact: gambit.config.CompactRules = gambit.config.CompactRules {},
+    /// Windows that models proved to have, when those are smaller than their lists say.
+    pub learned: Vec<(str, u64)> = [],
     /// The list on the screen was opened in that dialog, for this setting. Empty for the conversation.
     pub from_settings: bool = false,
     pub setting_for: str = "",
@@ -619,6 +632,8 @@ pub fn new_state(move setup: Setup) -> AppState {
     AppState {
         input: tui.TextInputState.multiline(),
         picker_query: tui.TextInputState.single_line(),
+        setting_input: tui.TextInputState.single_line(),
+        compact: setup.compact,
         form_input: tui.TextInputState.multiline(),
         connect_input: tui.TextInputState.single_line(),
         caller: Caller { caps: terminal.caps_from_term_env(terminal.Env {}) },
@@ -632,8 +647,8 @@ pub fn new_state(move setup: Setup) -> AppState {
         show_thinking: setup.show_thinking,
         sidebar: setup.sidebar,
         recording: setup.recording,
+        recording_wish: .Some(setup.recording),
         recording_now: setup.recording_now,
-        recording_told: setup.recording,
         session: setup.session.clone(),
         goal: setup.goal.clone(),
         title: setup.title.clone(),
@@ -763,7 +778,7 @@ pub fn apply_msg(mut s: AppState, move msg: Msg) {
             s.paused = interrupted || error.is_some()
             s.interrupted = interrupted
             // A side conversation can have failed meanwhile.
-            s.signal.outcome = if interrupted { .Idle } else if error.is_some() || s.signal.outcome == .Failed { .Failed } else if s.signal.counts { .Done } else { .Idle }
+            s.signal.outcome = if s.signal.outcome == .Failed || (error.is_some() && !interrupted) { .Failed } else if interrupted { .Idle } else if s.signal.counts { .Done } else { .Idle }
             if context > 0 {
                 s.context = std.num.max(context, s.overhead)
             }
@@ -825,8 +840,21 @@ pub fn apply_msg(mut s: AppState, move msg: Msg) {
                 s.picker_loading = false
             }
         }
-        .Settings { rows, changed, note, ok } => take_settings(mut s, rows, changed, note, ok),
-        .Recording { is_on } => s.recording = is_on,
+        .Settings { rows, changed, note, ok, compact } => {
+            if compact is .Some(rules) {
+                s.compact = rules.clone()
+            }
+            take_settings(mut s, rows, changed, note, ok)
+        }
+        .Summaries { rules, model, learned } => {
+            s.compact = rules.clone()
+            s.learned.retain { one => one.0 != model }
+            if learned > 0 {
+                s.learned.push((model.clone(), learned))
+            }
+        }
+        // This can be older than what was set since. Until the board is asked, rather too much is shown than too little.
+        .Recording { is_on } => s.recording = s.recording || is_on,
         .Hosts { model, hosts } => take_hosts(mut s, model, hosts),
         .Providers(rows) => take_providers(mut s, rows),
         .Connected(name) => {

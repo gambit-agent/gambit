@@ -12,7 +12,12 @@ fn collect_requests(before: str, older: Vec<gambit.providers.Message>, max: u64)
     if !before.is_empty() {
         all = before.split(REQUEST_SEPARATOR)
     }
+    let names = tool_names(older)
     for message in older {
+        // What the user chose is a request as well.
+        if message.role == "tool" && tool_of(names, message) == "askUserQuestion" {
+            all.push("[Answer to a question]\n${text_of(message).trim()}")
+        }
         if is_request(message) {
             // When and in which mode it was sent no longer matters.
             let text = text_of(message)
@@ -48,12 +53,13 @@ fn collect_requests(before: str, older: Vec<gambit.providers.Message>, max: u64)
 
 /// The files a call changes.
 fn changed_files(call: gambit.providers.ToolCall) -> Vec<str> {
-    let name = call.function.name
+    let real = call.about()
+    let name = real.name
     let changes = name == "edit" || name == "write" || name == "patchFile" || name == "editFile" || name == "writeFile"
     if !changes {
         return []
     }
-    let arguments = std.json.Cursor.new(call.function.arguments)
+    let arguments = std.json.Cursor.new(real.arguments)
     let path: Option<str> = arguments.opt_str("path") ?? .None
     if path is .Some(file) {
         return [file.clone()]
@@ -71,21 +77,32 @@ fn changed_files(call: gambit.providers.ToolCall) -> Vec<str> {
     out
 }
 
-/// The files changed last, the latest at the end.
-fn collect_files(before: str, older: Vec<gambit.providers.Message>) -> str {
+/// The file a call reads.
+fn read_files(call: gambit.providers.ToolCall) -> Vec<str> {
+    let real = call.about()
+    if real.name != "read" && real.name != "readFile" {
+        return []
+    }
+    let path: Option<str> = std.json.Cursor.new(real.arguments).opt_str("path") ?? .None
+    if path is .Some(file) { [file.clone()] } else { [] }
+}
+
+/// The files that `files_of` finds in the last calls, the latest at the end, without those in `known`.
+fn collect_files(before: str, older: Vec<gambit.providers.Message>, files_of: |gambit.providers.ToolCall| -> Vec<str>, known: str) -> str {
     let all: Vec<str> = []
     for line in before.lines() {
         all.push((if line.starts_with("- ") { line[2..].clone() } else { line.clone() }).trim().clone())
     }
     for message in older {
         for call in message.tool_calls {
-            all.append_move(changed_files(call))
+            all.append_move(files_of(call))
         }
     }
     let out: Vec<str> = []
+    let listed = known.lines()
     for i in 0..all.len() {
         let file = all[all.len() - 1 - i]
-        if out.len() < MAX_FILES && !file.is_empty() && !out.contains(file) {
+        if out.len() < MAX_FILES && !file.is_empty() && !out.contains(file) && !listed.contains("- ${file}") {
             out.push(file.clone())
         }
     }
@@ -132,7 +149,7 @@ fn tool_names(all: Vec<gambit.providers.Message>) -> Map<str, str> {
     let names: Map<str, str> = Map.new()
     for message in all {
         for call in message.tool_calls {
-            names.insert(call.id.clone(), call.function.name.clone())
+            names.insert(call.id.clone(), call.about().name.clone())
         }
     }
     names
