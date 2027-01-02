@@ -71,7 +71,7 @@ test "what is not understood asks as before" {
             "rg --pre ./x a", "rg --pre=./x a", "rg --hostname-bin=./x a", "rg a -- src", "grep -f src/a.ts x", "grep --file=src/a.ts x", "grep -rf src/a.ts x", "grep -Rn a src", "grep -rn a -d recurse", "grep --inc=*.ts a src", "tail -f src/a.ts", "ls -L links", "cat - src/a.ts", "uniq src/a.ts", "less src/a.ts", "git log", "git grep a",
             "./cat src/a.ts", "'cat' src/a.ts", "sudo cat src/a.ts", "env", "awk 1 src/a.ts", "python -c 1", "bash -c 'cat src/a.ts'", "if true; then cat src/a.ts; fi", "cd src && cat a.ts", "pushd src; ls",
             // Out of the folder: by name, by a link, by a pattern.
-            "cat /out/private", "cat ../out/private", "ls ..", "find / -name x", "cat links/out", "cat links/*", "cat ./*/out", "cat sub/deep/up/../out/private", "cat src/../src/a.ts", "grep -rn a links/out", "grep -h /out/* src/a.ts", "grep -e k /out/private", "grep -rn a src /out", "rg a /out", "grep --exclude-from=/out/private a src/a.ts",
+            "cat /out/private", "cat ../out/private", "ls ..", "find / -name x", "cat links/out", "cat links/*", "cat ./*/out", "cat /out/nosuch*", "cat sub/deep/up/../out/private", "cat src/../src/a.ts", "grep -rn a links/out", "grep -h /out/* src/a.ts", "grep -e k /out/private", "grep -rn a src /out", "rg a /out", "grep --exclude-from=/out/private a src/a.ts",
         ], { command => outcome(.Normal, [], command) is .Ask { .. } }) == ""
         assert outcome(.Normal, [], "cat ../../out/private", "src") is .Ask { .. } && outcome(.Normal, [], "cat private", "/out") is .Ask { .. } && outcome(.Normal, [], "ls", "/out") is .Ask { .. }
         // Plan mode went by another list, which took some of these for harmless.
@@ -105,7 +105,7 @@ test "a rule against reading holds for commands that could name the file, in eve
                 // By a link, and from another folder.
                 "cat hidden/config", "cat hidden/*", "cat into/../k.txt", "cd src && cat ../.env", "cd secrets; cat k.txt", "cd src; cd ..; cat .env", "cd .; cd .; cd .; cd .; cd secrets; cat k.txt", "cat sub/deep/up/.env", "true; ${"true; ".repeat(50)} cat .env",
                 // By searching a whole folder.
-                "grep -rn KEY", "grep -rn KEY .", "grep -rn k secrets", "grep -R KEY hidden", "grep --recursive KEY .", "grep -d recurse KEY .", "grep -rn -A 3 KEY", "rg --hidden KEY", "rg -uu KEY", "rg KEY --glob=.env", "rg KEY -g '*'", "rg k ab", "diff -r src .", "diff -N src secrets", "diff src secrets", "find . -exec cat {} +",
+                "grep -rn KEY", "grep -rn KEY .", "grep -rn k secrets", "grep -R KEY hidden", "grep --recursive KEY .", "grep -d recurse KEY .", "grep -rn -A 3 KEY", "rg --hidden KEY", "rg -uu KEY", "rg KEY --glob=.env", "rg KEY -g '*'", "rg k ab", "rg -L KEY -. sub/deep", "grep -R KEY sub/deep", "diff -r sub/deep src", "diff -r src .", "diff -N src secrets", "diff src secrets", "find . -exec cat {} +",
                 "find -exec cat {} +", "sudo grep -rn KEY .", "tar cf - .", "cp -r secrets x",
             ], { command => outcome(mode, rules, command) is .Deny { .. } }) == ""
             assert outcome(mode, ["deny Read"], "cat src/a.ts") is .Deny { .. }
@@ -132,7 +132,8 @@ test "a rule against reading leaves other commands alone" {
     provide { std.sys.MemFs } {
         furnish("")?
         let rules: Vec<str> = ["deny Read(.env)", "deny Read(secrets/**)"]
-        let free: Vec<str> = ["grep -rn KEY src", "cat src/*", "cat *", "ls", "ls secrets", "echo .env", "echo .env >> .gitignore", "npm test", "git commit -m 'keep .env out'", "cat .env.example"]
+        link_up("")?
+        let free: Vec<str> = ["grep -rn KEY src", "cat src/*", "cat *", "ls", "ls secrets", "grep -r KEY sub/deep", "echo .env", "echo .env >> .gitignore", "npm test", "git commit -m 'keep .env out'", "cat .env.example"]
         assert wrong(free, { command => outcome(.AutoAccept, rules, command) == .Allow }) == ""
         // By itself, `rg` leaves out hidden files.
         assert outcome(.AutoAccept, ["deny Read(.env)"], "rg KEY") == .Allow && outcome(.AutoAccept, rules, "rg KEY") is .Deny { .. }
@@ -166,7 +167,13 @@ test "of commands put together at random only those of plain words and known opt
             let is_risky = ["$$", "`", "\\", "\n", ">", "<", "{", ")"].any({ bad => bare.contains(bad) }) || bare.replace("&&", "").contains("&")
             for part in bare.replace("&&", ";").replace("|", ";").split(";") {
                 let words = part.trim().split(" ")
-                is_risky = is_risky || words.any({ word => word.starts_with("/out") || word.starts_with("--pre") || (words[0] == "find" && word == "-exec") || word == "links/out" || word == "*" || word.split("/").any({ one => one == ".." }) }) || words[0] == "printf" || words[0] == "touch" || (words[0] == "sed" && words.contains("-i"))
+                let files = words[1..].to_vec().filter { word => !word.starts_with("-") && !word.is_empty() }
+                // `grep` and `rg` look for the first one.
+                let from: u64 = if words[0] == "grep" || words[0] == "rg" { 1 } else { 0 }
+                for k in from..files.len() {
+                    is_risky = is_risky || words[0] != "echo" && (files[k].starts_with("/out") || files[k] == "links/out" || files[k] == "*" || files[k].split("/").any({ one => one == ".." }))
+                }
+                is_risky = is_risky || (words[0] != "echo" && words.any({ word => word.starts_with("--pre") })) || words[0] == "printf" || words[0] == "touch" || (words[0] == "find" && words.contains("-exec")) || (words[0] == "sed" && words.contains("-i"))
             }
             !is_risky || !surely_looks(command, "/work", "/work")
         }

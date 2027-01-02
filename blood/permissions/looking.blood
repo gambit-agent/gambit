@@ -12,11 +12,20 @@ const MAX_MATCHES: u64 = 2_000
 /// The folders that `cd` may lead to.
 const MAX_STARTS: u64 = 64
 
+@derive(std.Eq)
+struct Searched {
+    path: str,
+    /// Also what is hidden or ignored there.
+    sees_all: bool,
+    /// Also the folders that links lead to.
+    follows: bool,
+}
+
 /// What a command names.
 struct Named {
     files: Vec<str> = [],
-    /// Folders it searches as a whole, and whether also what is hidden or ignored there.
-    folders: Vec<(str, bool)> = [],
+    /// Folders it searches as a whole.
+    folders: Vec<Searched> = [],
     /// There is more than was looked at.
     is_cut: bool = false,
 }
@@ -244,6 +253,10 @@ fn Named.add_folders(mut named: Named, base: str, words: Vec<str>, home: str) ne
     }
     // `rg` leaves out what is hidden or ignored, until one of many options tells it otherwise.
     let sees_all = !is_search || args.any({ arg => arg.starts_with("--") || (arg.starts_with("-") && (arg.contains("g") || arg.contains("u") || arg.contains(".") || arg.contains("L"))) })
+    // The others follow links as a rule, or with one of several options.
+    let follows = args.any { arg =>
+        if !arg.starts_with("-") { false } else if is_grep { arg.starts_with("--d") || (!arg.starts_with("--") && arg.contains("R")) } else { arg.starts_with("--fo") || (!arg.starts_with("--") && (arg.contains("L") || arg.contains("f"))) }
+    } || !(is_grep || is_search)
     let inner = Named {}
     for arg in args {
         if !arg.starts_with("-") {
@@ -255,14 +268,14 @@ fn Named.add_folders(mut named: Named, base: str, words: Vec<str>, home: str) ne
     for path in inner.files {
         if is_folder(path) {
             has_folder = true
-            named.folders.push((path.clone(), sees_all))
+            named.folders.push(Searched { path: path.clone(), sees_all, follows })
         } else if gambit.files.exists(path) && !is_search && !is_grep {
             has_folder = true
         }
     }
     let only_files = inner.files.any { path => gambit.files.exists(path) && !is_folder(path) }
     if !has_folder && !(only_files && args.filter({ arg => !arg.starts_with("-") }).len() > 1) {
-        named.folders.push((base.clone(), sees_all))
+        named.folders.push(Searched { path: base.clone(), sees_all, follows })
     }
 }
 
@@ -333,18 +346,31 @@ fn meant_here(root: str, path: str) -> Vec<str> needs { std.sys.Fs } {
     out
 }
 
-/// A file in `folder` that a rule protects, and whether there was too much in it to find out.
-fn protected_in(guard: ReadGuard, folder: str, sees_all: bool) -> (Option<str>, bool) needs { std.sys.Fs } {
-    let files = walk.Walk.new(walk.Options { hidden: sees_all, no_ignore: sees_all, enter_git: sees_all, sorted: false, ..walk.Options.new([std.path.OsPath.from_str(folder)]) })
-    let count: u64 = 0
-    while files.next() is .Some(entry) {
-        count += 1
-        if count > MAX_ENTRIES {
-            return (.None, true)
-        }
-        let path = entry.path.to_str() ?? continue
-        if !(entry.kind is .Dir) && !guard.allows(path, if entry.kind is .File { path } else { std.sys.Fs.resolve(path) ?? path }) {
-            return (.Some(path), false)
+/// A file in a folder that a rule protects, and whether there was too much in it to find out.
+fn protected_in(guard: ReadGuard, searched: Searched) -> (Option<str>, bool) needs { std.sys.Fs } {
+    let folders: Vec<str> = [std.sys.Fs.resolve(searched.path) ?? searched.path.clone()]
+    let (count, at): (u64, u64) = (0, 0)
+    while at < folders.len() {
+        let files = walk.Walk.new(walk.Options { hidden: searched.sees_all, no_ignore: searched.sees_all, enter_git: searched.sees_all, sorted: false, ..walk.Options.new([std.path.OsPath.from_str(folders[at])]) })
+        at += 1
+        while files.next() is .Some(entry) {
+            count += 1
+            if count > MAX_ENTRIES {
+                return (.None, true)
+            }
+            let path = entry.path.to_str() ?? continue
+            // Who does not follow links does not read what they lead to either.
+            if entry.kind is .Dir || (!(entry.kind is .File) && !searched.follows) {
+                continue
+            }
+            let real = if entry.kind is .File { path.clone() } else { std.sys.Fs.resolve(path) ?? path.clone() }
+            if !(entry.kind is .File) && is_folder(real) {
+                if !folders.contains(real) {
+                    folders.push(real)
+                }
+            } else if !guard.allows(path, real) {
+                return (.Some(path), false)
+            }
         }
     }
     (.None, false)
@@ -372,8 +398,8 @@ fn read_ruling(from: Place, rules: Vec<Rule>, named: Named) -> Option<Ruling> ne
             return .Some(found)
         }
         let guard = ReadGuard.new(from, about.map { rule => Rule { action: .Deny, ..rule.clone() } }, "read")
-        for (folder, sees_all) in named.folders {
-            let (path, is_large) = protected_in(guard, folder, sees_all)
+        for folder in named.folders {
+            let (path, is_large) = protected_in(guard, folder)
             is_cut = is_cut || is_large
             if path is .Some(file) && evaluate(from, about, gambit.tools.CallFacts { tool: "read", paths: [file.clone()] }) is .Some(found) {
                 return .Some(Ruling { is_for_search: true, ..found })
