@@ -19,7 +19,16 @@ const WHOLE_FAILED: u64 = 16_000
 const WHOLE_LOOK: u64 = COMMAND_BYTES + FRAME_BYTES
 /// A web page, or what an MCP server answered.
 const WHOLE_FETCHED: u64 = 16_000
-/// A file that was read without saying which part, and what is left of a longer one.
+/// What a search found, and what is left of more: some of it for every file. Searching again with a
+/// narrower pattern is as easy as opening a file, so there is none.
+const WHOLE_SEARCH: u64 = 10_000
+const SEARCH_PART: u64 = 6_000
+const SEARCH_ROW: u64 = 200
+/// From here on the name of a file is not repeated on every line.
+const GROUPED_SEARCH: u64 = 2_000
+/// A file that was read without saying which part, and what is left of a longer one. Smaller ones are not
+/// worth it: whoever names a file mostly needs it, and an outline instead of 3,500 tokens costs more than it
+/// saves as soon as the file is opened again in about two of three cases.
 const WHOLE_FILE: u64 = 45_000
 const FILE_HEAD: u64 = 30_000
 /// What an edit has changed. The model has just written it.
@@ -208,6 +217,92 @@ fn shorten_file(arguments: str, text: str) -> Option<str> {
     .Some("${text[..end]}\n\n(Lines 1-${next - 1} are shown, and there are more. Use offset=${next} to continue, or grep for the part you need.)\n</content>")
 }
 
+/// What was found in one file, as `line:text`.
+struct Hits {
+    name: str,
+    rows: Vec<str> = [],
+}
+
+/// Where the name of the file ends in `name:line:text`.
+fn name_end(row: str) -> Option<u64> {
+    let from: u64 = 0
+    loop {
+        let at = row.find_from(":", from) ?? return .None
+        let end = at + 1
+        while end < row.len() && row.byte(end) >= '0' && row.byte(end) <= '9' {
+            end += 1
+        }
+        if at > 0 && end > at + 1 && end < row.len() && row.byte(end) == ':' {
+            return .Some(at)
+        }
+        from = at + 1
+    }
+}
+
+/// At most `most` rows of every file, or only how many there are when that is 0.
+fn hits_text(found: Vec<Hits>, most: u64) -> str {
+    let out = ""
+    for file in found {
+        if most == 0 {
+            out.push("${file.name}: ${file.rows.len()}\n")
+            continue
+        }
+        out.push("${if out.is_empty() { "" } else { "\n" }}${file.name}\n")
+        for i in 0..std.num.min(most, file.rows.len()) {
+            out.push("${file.rows[i]}\n")
+        }
+        if file.rows.len() > most {
+            out.push("(${file.rows.len() - most} more)\n")
+        }
+    }
+    out
+}
+
+/// Says the name of each file only once, and of a wide search only some lines for every file.
+fn shorten_search(text: str) -> Option<str> {
+    if text.len() <= GROUPED_SEARCH {
+        return .None
+    }
+    let found: Vec<Hits> = []
+    // Such as that there were more.
+    let others = ""
+    let count: u64 = 0
+    for row in text.lines() {
+        let .Some(at) = name_end(row) else {
+            others.push("${row}\n")
+            continue
+        }
+        if found.is_empty() || found[found.len() - 1].name != row[..at] {
+            found.push(Hits { name: row[..at].clone() })
+        }
+        let last = found.len() - 1
+        found[last].rows.push(row[at + 1..].clone())
+        count += 1
+    }
+    if found.is_empty() {
+        return .None
+    }
+    let whole = "${hits_text(found, std.u64.MAX)}${others}".trim_end().clone()
+    if whole.len() <= WHOLE_SEARCH {
+        return if whole.len() < text.len() { .Some(whole) } else { .None }
+    }
+    for i in 0..found.len() {
+        found[i].rows = found[i].rows.map { row => if row.len() > SEARCH_ROW { "${row[..row.floor_char_boundary(SEARCH_ROW)]}..." } else { row.clone() } }
+    }
+    let part = ""
+    for most in [200u64, 100, 50, 20, 10, 5, 3, 2, 1, 0] {
+        part = hits_text(found, most)
+        if part.len() <= SEARCH_PART {
+            break
+        }
+    }
+    // Hundreds of files do not fit even by their names.
+    if part.len() > SEARCH_PART {
+        part = "${part[..part[..part.floor_char_boundary(SEARCH_PART)].rfind("\n") ?? 0]}\n...\n"
+    }
+    .Some("${part}[Shortened: ${count} lines in ${found.len()} files fit${if others.is_empty() { "" } else { ", and the search ended early" }}. To see the others, grep again with a narrower pattern or path.]")
+}
+
 /// Takes a long diff out of the result of an edit, and keeps the places that were changed.
 fn shorten_change(text: str) -> Option<str> {
     let at = text.find("\n\nDiff:\n```diff\n") ?? return .None
@@ -234,6 +329,8 @@ fn shorten(cfg: AgentConfig, call: gambit.providers.ToolCall, result: gambit.too
     match gambit.tools.canonical_id(call.function.name) {
         "bash" => shorten_command(cfg, gambit.tools.call_facts(call.function.name, call.function.arguments).command, text, by_hook, room),
         "read" => shorten_file(call.function.arguments, text),
+        // In a saved file there is only one name, and that is left out already.
+        "grep" => if saved_target(cfg, "grep", call.function.arguments).is_some() { .None } else { shorten_search(text) },
         "edit" | "write" => shorten_change(text),
         "webFetch" => if by_hook { .None } else { shorten_page(cfg, text, result.whole) },
         name => if (name.starts_with("mcp__") || name == "call-mcp-tool" || name == "read-mcp-resource") && text.len() > WHOLE_FETCHED { shorten_text(cfg, text, !result.ok) } else { .None },
