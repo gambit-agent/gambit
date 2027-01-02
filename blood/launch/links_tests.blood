@@ -70,3 +70,37 @@ test "no reader of a project follows a link to another computer, trusted or not"
         }
     }
 }
+
+test "the user hears why a link is not read, and is asked to trust the folder only where that helps" {
+    if !(std.os.target() is .Windows) {
+        return
+    }
+    for (target, said, never) in [
+        ("${FAR}/a.md", "AGENTS.md is not read: it leads to another computer or a device", "Trust the folder"), ("C:/w/con", "AGENTS.md is not read: it is on another computer or is a device", "Trust the folder"),
+        ("AGENTS.md", "AGENTS.md is not read: it cannot be followed", "another computer"),
+    ] {
+        provide { std.sys.MemFs, std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", "C:/u"), ("USERPROFILE", "C:/u")])?), std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live } {
+            gambit.files.save("${FAR}/a.md", "x")?
+            std.sys.Fs.make_dir_all("C:/w/.git")?
+            std.sys.Fs.symlink(target, "C:/w/AGENTS.md")?
+            let notes = std.text.join(prepare_in("C:/w", .None, false)?.folder_notes(), "\n")
+            assert notes.contains(said) && !notes.contains(never)
+        }
+    }
+}
+
+test "a link out of a folder that is not trusted is read once it is" {
+    if std.os.target() is .Windows {
+        return
+    }
+    provide { gambit.hooks.Asker.Nobody, std.sys.MemFs, std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", "/u")])?), std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live } {
+        gambit.files.save("/u/more.md", "x")?
+        std.sys.Fs.make_dir_all("/w/.git")?
+        std.sys.Fs.symlink("/u/more.md", "/w/AGENTS.md")?
+        let ready = prepare_in("/w", .None, false)?
+        let notes = std.text.join(ready.folder_notes(), "\n")
+        assert notes.contains("AGENTS.md is a link to a file outside of this folder and not read") && notes.contains("Trust the folder")
+        ready.trust()
+        assert !std.text.join(ready.folder_notes(), "\n").contains("AGENTS.md")
+    }
+}
