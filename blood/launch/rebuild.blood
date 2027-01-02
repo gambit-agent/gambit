@@ -33,8 +33,8 @@ fn flag(record: gambit.session.Record, pick: gambit.session.Metadata -> Option<b
 
 fn is_answer(record: gambit.session.Record) -> bool { (record.role == "assistant" || record.role == "tool") && !flag(record, { data => data.toolInScript }) && !flag(record, { data => data.localOutput }) }
 
-/// A message in the form that the page reads.
-fn message_json(message: gambit.providers.Message, thinking: str) -> str {
+/// A message in the form that the page reads. `thought` is how many tokens the thinking in it has.
+fn message_json(message: gambit.providers.Message, thinking: str = "", thought: u64 = 0) -> str {
     let w = std.json.Writer.new()
     w.begin_object()
     w.field_str("role", message.role)
@@ -42,8 +42,15 @@ fn message_json(message: gambit.providers.Message, thinking: str) -> str {
     if !thinking.is_empty() {
         w.field_str("reasoning", thinking)
     }
+    if thought > 0 {
+        w.field_u64("thinking_tokens", thought)
+    }
     if message.tool_call_id is .Some(id) {
         w.field_str("tool_call_id", id)
+        // The model got all of it.
+        if (message.content ?? "").ends_with(gambit.session.CUT_NOTE) {
+            w.field_bool("is_cut", true)
+        }
     }
     if !message.tool_calls.is_empty() {
         w.field("tool_calls", message.tool_calls)
@@ -74,8 +81,36 @@ fn thinking_in(records: Vec<gambit.session.Record>) -> str {
     std.text.join(parts, "\n\n")
 }
 
+/// Whether what goes back to a provider in its own words has thinking in it, readable or not.
+fn has_thinking(original: gambit.providers.Original) -> bool {
+    let list = std.json.Value.parse(original.items) ?? return false
+    for i in 0..list.len() {
+        let .Some(item) = list.at_view(i) else { continue }
+        let kind = if item.get_view("type") is .Some(name) { (name.as_str() ?? "").clone() } else { "" }
+        if kind.starts_with("reasoning") || kind.contains("thinking") || item.get_view("reasoningContent").is_some() || item.get_view("reasoning_content").is_some() {
+            return true
+        }
+    }
+    false
+}
+
 /// Whether a model got its own thinking back.
-fn keeps_thinking(messages: Vec<gambit.providers.Message>) -> bool { messages.any { message => message.original.is_some() } }
+fn keeps_thinking(messages: Vec<gambit.providers.Message>) -> bool { messages.any { message => if message.original is .Some(original) { has_thinking(original) } else { false } } }
+
+/// How many tokens of an answer are not its words and calls, so thinking. Most providers show only a summary
+/// of that or nothing, but count it in the output. What can be seen is estimated at a token for four bytes.
+fn thought_tokens(output: u64, messages: Vec<gambit.providers.Message>) -> u64 {
+    let bytes: u64 = 0
+    for message in messages {
+        if message.role == "assistant" {
+            bytes += (message.content ?? "").len()
+            for call in message.tool_calls {
+                bytes += call.function.name.len() + call.function.arguments.len()
+            }
+        }
+    }
+    output - std.num.min(output, bytes / 4)
+}
 
 /// Whose requests are being looked for.
 struct Who {
@@ -110,9 +145,15 @@ fn Weaver.close(mut w: Weaver, mut pages: gambit.trace.Pages) {
     w.is_open = false
     let records = w.found[w.found.len() - 1].records.clone()
     let made = gambit.session.to_messages(records)
-    let thinking = if keeps_thinking(made) { thinking_in(records) } else { "" }
+    let (thinking, thought): (str, u64) = ("", 0)
+    if keeps_thinking(made) {
+        thinking = thinking_in(records)
+        if w.found[w.found.len() - 1].entry is .Some(entry) && w.found[w.found.len() - 1].is_sure {
+            thought = thought_tokens(entry.output, made)
+        }
+    }
     for i in 0..made.len() {
-        w.shown[w.epoch].push(pages.message(message_json(made[i], if i == 0 { thinking } else { "" })))
+        w.shown[w.epoch].push(pages.message(if i == 0 { message_json(made[i], thinking, thought) } else { message_json(made[i]) }))
     }
     w.messages.append_move(made)
 }
@@ -169,7 +210,7 @@ fn Weaver.take(mut w: Weaver, mut pages: gambit.trace.Pages, record: gambit.sess
         w.close(mut pages)
         w.messages = gambit.compaction.restore(w.messages, record.content, kept)
         w.epoch += 1
-        w.shown.push(w.messages.map { message => pages.message(message_json(message, "")) })
+        w.shown.push(w.messages.map { message => pages.message(message_json(message)) })
         w.last = std.num.max(w.last, at)
         return
     }
@@ -179,7 +220,7 @@ fn Weaver.take(mut w: Weaver, mut pages: gambit.trace.Pages, record: gambit.sess
     }
     w.close(mut pages)
     for message in made {
-        w.shown[w.epoch].push(pages.message(message_json(message, "")))
+        w.shown[w.epoch].push(pages.message(message_json(message)))
     }
     w.messages.append_move(made)
     w.last = std.num.max(w.last, at)

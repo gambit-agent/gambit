@@ -62,6 +62,27 @@ test "usage belongs to the answer that is saved after it" {
     }
 }
 
+/// Thinking as it is saved, with an item of this kind for the provider.
+priv fn kept(kind: str) -> str { "\"metadata\":{\"reasoningText\":\"A summary\",\"original\":{\"model\":\"openai:gpt\",\"items\":${std.json.encode("[{\"type\":\"${kind}\",\"encrypted_content\":\"x\"}]")},\"calls\":1}}" }
+
+priv fn thought(input: u64) -> str { used_line("05", "conversation", input).replace("\"output\":5", "\"output\":905") }
+
+test "costs without tokens, thinking and cut results are told" {
+    provide { std.sys.MemFs } {
+        keep_talk([said_line("00", "user", "Look"), said_line("05.1", "assistant", "", kept("reasoning")), tool_line("06", "a", "text a${gambit.session.CUT_NOTE}"), said_line("20.1", "assistant", "Done")],
+            [thought(100), used_line("07", "search", 0).replace("\"output\":5", "\"output\":0"), used_line("20", "conversation", 200)])?
+        let made = rebuild("/d", TALK, gambit.trace.Hidden {})
+        let whole = "${std.text.join(made.requests, "\n")}\n${std.text.join(made.parts, "\n")}"
+        // A search has no tokens, and was paid for all the same.
+        assert whole.split("\"gambit.cost_usd\":0.5").len() == 4 && whole.split("gen_ai.usage.input_tokens").len() == 3
+        // All of the 905 but the call, whose name and arguments have 19 letters.
+        assert whole.contains("\\\"reasoning\\\":\\\"A summary\\\"") && whole.contains("\\\"thinking_tokens\\\":901") && whole.split("is_cut").len() == 2
+        // Without thinking in what goes back, none is claimed.
+        keep_talk([said_line("00", "user", "Look"), said_line("05.1", "assistant", "", kept("message")), tool_line("06", "a", "text a")], [thought(100)])?
+        assert !std.text.join(rebuild("/d", TALK, gambit.trace.Hidden {}).parts, "\n").contains("thinking_tokens")
+    }
+}
+
 test "where the order does not tell, it is said" {
     provide { std.sys.MemFs } {
         // The TypeScript version wrote a call down while the answer still came.

@@ -85,11 +85,51 @@ const checks = {
     assert.match(row("a"), /\?5,000/)
     for (const tab of ["prompt", "tools", "raw"]) assert.match(look("a", tab), /not recorded/)
     // What the provider counted beyond the messages.
-    assert.match(look("a", "prompt"), /Prompt, tools and other, not recorded ~4,900/)
+    assert.match(look("a", "prompt"), /Not recorded, or missed by the estimate ~4,900/)
+    assert.match(say(".notices"), /they have a \? before them, and cost \$1\.00 together/)
     assert.match(look("a", "messages"), /Put together from the saved conversation/)
     assert.match(look("a", "raw"), /nothing to show as it was sent/)
     assert.match(look("b", "changes"), /Whether the prompt or the tools changed is not known/)
     assert.match(look("b", "prompt"), /No usage is saved for this answer/)
+  },
+  "the cost is that of the usage, with searches on the web and what has no place"() {
+    const saved = { "gambit.source": "saved", "gambit.numbers": "sure" }, search = id => ask(id, [], { more: { ...saved, "gambit.purpose": "search", "gambit.is_mute": true }, end: { "gambit.cost_usd": .25 } })
+    const lines = [...ask("a", ["hello"], { more: saved, input: 1000 }), ...search("s"), ...search("t")]
+    const { page, say, row, look } = open(lines, [], { source: "saved", spent: 1.5, searches: 2, searched: .5 })
+    assert.match(say(".totals"), /3 requests, 1,000 tokens in, .*, \$1\.50/)
+    assert.doesNotMatch(say(".totals"), /did not count|cannot be placed/)
+    assert.match(say(".costs"), /\$0\.500 of it is for 2 searches on the web, which have no tokens\./)
+    // Under the step that made it.
+    assert.equal(page.nodes.find(one => one.id === "s").parent.id, "a")
+    assert.doesNotMatch(row("s"), /~/)
+    assert.match(look("s", "prompt"), /Cost\$0\.250/)
+    // A recording has no searches, and here lacks another request.
+    assert.match(open(ask("a", ["hello"], { input: 1000 }), [], { spent: 3.5, searches: 1, searched: .5 }).say(".totals"), /\$3\.50.*\$0\.500 of it is for a search .* not recorded\. \$2\.00 of it cannot be placed/)
+  },
+  "what was not recorded is told apart, and is not all called prompt"() {
+    const user = text => ({ role: "user", content: text }), said = (text, thought) => ({ role: "assistant", content: text, ...(thought ? { thinking_tokens: thought } : {}) }), result = text => ({ role: "tool", tool_call_id: "1", content: text })
+    const talk = [user("x".repeat(400)), said("y".repeat(400), 500), result("z".repeat(4000)), said("y".repeat(400)), { ...result("z".repeat(4000)), is_cut: true }, said("y".repeat(400)), user("x".repeat(400))]
+    const build = (inputs, source = talk) => {
+      const parts = source.map((one, at) => ({ part: `m${at}`, text: JSON.stringify(one) })), lengths = [1, 3, 5, 7], lines = []
+      inputs.forEach((input, at) => {
+        const from = at ? lengths[at - 1] : 0, pieces = at ? parts.slice(from, lengths[at]).flatMap(one => [",", { part: one.part }]) : ['{"messages":[', { part: "m0" }, "]}"]
+        lines.push({ kind: "start", span_id: `q${at}`, start_time_unix_nano: now += 1e9, attributes: { "gambit.purpose": "conversation", "gambit.step": at + 1, "gambit.source": "saved", "gambit.numbers": "sure" }, pieces, ...(at ? { base: { span_id: `q${at - 1}`, first: 2 * from, last: 1 } } : {}) })
+        lines.push({ kind: "end", span_id: `q${at}`, end_time_unix_nano: now, status: { code: "ok" }, attributes: { "gen_ai.usage.input_tokens": input, "gen_ai.usage.output_tokens": 1 }, answer: {} })
+      })
+      return open(lines, parts, { source: "saved" })
+    }
+    const sizes = (page, span) => { const { base, unknown, thinking, messages, results, cut, over } = page.bySpan.get(span).read.sizes; return { base, unknown, thinking, messages, results, cut, over } }
+    // 300 more than the estimate in the second, 9,000 with the cut result, nothing in the last.
+    const { page, look } = build([10100, 12000, 22100, 22300])
+    assert.deepEqual(sizes(page, "q0"), { base: 10000, unknown: 0, thinking: 0, messages: 100, results: 0, cut: 0, over: 0 })
+    assert.deepEqual(sizes(page, "q1"), { base: 10000, unknown: 0, thinking: 500, messages: 200, results: 1000, cut: 0, over: 300 })
+    assert.deepEqual(sizes(page, "q2"), { base: 10000, unknown: 0, thinking: 500, messages: 300, results: 2000, cut: 9000, over: 300 })
+    assert.deepEqual(sizes(page, "q3"), { base: 10000, unknown: 0, thinking: 500, messages: 500, results: 2000, cut: 9000, over: 300 })
+    assert.match(look("q3", "prompt"), /Prompt and tools are about ~10,000.*~9,000 came with results that were cut.*~300 came with the messages.*That is not the prompt/)
+    // A provider that drops old thinking when the user speaks again.
+    assert.deepEqual(sizes(build([10100, 12000, 22100, 21800]).page, "q3"), { base: 10000, unknown: 0, thinking: 0, messages: 500, results: 2000, cut: 9000, over: 300 })
+    // Where it began with much text, nothing tells how large the prompt is.
+    assert.deepEqual(sizes(build([11000, 13000], [user("x".repeat(40000)), ...talk.slice(1)]).page, "q1"), { base: 0, unknown: 1400, thinking: 500, messages: 10100, results: 1000, cut: 0, over: 0 })
   },
   "requests that build on each other are the same as if each was whole"() {
     const text = at => `message ${at} ${"w".repeat(50)}`, part = at => ({ part: `p${at}` }), parts = Array.from({ length: 40 }, (_, at) => ({ part: `p${at}`, text: JSON.stringify({ role: at % 2 ? "assistant" : "user", content: text(at) }) }))

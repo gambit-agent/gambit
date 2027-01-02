@@ -3,7 +3,8 @@
 "use strict"
 
 const CUT = /\u0001cut:(\d+)$/
-const KINDS = [["unknown", "Prompt, tools and other, not recorded"], ["tools", "Tools"], ["prompt", "Prompt"], ["docs", "Project docs and memories"], ["messages", "Messages"], ["results", "Tool results"]]
+/** What a request is made of. Of one that was not recorded, `base` and what comes after the results is worked out from the counts. */
+const KINDS = [["base", "Prompt and tools, going by the first request"], ["unknown", "Not recorded, or missed by the estimate"], ["tools", "Tools"], ["prompt", "Prompt"], ["docs", "Project docs and memories"], ["thinking", "Thinking"], ["messages", "Messages"], ["results", "Tool results"], ["cut", "Results, beyond what is saved of them"], ["over", "Messages and results, beyond the estimate"]]
 const PURPOSES = { conversation: "Step", agent: "Step", side: "Side step", summary: "Summary", recap: "Recap", review: "Auto-review", cache: "Keep the cache", search: "Search" }
 const IMAGE_TOKENS = 1500
 const SHOWN_AT_ONCE = 40000
@@ -84,7 +85,7 @@ const blocksByKey = new Map()
 /** The same block every time the same is sent, so that comparing two requests is comparing objects. */
 function block(kind, role, text, more = {}) {
   text = typeof text === "string" ? text : text == null ? "" : JSON.stringify(text, null, 2)
-  const key = [kind, role, more.name || "", more.id || "", more.size || "", more.sealed || "", text].join("\0")
+  const key = [kind, role, more.name || "", more.id || "", more.size || "", more.sealed || "", more.isCut ? "cut" : "", text].join("\0")
   let known = blocksByKey.get(key)
   if (!known) {
     const gone = text.match(CUT), shown = gone ? `${text.slice(0, gone.index)}\n\n[${count(+gone[1])} more bytes are left out of this page. With --whole they are in it.]` : text
@@ -105,9 +106,9 @@ function pretty(text) { try { return JSON.stringify(JSON.parse(text), null, 2) }
 const sizeText = bytes => bytes < 1000 ? `${bytes} bytes` : bytes >= 1e6 ? `${(bytes / 1e6).toFixed(1)} MB` : `${count(Math.round(bytes / 1000))} kB`
 const imageText = data => `[Image, ${sizeText(Math.round((data || "").length * 3 / 4))}. It is in the raw request.]`
 
-function resultBlocks(role, id, content) {
+function resultBlocks(role, id, content, isCut) {
   const out = [], list = Array.isArray(content) ? content : [content]
-  out.push(block("result", role, plainText(Array.isArray(content) ? list.filter(one => !isObject(one) || "text" in one) : content), { id }))
+  out.push(block("result", role, plainText(Array.isArray(content) ? list.filter(one => !isObject(one) || "text" in one) : content), { id, isCut }))
   for (const one of list) if (isObject(one) && !("text" in one)) out.push(imageOf(one, "tool"))
   return out
 }
@@ -143,10 +144,15 @@ function messageBlocks(message) {
   if (type === "function_call_output") return resultBlocks("tool", message.call_id || "", message.output)
   if (type === "reasoning") return [block("thinking", "assistant", plainText(message.summary) || plainText(message.content), { sealed: message.encrypted_content ? String(message.encrypted_content).slice(-40) : "" })]
   const role = message.role || type || ""
-  if (role === "tool") return resultBlocks(role, message.tool_call_id || "", message.content)
+  if (role === "tool") return resultBlocks(role, message.tool_call_id || "", message.content, !!message.is_cut)
   const out = []
   const thought = message.reasoning_content ?? message.reasoning ?? message.thinking ?? plainText(message.reasoning_details)
-  if (thought || message.reasoning_details) out.push(block("thinking", role, thought || "", { sealed: message.reasoning_details ? JSON.stringify(message.reasoning_details).slice(-40) : "" }))
+  if (thought || message.reasoning_details || message.thinking_tokens) {
+    const made = block("thinking", role, thought || "", { sealed: message.reasoning_details ? JSON.stringify(message.reasoning_details).slice(-40) : "", size: message.thinking_tokens || "" })
+    // Often only a summary can be read, but all of it was counted.
+    made.tokens = Math.max(made.tokens, message.thinking_tokens || 0)
+    out.push(made)
+  }
   out.push(...contentBlocks(message.content, role))
   for (const call of message.tool_calls || []) out.push(block("call", role, json(call.function?.arguments), { name: call.function?.name || "", id: call.id || "" }))
   for (const image of message.pictures || []) out.push(block("image", role, `[Image ${image.name}, ${sizeText(image.bytes)}. It is saved with the conversation.]`))
@@ -176,6 +182,7 @@ const parse = text => { try { return JSON.parse(text) } catch { return null } }
 const valueOf = piece => piece.value !== undefined ? parse(piece.value) : once(`value ${piece.part}`, () => parse(partTexts.get(piece.part) ?? "null"))
 const nameOfPiece = piece => piece.part || `=${piece.value}`
 const isResult = part => part.kind === "result" || (part.kind === "image" && part.role === "tool")
+const isThought = part => part.kind === "thinking"
 const isPrompt = part => part.role === "system" || part.role === "developer"
 
 /**
@@ -184,13 +191,14 @@ const isPrompt = part => part.role === "system" || part.role === "developer"
  */
 class Tape {
   constructor(from, length) {
-    Object.assign(this, { from: from || null, shared: length || 0, names: [], blocks: [], ends: [], messages: [0], results: [0], lead: 0, sought: null, hit: Infinity })
+    Object.assign(this, { from: from || null, shared: length || 0, names: [], blocks: [], ends: [], messages: [0], results: [0], thinking: [0], lead: 0, sought: null, hit: Infinity })
     if (!from) return
     this.names = from.names.slice(0, length)
     this.ends = from.ends.slice(0, length)
     this.blocks = from.blocks.slice(0, length ? from.ends[length - 1] : 0)
     this.messages = from.messages.slice(0, length + 1)
     this.results = from.results.slice(0, length + 1)
+    this.thinking = from.thinking.slice(0, length + 1)
     this.lead = Math.min(from.lead, length)
   }
   add(piece) {
@@ -200,8 +208,7 @@ class Tape {
     this.names.push(name)
     for (const one of made) this.blocks.push(one)
     this.ends.push(this.blocks.length)
-    this.messages.push(this.messages.at(-1) + (isLead ? 0 : made.reduce((total, one) => total + (isResult(one) ? 0 : one.tokens), 0)))
-    this.results.push(this.results.at(-1) + (isLead ? 0 : made.reduce((total, one) => total + (isResult(one) ? one.tokens : 0), 0)))
+    for (const [name, isOne] of [["results", isResult], ["thinking", isThought], ["messages", one => !isResult(one) && !isThought(one)]]) this[name].push(this[name].at(-1) + (isLead ? 0 : sum(made.filter(isOne))))
   }
   /** How many blocks the first `length` messages have. */
   end(length) { return length ? this.ends[length - 1] : 0 }
@@ -289,11 +296,9 @@ function read(request) {
     out.broken = out.broken || !!before?.broken || (!request.isMute && out.frame.isBroken)
   }
   const { frame, tape, length } = out, lead = Math.min(tape.lead, length)
-  out.sizes = { unknown: 0, ...frame.sizes, messages: tape.messages[length], results: tape.results[length] }
+  out.sizes = { base: 0, unknown: 0, ...frame.sizes, thinking: tape.thinking[length], messages: tape.messages[length], results: tape.results[length], cut: 0, over: 0 }
   if (lead) measurePrompt(tape.blocks.slice(0, tape.end(lead)), out.sizes)
   out.seen = sizesOf(out.sizes)
-  // What a provider counted beyond the messages that are saved is everything else it was sent.
-  const counted = request.end?.["gen_ai.usage.input_tokens"]
   out.total = out.seen
   Object.defineProperties(out, {
     tools: { get: () => frame.tools }, rest: { get: () => frame.rest },
@@ -305,12 +310,34 @@ function read(request) {
   return out
 }
 const sizesOf = sizes => Object.values(sizes).reduce((a, b) => a + b, 0)
-/** For a request that was not recorded: what the provider counted beyond what is saved. */
-function settleUnknown(request) {
-  if (!request.isSaved || request.input === null) return
-  const { sizes } = request.read
-  sizes.unknown = Math.max(0, request.input - sizes.messages - sizes.results)
-  request.read.total = sizesOf(sizes)
+/**
+ * For a request that was not recorded: what the provider counted beyond what is saved. In the first request of a
+ * conversation that is nearly all prompt and tools, and those stay about the same. What is more later comes from
+ * the messages: the estimate is too low for them, or a result was cut when it was saved. How much a request grew
+ * tells which, and whether the provider still counts old thinking. `bases` has the first ones.
+ */
+function settleUnknown(one, thread, bases) {
+  const { sizes, tape, length } = one.read, seen = sizes.messages + sizes.results + sizes.thinking
+  const isFirst = !bases.has(thread)
+  // One that began with much text, or whose numbers may be another's, tells nothing about the prompt.
+  if (isFirst) bases.set(thread, !one.isMute && one.input !== null && one.numbers === "sure" && seen < one.input / 2 ? one.input - seen : null)
+  if (one.input === null) return
+  const first = bases.get(thread)
+  let before = one.base
+  while (before && before.input === null) before = before.base
+  if (one.isMute || first === null) sizes.unknown = Math.max(0, one.input - seen)
+  else {
+    const more = before?.grown ? one.input - before.input - (seen - before.grown.seen) : 0
+    let gone = Math.min(sizes.thinking, (before?.grown?.gone || 0) + Math.max(0, -more)), rest = one.input - seen + gone
+    if (rest < first) { const less = Math.min(sizes.thinking - gone, first - rest); gone += less; rest += less }
+    const isCut = more > 0 && tape.blocks.slice(tape.end(before.read.length), tape.end(length)).some(part => part.isCut)
+    one.grown = { seen, gone, cut: (before?.grown?.cut || 0) + (isCut ? more : 0) }
+    sizes.thinking -= gone
+    sizes.base = Math.max(0, Math.min(first, rest))
+    sizes.cut = Math.max(0, Math.min(rest - sizes.base, one.grown.cut))
+    sizes.over = Math.max(0, rest - sizes.base - sizes.cut)
+  }
+  one.read.total = sizesOf(sizes)
 }
 const sum = blocks => blocks.reduce((total, one) => total + one.tokens, 0)
 
@@ -404,7 +431,7 @@ function compare(before, now) {
     const most = Math.min(a.length, b.length), lead = Math.min(a.tape.lead, b.tape.lead, most)
     let same = a.tape === b.tape ? most : b.tape.from === a.tape ? Math.min(b.tape.shared, most) : 0
     while (same < most && a.tape.names[same] === b.tape.names[same]) same++
-    tokens += b.tape.messages[same] + b.tape.results[same]
+    tokens += b.tape.messages[same] + b.tape.results[same] + b.tape.thinking[same]
     at += Math.max(0, b.tape.end(same) - b.tape.end(lead))
     // Within the next one some of its blocks can still be the same.
     let i = b.tape.end(same), j = a.tape.end(same)
@@ -554,7 +581,7 @@ const state = { search: "", purpose: "", errors: false, chosen: null, tab: "prom
 const TABS = [["prompt", "Prompt"], ["tools", "Tools"], ["messages", "Messages"], ["changes", "Changes"], ["answer", "Answer"], ["raw", "Raw"]]
 
 {
-  const last = new Map()
+  const last = new Map(), bases = new Map()
   for (const one of requests) {
     // Two Gambits can work in one conversation. Each goes on from its own last request, and begins from the other's.
     const wide = `${one.agent} ${one.purpose === "cache" ? "conversation" : one.purpose}`, thread = `${wide} ${one.run}`
@@ -564,8 +591,10 @@ const TABS = [["prompt", "Prompt"], ["tools", "Tools"], ["messages", "Messages"]
     one.output = one.end?.["gen_ai.usage.output_tokens"] ?? null
     one.cost = one.end?.["gambit.cost_usd"] ?? null
     one.failed = one.end?.status.code === "error"
-    if (one.isSaved && !one.input && !one.output) one.input = one.cached = one.output = one.cost = null
-    settleUnknown(one)
+    if (one.isSaved && !one.input && !one.output) one.input = one.cached = one.output = null
+    // A search on the web is paid for and has no tokens.
+    one.isSearch = one.purpose === "search" && one.input === null && one.cost !== null
+    if (one.isSaved) settleUnknown(one, wide, bases)
     // One that failed before it was read has left nothing in the cache.
     if (!one.failed || one.input !== null || !one.before) { last.set(thread, one); last.set(wide, one) }
   }
@@ -632,7 +661,7 @@ function buildTree() {
         step = made
         turns.set(one.run, turn)
         steps.set(one.run, step)
-      } else if (one.purpose === "review" && step) put(step, made)
+      } else if ((one.purpose === "review" || one.isSearch) && step) put(step, made)
       else if (one.purpose === "summary" && turn && next && next.step > 1) put(turn, made)
       else if (one.purpose === "cache" && turn) put(turn, made)
       else put(home, made)
@@ -743,7 +772,7 @@ function rowOf(one, scale, most) {
   const name = [one.kind === "turn" && h("span", { class: "asks", "aria-hidden": "true" }, "\u203a "), h("span", { class: "title" }, request ? purposeText(request) : pieces(one.name)), request && extraText(request) && h("span", { class: "note" }, extraText(request)),
     request?.failed ? h("span", { class: "bad why" }, request.end.status.message || request.end["error.type"]) : calls ? h("span", { class: "note" }, calls) : request && !STEPS.test(request.purpose) ? null : !request ? h("span", { class: "note" }, one.note || plural(one.requests.length, "request")) : h("span", { class: "note" }, firstLine(request.end?.answer.text) || (request.isMute ? "only the numbers are saved" : request.attributes["gambit.note"] ? "no answer is saved" : request.end ? request.end["gambit.is_stopped"] ? "stopped by the user" : "" : "no end was recorded"))]
   const broke = request && isBroken(request), cells = [
-    h("span", { class: "c in" }, input === null ? guess(read(request).total) : request ? `${request.numbers === "unsure" ? "?" : ""}${count(input)}` : one.requests.some(each => each.input !== null) ? short(input) : `~${short(one.requests.reduce((sum, each) => sum + read(each).total, 0))}`),
+    h("span", { class: "c in" }, request?.isSearch ? "" : input === null ? guess(read(request).total) : request ? `${request.numbers === "unsure" ? "?" : ""}${count(input)}` : one.requests.some(each => each.input !== null) ? short(input) : `~${short(one.requests.reduce((sum, each) => sum + read(each).total, 0))}`),
     h("span", { class: `c cached${broke ? " broke" : ""}` }, input ? percent(cached / input) : "")]
   if (state.rows === "time") cells.push(timeBar(one, scale))
   else if (state.rows === "input") cells.push(request ? bar(request, most) : h("span"))
@@ -766,6 +795,7 @@ function tipOf(one) {
   const words = wordsOf(request), out = [[`${purposeText(request)}, ${clock(request.at)}`]]
   if (request.numbers === "unsure") out.push(["Whether these numbers belong to this step is not certain"])
   if (request.input !== null) out.push(["Input", count(request.input)], ["From the cache", `${count(request.cached)} (${percent(request.cached / Math.max(1, request.input))})`], ["New", count(request.input - request.cached)], ["Output", count(request.output)], ["Cost", money(request.cost)])
+  else if (request.isSearch) out.push(["Cost", money(request.cost)])
   if (words !== null) out.push(["Until the first word", took(words), "wait"], ["Writing", took(endOf(request) - request.at - words), "write"])
   else if (request.isMute && request.isSaved) out.push(["How long it took is not saved"])
   else if (request.end) out.push([request.isSaved ? "Until the answer, at most" : "Until the answer", took(endOf(request) - request.at), "wait"])
@@ -808,7 +838,7 @@ function drawList() {
     ...(state.rows === "time" ? [track] : state.rows === "input" ? [h("span", { class: "c for" }, "What it is made of")] : ["New", "Output", "Cost", "Took"].map(name => h("span", { class: "c" }, name))))
   const lines = h("div", { class: "grid", "aria-hidden": "true" }, h("span", { class: "axis" }))
   if (state.rows === "time") { for (const tick of track.children) { const line = h("span", { class: "gridline" }); line.style.left = tick.style.left; lines.firstChild.append(line) } tree.prepend(lines) }
-  key.replaceChildren(...(state.rows === "time" ? (isSavedPage ? [["wait", "Until the answer, at most"], ["run", "Tools at work"]] : [["wait", "Waiting for the model"], ["write", "Model writes"], ["run", "Tools at work"]]).map(([name, text]) => h("li", null, h("span", { class: `dot ${name}` }), text)) : state.rows === "input" ? [...KINDS.filter(([kind]) => isSavedPage ? /unknown|messages|results/.test(kind) : kind !== "unknown").map(([kind, name]) => h("li", null, h("span", { class: `dot k-${kind}` }), name)), h("li", null, h("span", { class: "dash same" }), isSavedPage ? "from the cache" : "sent before"), h("li", null, h("span", { class: "dash fresh" }), isSavedPage ? "not from the cache" : "new, or behind a change")] : []))
+  key.replaceChildren(...(state.rows === "time" ? (isSavedPage ? [["wait", "Until the answer, at most"], ["run", "Tools at work"]] : [["wait", "Waiting for the model"], ["write", "Model writes"], ["run", "Tools at work"]]).map(([name, text]) => h("li", null, h("span", { class: `dot ${name}` }), text)) : state.rows === "input" ? [...KINDS.filter(([kind]) => requests.some(one => read(one).sizes[kind] > 0)).map(([kind, name]) => h("li", null, h("span", { class: `dot k-${kind}` }), name)), h("li", null, h("span", { class: "dash same" }), isSavedPage ? "from the cache" : "sent before"), h("li", null, h("span", { class: "dash fresh" }), isSavedPage ? "not from the cache" : "new, or behind a change")] : []))
   counted.textContent = state.visible.length === requests.length ? "" : `${count(state.visible.length)} of ${count(requests.length)}`
   mark(false)
 }
@@ -924,7 +954,7 @@ function drawCharts() {
     isSavedPage ? chart("Time", "seconds from what was saved last before it until the answer", list, [{ name: "Until the answer, at most", kind: "wait", values: list.map(one => (endOf(one) - one.at) / 1000) }], { format: value => `${+value.toFixed(value < 10 ? 2 : 0)} s` }) :
     chart("Time", "seconds for each request", list, [{ name: "Waiting for the model", kind: "wait", values: list.map(one => (wordsOf(one) ?? endOf(one) - one.at) / 1000) }, { name: "Model writes", kind: "write", values: list.map(one => wordsOf(one) === null ? 0 : (endOf(one) - one.at - wordsOf(one)) / 1000) }], { format: value => `${+value.toFixed(value < 10 ? 2 : 0)} s` }),
     chart("Output", "tokens of each answer", list, [{ name: "Output", kind: "write", values: list.map(one => one.output || 0) }], { height: 70 }),
-    chart("Cost", `${money(costs.at(-1))} by the end, added up`, list, [{ name: "Spent so far", kind: "line-cost", values: costs }], { kind: "line", height: 70, format: money, hasTimes: true }))
+    chart("Cost", `${money(costs.at(-1))} for these steps, added up`, list, [{ name: "Spent so far", kind: "line-cost", values: costs }], { kind: "line", height: 70, format: money, hasTimes: true }))
 }
 
 // ---- One request -------------------------------------------------------------------------------
@@ -942,7 +972,8 @@ function drawDetail() {
     fact("Input", `${one.numbers === "unsure" ? "? " : ""}${count(one.input)} tokens`, `${count(one.cached)} from the cache, ${count(one.input - one.cached)} new`)
     fact("Output", `${count(one.output)} tokens`)
     fact("Cost", money(one.cost))
-  } else fact("Input", one.isSaved ? "not known" : `${guess(total)} tokens`, one.isSaved ? "" : "the provider did not count them")
+  } else if (one.isSearch) fact("Cost", money(one.cost), "a search on the web. It has no tokens")
+  else fact("Input", one.isSaved ? "not known" : `${guess(total)} tokens`, one.isSaved ? "" : "the provider did not count them")
   const first = end?.["gen_ai.response.time_to_first_chunk"], byte = end?.["gambit.time_to_first_byte"]
   if (one.isSaved) fact("Time", one.isMute ? "not saved" : `${took(end.at - one.at)} at most`, one.isMute ? "" : "from what was saved last before it")
   else fact("Time", end ? took(end.at - one.at) : "no end was recorded", first ? `first word after ${took(first * 1000)}` : byte && !one.failed ? `answer began after ${took(byte * 1000)}` : "")
@@ -998,9 +1029,18 @@ const lacks = (...said) => h("div", { class: "empty" }, said.map(text => h("p", 
 const HOW_TO = recorded.about.has_recording ? "Without --saved the page has what was recorded." : "To have it from now on, turn recording on: /settings trace on, or GAMBIT_TRACE=1 for one run."
 const definedProvider = one => one.isSaved ? "" : one.provider
 
+/** What is known of the tokens beyond those of the messages. */
+function restText(sizes) {
+  if (sizes.unknown) return `The rest, ${guess(sizes.unknown)}, is the prompt, the tools, and what the estimate of the messages misses. How much each of them is cannot be told, because the first request with numbers had many messages already.`
+  const more = sizes.messages + sizes.results ? sizes.over / (sizes.messages + sizes.results) : 0
+  return [`Prompt and tools are about ${guess(sizes.base)}: so much had the first request beyond its messages, and they stay about the same.`,
+    sizes.cut > 0 && `About ${guess(sizes.cut)} came with results that were cut when they were saved.`,
+    sizes.over > 0 && `Another ${guess(sizes.over)} came with the messages after that, ${percent(more)} on top of the estimate. That is not the prompt. The estimate takes a token for every four bytes, and code, line numbers, paths and JSON have more. Images, notes for a single request, tools that were loaded later and thinking that was too long to save are in it, too.`].filter(Boolean).join(" ")
+}
+
 function promptView(one) {
   if (one.isMute) return lacks("Only the numbers of this request are kept.")
-  if (one.isSaved) return lacks("The system prompt was not recorded, and Gambit saves it nowhere else.", one.input === null ? "" : `The provider counted ${count(one.input)} tokens. The messages that are saved make up ${guess(read(one).seen)} of them. The rest, ${guess(read(one).sizes.unknown)}, is the prompt, the tools, and whatever the estimate of the messages is off by.`, HOW_TO)
+  if (one.isSaved) return lacks("The system prompt was not recorded, and Gambit saves it nowhere else.", one.input === null ? "" : `The provider counted ${count(one.input)} tokens. The messages that are saved make up ${guess(read(one).seen)} of them, going by the estimate.`, one.input === null ? "" : restText(read(one).sizes), HOW_TO)
   const { system, total } = read(one)
   if (!system.length) return h("p", { class: "empty" }, "This request has no system prompt.")
   const old = one.before ? new Set(read(one.before).system.flatMap(part => sectionsOf(part.text)).map(part => part.text.trim())) : null
@@ -1320,12 +1360,22 @@ function oneOf(label, choices, now, take) {
 
 const columns = h("div", { class: "columns", "aria-hidden": "true" }), key = h("ul", { class: "legend key" })
 
+const costOf = list => list.reduce((sum, one) => sum + (one.cost || 0), 0)
+/** What the conversation cost by its usage, and how much of that has no place among the requests to models. */
+function costText(about) {
+  const shown = costOf(requests), spent = about.spent || shown, other = spent - shown - (isSavedPage ? 0 : about.searched || 0), out = []
+  if (about.searches) out.push(`${money(about.searched)} of it is for ${about.searches === 1 ? "a search" : `${count(about.searches)} searches`} on the web, which ${about.searches === 1 ? "has" : "have"} no tokens${isSavedPage ? "" : " and are not recorded"}.`)
+  if (other > .005) out.push(`${money(other)} of it cannot be placed: it is for requests that are not in this page.`)
+  if (other < -.005) out.push(`The requests in this page cost ${money(-other)} more than the saved usage says.`)
+  return [`, ${money(spent)}`, out.join(" ")]
+}
+
 /** What everybody has to know who looks at the page, or passes it on. */
 function notices(about) {
-  const unsure = requests.filter(one => one.isSaved && one.numbers === "unsure").length, none = requests.filter(one => one.isSaved && one.numbers === "none").length
+  const doubtful = requests.filter(one => one.isSaved && one.numbers === "unsure"), unsure = doubtful.length, none = requests.filter(one => one.isSaved && one.numbers === "none").length
   return h("div", { class: "notices" },
     about.source === "saved" && h("p", { class: "unknown" }, h("b", null, about.has_recording ? "The recording is left out of this page." : "This conversation was not recorded."), " The page is made from what is saved of every conversation: messages, calls, results, times, tokens and costs are real. The system prompt, the tools and the exact requests are not saved anywhere, so they are missing.",
-      unsure > 0 && ` Of ${plural(unsure, "request")} it is not certain which step the numbers belong to: they have a ? before them.`, none > 0 && ` For ${plural(none, "answer")} no usage is saved.`),
+      unsure > 0 && ` Of ${plural(unsure, "request")} it is not certain which step the numbers belong to: they have a ? before them, and cost ${money(costOf(doubtful))} together.`, none > 0 && ` For ${plural(none, "answer")} no usage is saved.`),
     about.missing > 0 && h("p", { class: "unknown" }, `${plural(about.missing, "request")} of this conversation ${about.missing === 1 ? "was" : "were"} not recorded and ${about.missing === 1 ? "is" : "are"} missing here. gambit trace ${about.conversation} --saved shows all of them, without prompt and tools.`),
     about.left_out > 0 && h("p", { class: "unknown" }, `Long texts are cut: ${sizeText(about.left_out)} are left out to keep the page small. Their sizes still count. With --whole everything is in it.`),
     h("p", { class: "note" }, about.source === "overview" ? "This page has the titles and the costs of your conversations. Look at it before you pass it on." : "This page holds the whole conversation, with what was read in files. Keys that Gambit knows are left out. Look at it before you pass it on."))
@@ -1348,7 +1398,7 @@ function start() {
     document.documentElement.style.colorScheme = isDark ? "light" : "dark"
     look.textContent = isDark ? "Dark colours" : "Light colours"
   } }, matchMedia("(prefers-color-scheme: dark)").matches ? "Light colours" : "Dark colours")
-  const input = total("input"), cached = total("cached"), uncounted = requests.filter(one => one.input === null), guessed = uncounted.reduce((sum, one) => sum + read(one).total, 0)
+  const input = total("input"), cached = total("cached"), uncounted = requests.filter(one => one.input === null && !one.isSearch), [cost, places] = costText(about), guessed = uncounted.reduce((sum, one) => sum + read(one).total, 0)
   const help = h("details", { class: "help" }, h("summary", null, "About the numbers, and keys"), h("div", null,
     h("p", null, "Input, cache and output are the provider's own counts. A ~ marks an estimate: a token for every four bytes of text, as in /context, and 1,500 for an image. Where the provider counted the whole request, a place in it is worked out as a share of that count."),
     h("p", null, "Under Time, a bar shows when a request was sent, how long the model took to begin, and how long it wrote. What follows is its tools at work, up to the next request. Every turn begins at 0, and all are drawn to the same scale. Under Input, a bar is as long as the input. The line below it is grey for what the request before had sent already, and red for what comes after the first change. A provider reads tools first, then the prompt, then the messages, and its cache is good up to the first letter that differs. Other providers than Anthropic do not say in which order they read, so there it is a good guess."),
@@ -1356,7 +1406,7 @@ function start() {
     h("p", null, h("kbd", null, "j"), " ", h("kbd", null, "k"), ": next and previous request. Arrows: through the tree, and open or close. ", h("kbd", null, "z"), ": only the time of this turn or agent. ", h("kbd", null, "t"), " ", h("kbd", null, "c"), ": timeline and charts. ", h("kbd", null, "1"), " to ", h("kbd", null, "6"), ": the tabs. ", h("kbd", null, "/"), ": search. ", h("kbd", null, "o"), ": open or close all. ", h("kbd", null, "Esc"), ": back to the list.")))
   const head = h("header", { class: "top" },
     h("div", { class: "name" }, h("h1", null, about.title || "Conversation"), h("p", { class: "note" }, `${about.project}. Made by Gambit ${about.version}.`)),
-    h("p", { class: "totals" }, `${plural(requests.length, "request")}, ${short(input)} tokens in, `, h("b", null, `${input ? percent(cached / input) : "0%"} from the cache`), `, ${short(total("output"))} out, ${money(total("cost"))}`, failed > 0 && h("span", { class: "bad" }, `, ${plural(failed, "error")}`), uncounted.length > 0 && h("span", { class: "note uncounted" }, `The provider did not count ${plural(uncounted.length, "request")}${guessed ? `, about ${guess(guessed)} tokens` : ""}.`)),
+    h("p", { class: "totals" }, `${plural(requests.length, "request")}, ${short(input)} tokens in, `, h("b", null, `${input ? percent(cached / input) : "0%"} from the cache`), `, ${short(total("output"))} out${cost}`, failed > 0 && h("span", { class: "bad" }, `, ${plural(failed, "error")}`), uncounted.length > 0 && h("span", { class: "note uncounted" }, `The provider did not count ${plural(uncounted.length, "request")}${guessed ? `, about ${guess(guessed)} tokens` : ""}.`), places && h("span", { class: "note uncounted costs" }, places)),
     h("div", { class: "filters" }, search, purpose, errors, look, counted), help,
     notices(about), recorded.damaged > 0 && h("p", { class: "problem" }, `${plural(recorded.damaged, "line")} of the files could not be read and ${recorded.damaged === 1 ? "is" : "are"} left out.`))
   root = buildTree()
