@@ -136,6 +136,16 @@ fn note_in(message: gambit.providers.Message) -> str {
     kept[0..kept.find("\n${LOADED}") ?? kept.len()].trim_end().clone()
 }
 
+/// The call that one through `useTool` is about.
+fn plain_call(call: gambit.providers.ToolCall) -> gambit.providers.FunctionCall {
+    if call.function.name != USE_TOOL || (try gambit.tools.parse_args<UseToolArgs>(call.function.arguments)) is .Err(_) {
+        return call.function.clone()
+    }
+    let args = gambit.tools.parse_args<UseToolArgs>(call.function.arguments) catch { gambit.tools.ToolError { .. } => return call.function.clone() }
+    let given = args.arguments ?? std.json.Value.Null
+    gambit.providers.FunctionCall { name: args.name.clone(), arguments: if given.as_str() is .Some(text) { text } else { given.encode() } }
+}
+
 /// What the model knows by now: how the conversation began, and what it heard or did since.
 fn known_by(start: Start, messages: Vec<gambit.providers.Message>) -> Vec<Part> {
     let known = start.parts.clone()
@@ -145,8 +155,9 @@ fn known_by(start: Start, messages: Vec<gambit.providers.Message>) -> Vec<Part> 
             learn(mut known, note)
         }
         for call in message.tool_calls {
-            let is_saved = call.function.name == "writeMemory"
-            if (is_saved || call.function.name == "deleteMemory") && (std.json.Cursor.new(call.function.arguments).opt_str("name") ?? .None) is .Some(memory) {
+            let real = plain_call(call)
+            let is_saved = real.name == "writeMemory"
+            if (is_saved || real.name == "deleteMemory") && (std.json.Cursor.new(real.arguments).opt_str("name") ?? .None) is .Some(memory) {
                 let at = find_part(known, "memories")
                 if at < known.len() {
                     known[at].lines.retain { line => !line.contains("**${memory}**") }
@@ -255,10 +266,10 @@ fn settle_start(cfg: AgentConfig, board: Option<Board>, outside: Vec<gambit.prov
 }
 
 /// What a prompt brings along: the subsystems it needs, unless they were loaded before.
-fn load_for(cfg: AgentConfig, waiting: Vec<gambit.providers.ToolDef>, messages: Vec<gambit.providers.Message>) -> str {
+fn load_for(cfg: AgentConfig, waiting: Vec<gambit.providers.ToolDef>, messages: Vec<gambit.providers.Message>, mode: str) -> str {
     let wanted = cfg.given.loads.clone()
     // The user can turn to Plan mode at any time. Then the way out of it has to be there.
-    if cfg.can_ask && cfg.me.is_empty() && cfg.hooks.mode == "plan" {
+    if cfg.can_ask && cfg.me.is_empty() && mode == hook_mode(.Plan) {
         wanted.push("plan")
     }
     if wanted.is_empty() || waiting.is_empty() {
@@ -299,5 +310,6 @@ fn still_needed(cfg: AgentConfig, messages: Vec<gambit.providers.Message>, windo
             parts.push("These were loaded and had to go. Load them again with ${FIND_TOOLS} when you need them: ${std.text.join(loaded.map { one => one.0.clone() }, ", ")}")
         }
     }
-    std.text.join(parts, "\n\n")
+    // It is the last part of a summary, and nothing in it may look like its beginning.
+    std.text.join(parts, "\n\n").replace("still_valid>", "still-valid>")
 }

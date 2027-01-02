@@ -22,13 +22,14 @@ pub fn hook_mode(mode: gambit.permissions.Mode) -> str {
     }
 }
 
-/// What a mode means. Beside the mode in every message and not in the instructions, where a change of it
-/// would cost everything that is cached.
-pub fn mode_meaning(mode: gambit.permissions.Mode) -> str {
+/// What a mode means, for a run in which somebody answers or `nobody` does. Beside the mode in every message
+/// and not in the instructions, where a change of it would cost everything that is cached.
+pub fn mode_meaning(mode: gambit.permissions.Mode, nobody: bool = false) -> str {
+    let asks = if nobody { "refused, because nobody can answer" } else { "shown to the user for approval" }
     match mode {
-        .Normal => "edits, commands and delegation ask the user",
+        .Normal => "edits, commands and delegation are ${asks}",
         .Plan => "read-only research, plus writing the plan file",
-        .AcceptEdits => "file edits and read-only commands run, anything else asks the user",
+        .AcceptEdits => "file edits and read-only commands run, anything else is ${asks}",
         .AutoAccept => gambit.prompt.UNREVIEWED.clone(),
     }
 }
@@ -40,15 +41,55 @@ fn mode_now(cfg: AgentConfig, board: Option<Board>) -> str {
     if cfg.unattended.is_some() { cfg.hooks.mode.clone() } else { hook_mode(shared.state.with { mut state => state.mode }) }
 }
 
-/// Tells a run that the user has changed the mode while it works. `told` is the one it knows of.
-fn hear_mode(cfg: AgentConfig, board: Option<Board>, mut told: str) -> Option<str> {
-    if cfg.start is .Full || cfg.side || mode_now(cfg, board) == told {
+const MODES: [gambit.permissions.Mode; 4] = [.Normal, .Plan, .AcceptEdits, .AutoAccept]
+const MODE_IS_NOW: str = "[Gambit status notice, not written by the user]\nThe permission mode is now "
+const MODE_THEN: str = "\nPermission mode: "
+
+/// The mode that the model was told last, by its name for hooks. Read from the messages: what was said there
+/// counts, also after one of them was taken back or a summary took their place. Empty when it was never told.
+fn told_mode(messages: Vec<gambit.providers.Message>) -> str {
+    for back in 1..messages.len() + 1 {
+        let message = messages[messages.len() - back]
+        if message.role != "user" {
+            continue
+        }
+        let text = message.content ?? ""
+        // What the user pastes cannot stand behind the context of the message.
+        let said: str = if text.starts_with(MODE_IS_NOW) {
+            text[MODE_IS_NOW.len()..].clone()
+        } else if text.trim_end().ends_with("</turn_context>") && (try text.rfind("\n<turn_context>\n")) is .Ok(at) && (try text.find_from(MODE_THEN, at)) is .Ok(place) {
+            text[place + MODE_THEN.len()..].clone()
+        } else {
+            continue
+        }
+        for mode in MODES {
+            if said.starts_with(mode_name(mode)) {
+                return hook_mode(mode)
+            }
+        }
+    }
+    ""
+}
+
+/// Tells a run the mode when it is not the one it knows of. `first` is the one it began with, for those that are
+/// not told with a message.
+fn hear_mode(cfg: AgentConfig, board: Option<Board>, messages: Vec<gambit.providers.Message>, first: str) -> Option<str> {
+    if cfg.start is .Full || cfg.side {
         return .None
     }
-    told = mode_now(cfg, board)
-    for mode in [gambit.permissions.Mode.Normal, gambit.permissions.Mode.Plan, gambit.permissions.Mode.AcceptEdits, gambit.permissions.Mode.AutoAccept] {
-        if hook_mode(mode) == told {
-            return .Some("${NOTICE}The permission mode is now ${mode_name(mode)}: ${mode_meaning(mode)}.")
+    let now = mode_now(cfg, board)
+    let told = told_mode(messages)
+    if told.is_empty() {
+        // A summary may have been all that was left of it.
+        told = if messages.any({ message => gambit.compaction.is_summary(message) }) && cfg.me.is_empty() { "" } else { first.clone() }
+    }
+    if now == told {
+        return .None
+    }
+    for mode in MODES {
+        if hook_mode(mode) == now {
+            let plan = if mode is .Plan && !cfg.workspace.plan.is_empty() { " Plan file: ${cfg.workspace.plan}" } else { "" }
+            return .Some("${MODE_IS_NOW}${mode_name(mode)}: ${mode_meaning(mode, cfg.unattended.is_some())}.${plan}")
         }
     }
     .None
@@ -64,6 +105,9 @@ fn refusal_text(cfg: AgentConfig, reason: str) -> str {
     if cfg.start is .Full || cfg.side || reason == CANCELLED_RESULT || reason.contains("unsandboxed: true") {
         return reason.clone()
     }
+    // What the reason says itself is not said again.
+    let way = if reason.contains("another way") { "" } else { "${NO_WAY_AROUND} " }
+    let help = if !reason.contains(" by auto-review: ") { RULES_ARE_THEIRS.clone() } else if cfg.unattended.is_some() { "" } else { "The user can allow it once with `/approve`." }
     // On a line of its own: the user sees the first.
-    "${reason.trim_end()}\n${NO_WAY_AROUND} ${RULES_ARE_THEIRS}"
+    "${reason.trim_end()}\n${way}${help}".trim_end().clone()
 }
