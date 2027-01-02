@@ -389,3 +389,85 @@ pub fn latest(data_dir: str, root: str) -> Option<str> needs { std.sys.Fs } {
     }
     if found is .Some((id, _)) { .Some(id.clone()) } else { .None }
 }
+
+/// A saved conversation as it is listed, or `.None` when there is none with this id.
+pub fn summary(data_dir: str, id: str) -> Option<Summary> needs { std.sys.Fs } {
+    if !is_id(id) {
+        return .None
+    }
+    summarize(id, read_records(gambit.paths.join(gambit.paths.join(conversations_dir(data_dir), id), "transcript.jsonl")) ?? [])
+}
+
+/// The project a saved conversation belongs to, or `.None` when it does not say.
+pub fn project_of(data_dir: str, id: str) -> Option<str> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(gambit.paths.join(gambit.paths.join(conversations_dir(data_dir), id), "meta.json")) ?? return .None
+    (std.json.decode<Meta>(text) ?? return .None).project.clone()
+}
+
+/// Everything said in a saved conversation, or nothing when there is none.
+pub fn saved_records(data_dir: str, id: str) -> Vec<Record> needs { std.sys.Fs } {
+    if !is_id(id) {
+        return []
+    }
+    read_records(gambit.paths.join(gambit.paths.join(conversations_dir(data_dir), id), "transcript.jsonl")) ?? []
+}
+
+/// How much of the beginning and the end of a transcript is read for a title.
+const TITLE_BYTES: u64 = 65_536
+
+/// A saved conversation without what was said in it.
+@derive(std.Eq, std.Show)
+pub struct Place {
+    pub id: str,
+    pub project: str,
+}
+
+/// All saved conversations, or only those of the project `root` is in.
+pub fn places(data_dir: str, root: Option<str>) -> Vec<Place> needs { std.sys.Fs } {
+    let project: Option<str> = if root is .Some(folder) { .Some(gambit.paths.project_root(folder)) } else { .None }
+    let dir = conversations_dir(data_dir)
+    let out: Vec<Place> = []
+    for entry in std.sys.Fs.list(dir) ?? [] {
+        if !(entry.kind is .Dir) || !is_id(entry.name) {
+            continue
+        }
+        let text = std.sys.Fs.read_text(gambit.paths.join(gambit.paths.join(dir, entry.name), "meta.json")) ?? "{}"
+        let own = (std.json.decode<Meta>(text) ?? Meta {}).project ?? ""
+        if project is .Some(wanted) && !gambit.paths.same(own, wanted) {
+            continue
+        }
+        out.push(Place { id: entry.name.clone(), project: own })
+    }
+    out
+}
+
+fn lines_in(text: str) -> Vec<Record> {
+    let out: Vec<Record> = []
+    for line in text.split("\n") {
+        let parsed: Option<Record> = try { .Some(std.json.decode<Record>(line)?) } catch { std.json.Bad { .. } => .None }
+        if parsed is .Some(record) && !record.role.is_empty() {
+            out.push(record.clone())
+        }
+    }
+    out
+}
+
+/// What the title of a saved conversation is made of, without reading all of it: what the user called it, when
+/// that stands near the end or the beginning, or the first message. `clean_title` makes a title of it.
+pub fn uncut_title(data_dir: str, id: str) -> str needs { std.sys.Fs } {
+    let path = gambit.paths.join(gambit.paths.join(conversations_dir(data_dir), id), "transcript.jsonl")
+    let found: Result<(str, str), std.sys.IoError> = try {
+        let fd = std.sys.Fs.open(path, .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let size = std.sys.Fs.size(fd)?
+        let (first, last) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+        let _ = std.sys.Fs.read_at(fd, 0, std.num.min(size, TITLE_BYTES), mut first)?
+        if size > TITLE_BYTES {
+            let _ = std.sys.Fs.read_at(fd, size - TITLE_BYTES, TITLE_BYTES, mut last)?
+        }
+        (std.text.from_utf8_lossy(first.view_of()), std.text.from_utf8_lossy(last.view_of()))
+    }
+    let .Ok((first, last)) = found else { return "" }
+    let begin = lines_in(first)
+    given_title(lines_in(last)) ?? title_source(begin)
+}
