@@ -51,11 +51,20 @@ pub fn Keys.first_models(keys: Keys, provider: gambit.providers.Provider) -> Vec
 /// The window the user wants for all models of Ollama, or 0.
 fn Keys.wished_window(keys: Keys) -> u64 { std.num.parse_u64(keys.variable("GAMBIT_OLLAMA_CONTEXT_LENGTH") ?? "") ?? 0 }
 
+/// And for all models of LM Studio.
+fn Keys.studio_window(keys: Keys) -> u64 { std.num.parse_u64(keys.variable("GAMBIT_LMSTUDIO_CONTEXT_LENGTH") ?? "") ?? 0 }
+
 /// The list as it counts now. The saved one stays as the server told it, so it is right again once
 /// the wish is gone.
 fn Keys.as_wished(keys: Keys, provider: gambit.providers.Provider, move models: Vec<gambit.providers.ModelInfo>) -> Vec<gambit.providers.ModelInfo> {
-    let size = keys.wished_window()
-    if provider != gambit.providers.Provider.Ollama || size == 0 { models } else { models.map { model => gambit.providers.with_window(model, size) } }
+    let size = if provider == gambit.providers.Provider.Ollama { keys.wished_window() } else if provider == gambit.providers.Provider.LMStudio { keys.studio_window() } else { 0 }
+    if size == 0 {
+        models
+    } else if provider == gambit.providers.Provider.Ollama {
+        models.map { model => gambit.providers.with_window(model, size) }
+    } else {
+        models.map { model => gambit.providers.ModelInfo { context_length: size, ..model.clone() } }
+    }
 }
 
 /// The provider's models, fresh from there.
@@ -227,6 +236,20 @@ pub fn Keys.is_window_by_name(keys: Keys, id: str) -> bool needs { std.sys.Fs } 
     !has_twin && gambit.providers.usual_window(model) > 0
 }
 
+/// What a request goes by when no list that is at hand says the window of a model: a variable, what OpenRouter says
+/// about the same model, or the name. 0 when none of them says it. Asks nobody.
+pub fn Keys.window_without_list(keys: Keys, id: str) -> u64 needs { std.sys.Fs } {
+    let model = gambit.providers.model_name(id)
+    let wished = if model.provider == gambit.providers.Provider.LMStudio { keys.studio_window() } else if model.provider == gambit.providers.Provider.Ollama { keys.wished_window() } else { 0 }
+    if wished > 0 {
+        return wished
+    }
+    if twin_in(keys.saved_list(.OpenRouter).models, model) is .Some(twin) && twin.context_length > 0 {
+        return twin.context_length
+    }
+    gambit.providers.usual_window(model)
+}
+
 /// Those of `ids` that their provider's list, as it was saved last, does not name. Without a list nobody knows.
 pub fn Keys.unlisted(keys: Keys, ids: Vec<str>) -> Vec<str> needs { std.sys.Fs } {
     let out: Vec<str> = []
@@ -243,7 +266,7 @@ pub fn Keys.unlisted(keys: Keys, ids: Vec<str>) -> Vec<str> needs { std.sys.Fs }
 pub fn Keys.window_variable(keys: Keys, id: str, size: u64) -> Option<str> {
     match gambit.providers.model_name(id).provider {
         .Ollama => if keys.wished_window() > 0 { .Some("GAMBIT_OLLAMA_CONTEXT_LENGTH") } else { .None },
-        .LMStudio => if size > 0 && (std.num.parse_u64(keys.variable("GAMBIT_LMSTUDIO_CONTEXT_LENGTH") ?? "") ?? 0) == size { .Some("GAMBIT_LMSTUDIO_CONTEXT_LENGTH") } else { .None },
+        .LMStudio => if size > 0 && keys.studio_window() == size { .Some("GAMBIT_LMSTUDIO_CONTEXT_LENGTH") } else { .None },
         _ => .None,
     }
 }
@@ -265,11 +288,8 @@ pub fn Keys.window(keys: Keys, id: str) -> u64 needs {
         return set
     }
     let is_local = model.provider == gambit.providers.Provider.LMStudio
-    if is_local && keys.variable("GAMBIT_LMSTUDIO_CONTEXT_LENGTH") is .Some(text) {
-        let size = std.num.parse_u64(text) ?? 0
-        if size > 0 {
-            return size
-        }
+    if is_local && keys.studio_window() > 0 {
+        return keys.studio_window()
     }
     // An Ollama server is asked only about the one model in use.
     if model.provider == gambit.providers.Provider.Ollama {

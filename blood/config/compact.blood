@@ -54,8 +54,11 @@ pub fn CompactAt.text(rule: CompactAt) -> str {
     match rule {
         .Tokens(count) => "${short_tokens(count)} tokens",
         .Share(percent) => {
-            let text = std.text.fmt_f64_fixed(percent, 1)
-            "${text.strip_suffix(".0") ?? text}%"
+            let text = std.text.fmt_f64_fixed(percent, 3)
+            while text.ends_with("0") {
+                text = text[0..text.len() - 1].clone()
+            }
+            "${text.strip_suffix(".") ?? text}%"
         }
     }
 }
@@ -89,7 +92,7 @@ pub fn read_compact_at(text: str) -> Result<CompactAt, str> {
     let .Some(tokens) = read_tokens(word) else {
         return .Err("\"${text.trim()}\" is neither a number of tokens, such as 180k, nor a share of the window, such as 70%. off stands for the usual ${usual_compact_at().text()}.")
     }
-    if tokens <= 100 {
+    if tokens >= LEAST_PERCENT.to_u64() && tokens <= 100 - LEAST_FREE_PERCENT {
         return .Err("${tokens} tokens are too few. For a share of the window write ${tokens}%.")
     }
     if tokens < LEAST_TOKENS {
@@ -109,6 +112,8 @@ pub struct CompactRules {
     /// The ids of all entries in `models`, and whether there is `models` at all.
     pub ids: Vec<str> = [],
     pub has_models: bool = false,
+    /// The ids of those whose `contextWindow` cannot be used.
+    pub wrong_windows: Vec<str> = [],
     pub problems: Vec<str> = [],
 }
 
@@ -149,16 +154,25 @@ pub fn compact_rules_in(text: str) -> Option<CompactRules> {
             if values.get(i).get_view("compactAt") is .Some(value) && read_rule(value, "`models.${keys.get(i)}.compactAt`", mut rules.problems) is .Some(rule) {
                 rules.models.push((keys.get(i).clone(), rule))
             }
-            if values.get(i).get_view("contextWindow") is .Some(value) && read_window(value, "`models.${keys.get(i)}.contextWindow`", mut rules.problems) is .Some(size) {
-                rules.windows.push((keys.get(i).clone(), size))
+            if values.get(i).get_view("contextWindow") is .Some(value) {
+                match read_window(value, "`models.${keys.get(i)}.contextWindow`", mut rules.problems) {
+                    .Some(size) => rules.windows.push((keys.get(i).clone(), size)),
+                    .None => rules.wrong_windows.push(keys.get(i).clone()),
+                }
             }
         }
     }
     .Some(rules)
 }
 
-/// The rules as the file has them now, or `.None` when it cannot be read.
-pub fn compact_rules(gambit_dir: str) -> Option<CompactRules> needs { std.sys.Fs } { compact_rules_in(read_optional_text(gambit.paths.join(gambit_dir, "config.json")) ?? return .None) }
+/// The rules as the file has them now: none without a file, and `.None` when it cannot be read.
+pub fn compact_rules(gambit_dir: str) -> Option<CompactRules> needs { std.sys.Fs } {
+    let path = gambit.paths.join(gambit_dir, "config.json")
+    if (try std.sys.Fs.exists(path)) is .Ok(false) {
+        return .Some(CompactRules {})
+    }
+    compact_rules_in(read_optional_text(path) ?? return .None)
+}
 
 /// What counts for a model.
 pub fn CompactRules.of(rules: CompactRules, model: str) -> CompactAt { rules.own(model) ?? (rules.all ?? usual_compact_at()) }
