@@ -111,8 +111,8 @@ test "a search ends when it is stopped, and outside also when it takes long" {
         for (path, note) in [("/w", ""), ("/home/me/notes", "(Stopped after 0 seconds, before all files were looked at. Use a narrower path.)")] {
             let ws = Workspace { permitted: if path == "/w" { "" } else { path.clone() }, ..FAR.clone() }
             let count: u64 = 0
-            assert each_file(ws, .Some(path.clone()), .None, { _, _ => true }, { => false }, 0, { _, _, _ =>
-                count += 1
+            assert each_file(ws, .Some(path.clone()), .None, { _, _ => true }, { => false }, 0, { found =>
+                count += if found is .File { .. } { 1 } else { 0 }
                 true
             })? == note && count == if path == "/w" { 1 } else { 0 }
         }
@@ -265,6 +265,32 @@ test "a folder that becomes a link while a search runs is left out" {
             true
         }, { => false }).text
         assert found == "/home/me/notes/b.md:1:needle b\n/home/me/notes/deep/c.md:1:needle c" && std.sys.Fs.read_text("/home/me/notes/more/id.pem")? == "needle id"
+    }
+}
+
+test "what came from a folder is dropped when it has become a link meanwhile" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed } {
+        lay_outside()?
+        for i in 100..1_100 {
+            gambit.files.save("/home/me/notes/many/f${i}.md", "needle mine")?
+            gambit.files.save("/home/me/private/f${i}.md", "needle secret")?
+        }
+        for (tool, kept) in [("grep", "needle mine"), ("glob", "/home/me/notes/many/f")] {
+            for after in ["f120.md", "f750.md", "f999.md"] {
+                let found = permitted_call(FAR, tool, "{\"pattern\":\"${if tool == "grep" { "needle" } else { "**/*.md" }}\",\"path\":\"~/notes\"}", { name, _ =>
+                    if name.ends_with("many/${after}") {
+                        std.sys.Fs.rename("/home/me/notes/many", "/home/me/moved") ?? ()
+                        std.sys.Fs.symlink("/home/me/private", "/home/me/notes/many") ?? ()
+                    }
+                    true
+                }, { => false }).text
+                // What was looked at before stays, in parts of 200 files.
+                let count = found.lines().filter({ line => line.contains(kept) }).len()
+                assert !found.contains("secret") && found.contains("deep/c.md") && count == (if after == "f120.md" { 0 } else if after == "f750.md" { 600 } else { 800 })
+                std.sys.Fs.remove("/home/me/notes/many")?
+                std.sys.Fs.rename("/home/me/moved", "/home/me/notes/many")?
+            }
+        }
     }
 }
 

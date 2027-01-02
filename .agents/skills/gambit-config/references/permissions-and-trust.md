@@ -66,14 +66,14 @@ Rules are guard rails, not a sandbox: a script can still do what a rule forbids 
 
 ## Modes
 
-| Mode | Changing files | Commands that only read | Other commands | Agents |
-|---|---|---|---|---|
-| Auto-accept | yes | yes | yes | yes |
-| Accept-edits | yes | yes | asks | yes |
-| Normal | asks | asks | asks | asks |
-| Plan | only the plan | yes | no | yes |
+| Mode | Reading outside of the workspace | Changing files | Commands that only read | Other commands | Agents |
+|---|---|---|---|---|---|
+| Auto-accept | yes | yes | yes | yes | yes |
+| Accept-edits | asks | yes | yes | asks | yes |
+| Normal | asks | asks | asks | asks | asks |
+| Plan | yes | only the plan | yes | no | yes |
 
-Reading files, searching, skills, the todo list and following up on background work never ask, with one exception: outside of the workspace `read`, `grep`, `glob` and `viewImage` ask, unless the mode is Auto-accept (or Plan, not for `viewImage`) and commands are free. Other tools, such as `webFetch`, ask in every mode but Auto-accept.
+In the workspace, reading and searching never ask, and skills, the todo list and following up on background work do nowhere. Outside of it `read`, `grep` and `glob` ask in Auto-accept and Plan, too, where commands are not free, such as with a rule about all of them; `viewImage` also asks in Plan. No file tool shows or changes the files with keys of Gambit, such as `config.json` and `mcp-servers.json`. Other tools, such as `webFetch`, ask in every mode but Auto-accept.
 
 ## Trust
 
