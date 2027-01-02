@@ -105,17 +105,21 @@ struct Step {
     base: str,
 }
 
+/// Whether it matters what a program is called with.
+fn is_known(program: str) -> bool { program == "cd" || program == "git" || one_of(program, READERS) || WHOLE.to_vec().any({ known => known.0 == program }) }
+
 /// The programs of a command, without `sudo` and the like in front.
 fn steps_of(reading: Reading, place: Place, start: str) -> Vec<Step> needs { std.sys.Fs } {
     let (out, base): (Vec<Step>, str) = ([], start.clone())
     for all in simple_commands(reading) {
         let words = all.map { word => place.filled(base, word) }
-        // Behind those stand their own options and numbers, as in `timeout -k 5 10s`.
-        let at: u64 = 0
-        while at + 1 < words.len() && (is_assignment(words[at]) || one_of(program_name(words[at]), WRAPPERS) || (at > 0 && has_any(words[at][0..words[at].floor_char_boundary(1)], "-0123456789"))) {
-            at += 1
+        while words.len() > 1 && is_assignment(words[0]) {
+            words = words.slice(1, words.len())
         }
-        words = words.slice(at, words.len())
+        // What stands between `timeout -k 5 10s` or `env -u NAME` and the program is their own business.
+        if one_of(program_name(words[0]), WRAPPERS) && words.find_index({ word => is_known(program_name(word)) }) is .Some(at) {
+            words = words.slice(at, words.len())
+        }
         let (program, args) = (program_name(words[0]), words.slice(1, words.len()))
         if program == "cd" {
             let target: str = if args.is_empty() { (place.home ?? ".").clone() } else { args[0].clone() }
@@ -125,7 +129,9 @@ fn steps_of(reading: Reading, place: Place, start: str) -> Vec<Step> needs { std
         }
         if program == "git" && args.find_index({ arg => arg == "grep" || arg == "--no-index" }) is .Some(at) {
             program = if args[at] == "grep" { "git grep" } else { "git diff" }
-            args = args.slice(at + 1, args.len())
+            let own = if args[0] == "-C" && at > 1 { gambit.paths.locate(base, args[1]).full } else { base.clone() }
+            out.push(Step { program, args: args.slice(at + 1, args.len()), base: own })
+            continue
         }
         out.push(Step { program, args, base: base.clone() })
     }
@@ -161,7 +167,7 @@ fn has_any(text: str, letters: str) -> bool {
 /// What a step reads or copies, as far as its words say: folders, files, or patterns for them.
 fn Step.targets(step: Step) -> Vec<str> {
     let out = step.args.filter { arg => !arg.starts_with("-") && !is_number(arg) }
-    if one_of(step.program, SEARCHERS) && !step.args.any({ arg => arg.starts_with("-e") || arg.starts_with("-f") || arg.starts_with("--regexp") }) && !out.is_empty() {
+    if one_of(step.program, SEARCHERS) && !step.args.any({ arg => arg.starts_with("--regexp") || (arg.starts_with("-") && !arg.starts_with("--") && has_any(arg, "ef")) }) && !out.is_empty() {
         out = out.slice(1, out.len())
     }
     // The last is where it goes.
@@ -342,7 +348,7 @@ fn Look.stops(look: Look, pieces: Vec<str>, steps: Vec<Step>, base: str, root: s
     }
     for step in steps {
         let (whole, targets) = (step.takes_all(), step.targets())
-        if !one_of(step.program, READERS) && !WHOLE.to_vec().any({ known => known.0 == step.program }) {
+        if !is_known(step.program) {
             continue
         }
         for target in targets {
