@@ -1,0 +1,69 @@
+namespace gambit.config
+
+test "a limit is read in tokens and as a share, as people write it" {
+    for (text, rule) in [
+        ("180000", CompactAt.Tokens { count: 180_000 }), ("180,000", CompactAt.Tokens { count: 180_000 }), (" 180K ", CompactAt.Tokens { count: 180_000 }), ("0.5m", CompactAt.Tokens { count: 500_000 }), ("1.8e5", CompactAt.Tokens { count: 180_000 }),
+        ("70%", CompactAt.Share { percent: 70.0 }), ("70 %", CompactAt.Share { percent: 70.0 }), ("62.5%", CompactAt.Share { percent: 62.5 }), ("10%", CompactAt.Share { percent: 10.0 }), ("95%", CompactAt.Share { percent: 95.0 }), ("off", usual_compact_at()),
+    ] {
+        assert read_compact_at(text) == .Ok(rule)
+    }
+}
+
+test "what is wrong with a limit is said, and how to write it" {
+    for (text, part) in [
+        ("0", "neither a number of tokens, such as 180k, nor a share"), ("-5", "neither a number"), ("abc", "\"abc\" is neither a number"), ("", "neither"), ("true", "neither"), ("nan", "neither"),
+        ("150%", "At most 95%"), ("96%", "At most 95%"), ("5%", "10% to 95%"), ("-5%", "10% to 95%"), ("x%", "is no share"), ("nan%", "too little"),
+        ("70", "write 70%"), ("45000", "at least 50k"), ("101", "at least 50k"),
+    ] {
+        let .Err(why) = read_compact_at(text) else { assert text == "should be wrong"; return }
+        if !why.contains(part) {
+            assert why == part
+        }
+    }
+    assert (read_compact_at("abc").err() ?? "").contains("the usual ${usual_compact_at().text()}")
+}
+
+test "a limit leaves room for the answer and the summary in every window" {
+    // 15% of a small one, 16,000 tokens in between, and 5% of a large one.
+    for (window, most) in [(32_768u64, 27_853u64), (100_000u64, 85_000u64), (128_000u64, 112_000u64), (200_000u64, 184_000u64), (320_000u64, 304_000u64), (1_000_000u64, 950_000u64)] {
+        assert highest_compact_at(window) == most && CompactAt.Share { percent: 95.0 }.limit(window) <= most && CompactAt.Tokens { count: 900_000_000 }.limit(window) == most
+        assert usual_compact_at().limit(window) <= most
+    }
+    let share = CompactAt.Share { percent: 70.0 }
+    assert share.limit(1_000_000) == 700_000 && share.limit(200_000) == 140_000
+    // Not so little that it is summarized all the time, as far as the window allows.
+    assert share.limit(60_000) == 50_000 && share.limit(32_768) == 27_853 && CompactAt.Share { percent: 10.0 }.limit(200_000) == 50_000
+    assert CompactAt.Tokens { count: 180_000 }.text() == "180k tokens" && share.text() == "70%" && CompactAt.Share { percent: 62.5 }.text() == "62.5%" && short_tokens(1_048_576) == "1M" && short_tokens(733_900) == "733.9k"
+}
+
+test "one model can have a limit of its own, and a wrong one costs nothing else" {
+    let .Some(rules) = compact_rules_in("{\"compactAt\":\"70%\",\"models\":{\"anthropic:haiku\":{\"compactAt\":100000,\"contextWindow\":50000},\"b\":{\"compactAt\":\"150%\"},\"c\":7,\"d\":{}}}") else { assert false; return }
+    assert rules.of("anthropic:haiku") == .Tokens { count: 100_000 } && rules.of("b") == .Share { percent: 70.0 } && rules.of("c") == .Share { percent: 70.0 } && rules.of("other") == .Share { percent: 70.0 }
+    assert rules.problems.len() == 1 && rules.problems[0].starts_with("`models.b.compactAt` in config.json is not used: 150% is too much")
+    for text in ["{\"compactAt\":\"abc\"}", "{\"compactAt\":70}", "{\"compactAt\":0}", "{\"compactAt\":[1]}", "{\"compactAt\":true}", "{\"compactAt\":-5}"] {
+        let .Some(wrong) = compact_rules_in(text) else { assert false; return }
+        assert wrong.of("m") == usual_compact_at() && wrong.problems.len() == 1
+    }
+    for text in ["{}", "{\"compactAt\":null}", "{\"models\":[]}", "{\"models\":{\"m\":{\"compactAt\":null}}}"] {
+        assert compact_rules_in(text) is .Some(none) && none.of("m") == usual_compact_at() && none.all.is_none() && none.problems.is_empty()
+    }
+    // `off` is the usual value, also for a model beside another one for all.
+    for off in ["\"off\"", "\" OFF \"", "false"] {
+        let .Some(rules) = compact_rules_in("{\"compactAt\":\"50%\",\"models\":{\"m\":{\"compactAt\":${off}}}}") else { assert false; return }
+        assert rules.of("m") == usual_compact_at() && rules.of("other") == .Share { percent: 50.0 } && rules.problems.is_empty()
+        let .Some(all) = compact_rules_in("{\"compactAt\":${off}}") else { assert false; return }
+        assert all.of("m") == usual_compact_at()
+    }
+    assert compact_rules_in("{\"compactAt\":180000.0}") == .Some(CompactRules { all: .Some(.Tokens { count: 180_000 }) })
+    assert compact_rules_in("{ half").is_none() && compact_rules_in("[]").is_none()
+}
+
+test "where a limit comes from is said" {
+    let rules = CompactRules { all: .Some(.Share { percent: 70.0 }), models: [("h", CompactAt.Tokens { count: 100_000 })], problems: ["P."] }
+    assert CompactRules {}.explain("m", 1_000_000) == "Older messages are summarized from 850k tokens on: 85% of the window (the usual value)."
+    assert CompactRules {}.explain("m", 32_768) == "Older messages are summarized from 27.9k tokens on: 85% of the window (the usual value)."
+    assert rules.explain("m", 1_000_000) == "Older messages are summarized from 700k tokens on: 70% of the window (`compactAt` in config.json). P."
+    assert rules.explain("h", 1_000_000).contains("from 100k tokens on: 100k tokens (`models.h.compactAt` in config.json)")
+    assert CompactRules { all: .Some(.Tokens { count: 180_000 }) }.explain("m", 128_000).contains("from 112k tokens on: 180k tokens (`compactAt` in config.json), which is more than fits")
+    assert CompactRules { all: .Some(.Share { percent: 10.0 }) }.explain("m", 200_000).contains("from 50k tokens on: 10% of the window (`compactAt` in config.json), which is raised")
+}
