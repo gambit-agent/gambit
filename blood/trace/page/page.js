@@ -390,7 +390,7 @@ function fold(head, inside, isOpen, name) {
 let largest = 1
 const share = (tokens, kind) => h("span", { class: "share", "aria-hidden": "true" }, h("span", { class: `fill k-${kind}`, width: `${Math.min(100, tokens / largest * 100)}%` }))
 function sizedHead(title, tokens, total, kind, note, flag) {
-  return [h("span", { class: "title" }, title), note && h("span", { class: "note" }, note), flag && h("span", { class: "flag" }, flag), h("span", { class: "end" }, kind && share(tokens, kind), h("span", { class: "num" }, guess(tokens)), h("span", { class: "num pct" }, percent(tokens / Math.max(total, 1))))]
+  return [h("span", { class: "title" }, title), note && h("span", { class: "note" }, note), flag && h("span", { class: `flag${/^(new|added)$/.test(flag) ? " is-new" : ""}` }, flag), h("span", { class: "end" }, kind && share(tokens, kind), h("span", { class: "num" }, guess(tokens)), h("span", { class: "num pct" }, percent(tokens / Math.max(total, 1))))]
 }
 
 async function copy(text, button) {
