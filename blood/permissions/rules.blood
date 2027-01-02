@@ -127,15 +127,20 @@ pub struct Place {
 }
 
 /// Linux tells `.ENV` from `.env`, but not on every disk: those of Windows do not. So a rule that `stops` something
-/// does not go by that.
+/// does not go by that, for any letter; see `same_letters`.
 fn parse_glob(text: str, stops: bool) -> walk.Glob {
-    if std.os.target() is .Linux && !stops { walk.Glob.parse(text) } else { walk.Glob.parse_case_insensitive(text) }
+    if stops { walk.Glob.parse(same_letters(text)) } else if std.os.target() is .Linux { walk.Glob.parse(text) } else { walk.Glob.parse_case_insensitive(text) }
 }
+
+/// A text in which large and small letters are the same. By way of the large ones, because several small letters
+/// can have one, such as the two forms of a Greek `σ`.
+fn same_letters(text: str) -> str { std.text.lower(text.upper()) }
 
 /// A path rule, ready to compare many files with it.
 struct PathRule {
     itself: walk.Glob,
     inside_it: walk.Glob,
+    stops: bool,
     is_absolute: bool,
     is_anchored: bool,
 }
@@ -169,7 +174,7 @@ fn PathRule.new(home: Option<str>, pattern: str, stops: bool = false) -> Option<
     let is_anchored = is_absolute || has_folder(written)
     // A leading slash ties a glob to where the path starts.
     let glob = if is_anchored { if base.starts_with("/") { base.clone() } else { "/${base}" } } else { "**/${base}" }
-    .Some(PathRule { itself: parse_glob(glob, stops), inside_it: parse_glob("${glob}/**", stops), is_absolute, is_anchored: is_anchored && !(stops && written.starts_with("**/")) })
+    .Some(PathRule { itself: parse_glob(glob, stops), inside_it: parse_glob("${glob}/**", stops), stops, is_absolute, is_anchored: is_anchored && !(stops && written.starts_with("**/")) })
 }
 
 /// All that a pattern can mean. One that allows means what a call would mean by it. One that denies or asks
@@ -251,10 +256,14 @@ fn as_pattern(path: str) -> str {
 struct FileName {
     full: str,
     from_root: Option<str>,
+    /// The same as the rules that stop something compare it.
+    alike: (str, str),
 }
 
 fn FileName.new(root: str, path: str) -> FileName {
-    FileName { full: gambit.paths.to_slash(path), from_root: if gambit.paths.contains(root, path) { .Some(gambit.paths.display(root, path)) } else { .None } }
+    let full = gambit.paths.to_slash(path)
+    let from_root: Option<str> = if gambit.paths.contains(root, path) { .Some(gambit.paths.display(root, path)) } else { .None }
+    FileName { alike: (same_letters(full), same_letters(from_root ?? full.clone())), full, from_root }
 }
 
 fn PathRule.matches(rule: PathRule, file: FileName) -> bool {
@@ -262,7 +271,12 @@ fn PathRule.matches(rule: PathRule, file: FileName) -> bool {
     if !rule.is_absolute && rule.is_anchored && file.from_root.is_none() {
         return false
     }
-    let name = if rule.is_absolute { file.full.clone() } else { file.from_root ?? file.full.clone() }
+    let name = match (rule.stops, rule.is_absolute) {
+        (true, true) => file.alike.0.clone(),
+        (true, false) => file.alike.1.clone(),
+        (false, true) => file.full.clone(),
+        (false, false) => file.from_root ?? file.full.clone(),
+    }
     let from_start = if name.starts_with("/") { name[1..].clone() } else { name }
     rule.itself.matches(from_start, .File) || rule.inside_it.matches(from_start, .File)
 }
