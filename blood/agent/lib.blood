@@ -521,14 +521,32 @@ fn run_call(cfg: AgentConfig, board: Option<Board>, offered: Vec<str>, asked: ga
     (told, status)
 }
 
-/// What a tool may show, which searches ask, and others about what is outside of the folder.
-fn guard_for(tool: str, permitted: str) -> gambit.permissions.ReadGuard needs { Frontend } {
-    let name = gambit.tools.canonical_id(tool)
-    if permitted.is_empty() && !gambit.tools.is_search(name) && name != "viewImage" {
+/// What a call may show, which searches ask, and others about what is outside of the folder.
+fn guard_for(root: str, call: gambit.providers.ToolCall, permitted: str) -> gambit.permissions.ReadGuard needs { Frontend, std.sys.Fs } {
+    let facts = gambit.tools.call_facts(call.function.name, call.function.arguments)
+    if permitted.is_empty() && !gambit.tools.is_search(facts.tool) && facts.tool != "viewImage" && facts.tool != gambit.lsp.TOOL {
         return gambit.permissions.ReadGuard.shut()
     }
-    let guard = Frontend.read_guard(name)
-    if permitted.is_empty() { guard } else { guard.asked_about(permitted) }
+    let guard = Frontend.read_guard(facts.tool)
+    for path in facts.paths {
+        let at = gambit.paths.locate(root, path)
+        guard = guard.asked_about(at.full, at.real)
+    }
+    guard
+}
+
+/// A note about files that a search left out because a rule asks about them.
+fn left_out_note(count: u64) -> str { if count == 0 { "" } else { "(${count} ${if count == 1 { "file" } else { "files" }} left out, because a rule of the user asks about ${if count == 1 { "it" } else { "them" }}. To ask, name one in a call.)" } }
+
+/// A result with what the model has to know about it in lines of their own.
+fn joined(text: str, notes: Vec<str>) -> str {
+    let out = text.clone()
+    for note in notes {
+        if !note.is_empty() {
+            out.push("${if out.is_empty() { "" } else { "\n" }}${note}")
+        }
+    }
+    out
 }
 
 /// Whether the catalogue says `model` cannot see images. Without a data directory there is no
@@ -636,14 +654,18 @@ fn do_call(cfg: AgentConfig, board: Option<Board>, active: Vec<gambit.tools.Acti
     if saved_read(cfg, call) is .Some(result) {
         return result.clone()
     }
-    let guard = guard_for(call.function.name, permitted)
+    let guard = guard_for(cfg.workspace.root, call, permitted)
+    let asking: u64 = 0
     let shown: Option<gambit.tools.Workspace> = if permitted.is_empty() { .None } else { .Some(gambit.tools.Workspace { permitted: permitted.clone(), ..cfg.workspace.clone() }) }
-    provide { gambit.tools.Drafts.OnBoard(board) } {
+    let result = provide { gambit.tools.Drafts.OnBoard(board) } {
         gambit.tools.execute(
             if shown is .Some(ws) { ws } else { cfg.workspace },
             call.function.name,
             call.function.arguments,
-            { name, real => guard.allows(name, real) },
+            { name, real =>
+                asking += if guard.asks(name, real) { 1 } else { 0 }
+                guard.allows(name, real)
+            },
             { =>
                 if Frontend.stopped() || cfg.is_late() {
                     true
@@ -654,6 +676,8 @@ fn do_call(cfg: AgentConfig, board: Option<Board>, active: Vec<gambit.tools.Acti
             },
         )
     }
+    result.text = joined(result.text, [result.note.clone(), if result.ok { left_out_note(asking) } else { "" }])
+    result
 }
 
 /// What the hooks for the end of the work still want done, and the answer they put in the place of

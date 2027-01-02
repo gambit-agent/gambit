@@ -117,3 +117,34 @@ test "on Windows a path of Git Bash is one of its disk" {
         }
     }
 }
+
+test "only the path in the header of a patch changes" {
+    provide { std.sys.MemFs } {
+        let patch = "*** Begin Patch\r\n--- a/~/a.md\t2026-12-31 10:00\r\n+++ ~/a.md\r\n@@ -1 +1 @@\r\n-~/a\r\n+b\r\n*** End Patch\r\n\n"
+        let plain = parse_args<PatchArgs>(plain_arguments(AT_HOME, "patchFile", std.json.encode(PatchText { patch: patch.clone() })))?.patch
+        assert plain == patch.replace("--- a/~/a.md", "--- /home/me/a.md").replace("+++ ~/a.md", "+++ /home/me/a.md")
+        assert patch_targets(PatchArgs { patch: plain }) == ["/home/me/a.md"]
+    }
+}
+
+test "no tool looks at another computer" {
+    if !(std.os.target() is .Windows) {
+        return
+    }
+    provide { std.sys.Host } {
+        let root = gambit.paths.to_slash(std.sys.Fs.resolve(".")?)
+        let ws = Workspace { root: root.clone(), shelves: gambit.skills.shelves(root, "C:/gone", .None), readable: ["C:/gone/skills"] }
+        let began = std.perf.now_ns()
+        for path in ["//192.0.2.11/share/x", "\\\\\\\\?\\\\UNC\\\\192.0.2.11\\\\share\\\\x"] {
+            for (tool, more) in [("read", ""), ("viewImage", ""), ("grep", ",\"pattern\":\"x\""), ("glob", ",\"pattern\":\"x\""), ("write", ",\"content\":\"x\""), ("edit", ",\"oldString\":\"a\",\"newString\":\"b\"")] {
+                let arguments = "{\"path\":\"${path}\"${more}}"
+                assert read_beyond(ws, tool, arguments).is_none() && !changes_beyond(Workspace { repository: root.clone(), ..ws.clone() }, tool, arguments)
+                assert run_plain_call(ws, tool, arguments).text.contains("is on another computer or is a device")
+            }
+            assert !run_plain_call(ws, "bash", "{\"command\":\"ls\",\"workdir\":\"${path}\"}").ok
+        }
+        assert !run_plain_call(ws, "patchFile", "{\"patch\":\"--- //192.0.2.11/s/x\\n+++ //192.0.2.11/s/x\\n@@ -1 +1 @@\\n-a\\n+b\"}").ok
+        // Each would wait for seconds.
+        assert std.perf.now_ns() - began < 3_000_000_000
+    }
+}

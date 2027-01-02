@@ -41,7 +41,7 @@ fn each_file(
             }
         }
     }
-    let secret = names_of_keys(ws)
+    let keys = KeyFiles.of(ws)
     let files = walk.Walk.new(options)
     let began = std.perf.now_ns()
     let looked: u64 = 0
@@ -73,7 +73,7 @@ fn each_file(
         }
         // Links are not followed, so none is below the start.
         let real = gambit.paths.join(start.real, rel)
-        if !secret.is_empty() && secret.contains(std.text.lower(std.path.file_name_in(std.path.host_flavor(), full) ?? "")) && holds_keys(ws, real) {
+        if keys.hold_found(real) {
             continue
         }
         if visible(name, real) && !visit(name, full, start.is_outside) {
@@ -83,23 +83,7 @@ fn each_file(
     ""
 }
 
-/// What the files with keys are called, in small letters, so that a search asks the disk only about these.
-fn names_of_keys(ws: Workspace) -> Vec<str> needs { std.sys.Fs } {
-    let out: Vec<str> = []
-    for file in ws.key_files {
-        for path in [file.clone(), std.sys.Fs.resolve(file) ?? file.clone()] {
-            let name = std.text.lower(std.path.file_name_in(std.path.host_flavor(), path) ?? "")
-            if !name.is_empty() && !out.contains(name) {
-                out.push(name)
-            }
-        }
-    }
-    out
-}
-
-fn with_note(text: str, note: str) -> str { if note.is_empty() { text.clone() } else { "${text}\n${note}" } }
-
-fn find_files(ws: Workspace, args: GlobArgs, visible: |str, str| -> bool, stopped: || -> bool) -> str needs { std.sys.Fs } fails { ToolError } {
+fn find_files(ws: Workspace, args: GlobArgs, visible: |str, str| -> bool, stopped: || -> bool) -> (str, str) needs { std.sys.Fs } fails { ToolError } {
     let pattern = args.pattern.trim()
     if pattern.is_empty() {
         fail ToolError { message: "Parameter \"pattern\" must be a non-empty string." }
@@ -110,10 +94,12 @@ fn find_files(ws: Workspace, args: GlobArgs, visible: |str, str| -> bool, stoppe
         names.len() < MAX_FILES
     })?
     if names.is_empty() {
-        return with_note(NO_FILES, note)
+        return (NO_FILES, note)
     }
-    let more = if names.len() == MAX_FILES { "\n(Stopped after ${MAX_FILES} files. Use a narrower pattern or path.)" } else { "" }
-    with_note(clip("${std.text.join(names, "\n")}${more}", MAX_RESULT_CHARS), note)
+    if names.len() == MAX_FILES {
+        note = "(Stopped after ${MAX_FILES} files. Use a narrower pattern or path.)"
+    }
+    (clip(std.text.join(names, "\n"), MAX_RESULT_CHARS), note)
 }
 
 /// The files that fit a pattern, by their names from the root. As many as a search looks at.
@@ -179,7 +165,7 @@ fn is_binary(data: [u8]) -> bool {
     std.bytes.find_byte(data, 0, probe, 0) < probe
 }
 
-fn search_files(ws: Workspace, args: GrepArgs, visible: |str, str| -> bool, stopped: || -> bool) -> str needs { std.sys.Fs } fails { ToolError } {
+fn search_files(ws: Workspace, args: GrepArgs, visible: |str, str| -> bool, stopped: || -> bool) -> (str, str) needs { std.sys.Fs } fails { ToolError } {
     if args.pattern.trim().is_empty() {
         fail ToolError { message: "Parameter \"pattern\" must be a non-empty string." }
     }
@@ -220,5 +206,5 @@ fn search_files(ws: Workspace, args: GrepArgs, visible: |str, str| -> bool, stop
     if large > 0 {
         note = "${note}${if note.is_empty() { "" } else { " " }}(${large} ${if large == 1 { "file" } else { "files" }} over ${OUTSIDE_FILE_BYTES / 1_000_000} MB left out.)"
     }
-    with_note(if out.is_empty() { NO_MATCHES.clone() } else { clip(std.text.from_utf8_lossy(out).trim_end(), MAX_RESULT_CHARS) }, note)
+    (if out.is_empty() { NO_MATCHES } else { clip(std.text.from_utf8_lossy(out).trim_end(), MAX_RESULT_CHARS) }, note)
 }

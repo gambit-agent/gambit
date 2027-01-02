@@ -2,43 +2,21 @@
 /// plainly once, before hooks, rules and tools look at it, so all of them mean the same file.
 namespace gambit.tools
 
-/// `path` without these, as it is otherwise.
+/// `path` without these and without short names of Windows, as it is otherwise.
 fn plain_path(ws: Workspace, path: str) -> str needs { std.sys.Fs } {
-    let plain = long_name(gambit.paths.plain(ws.home, path))
-    // A folder of the workspace can have that name.
-    if plain != path && path.trim().starts_with("~") && gambit.files.exists(gambit.paths.join(ws.root, "~")) { path.clone() } else { plain }
+    let plain = gambit.paths.meant(ws.root, ws.home, path)
+    if !gambit.paths.has_short_name(plain) {
+        return plain
+    }
+    // One that cannot be told stays as it is, and the tool refuses it.
+    let at = gambit.paths.locate(ws.root, plain, ws.folders())
+    if !at.refused.is_empty() { plain } else if gambit.paths.is_absolute(plain.trim()) { gambit.paths.to_slash(at.full) } else { target_of(ws, at).display }
 }
 
-/// On Windows `C:/Users/ANNALE~1` is another name of a folder with a long one, which rules are about.
-fn long_name(path: str) -> str needs { std.sys.Fs } {
-    let parts = gambit.paths.to_slash(path).split("/")
-    if !(std.os.target() is .Windows) || !gambit.paths.is_absolute(path.trim()) || !parts.any({ part => gambit.paths.is_short_name(part) }) {
-        return path.clone()
-    }
-    let out = ""
-    for i in 0..parts.len() {
-        let part = parts[i].trim().clone()
-        if gambit.paths.is_short_name(part) {
-            let listed = std.sys.Fs.list(out) ?? []
-            // A file can really be called that.
-            if !listed.any({ entry => std.text.lower(entry.name) == std.text.lower(part) }) && place_on_disk("${out}${part}") is .Some(id) {
-                for entry in listed {
-                    if place_on_disk("${out}${entry.name}") == .Some(id) {
-                        part = entry.name.clone()
-                        break
-                    }
-                }
-            }
-        }
-        out.push(if i + 1 < parts.len() { "${part}/" } else { part })
-    }
-    out
-}
-
-/// The headers of a patch with plain paths. Finds them as `split_patch` does: a line that is taken out of a
-/// file can look like one.
+/// A patch with plain paths in its headers, and everything else as it is. Finds the headers as `split_patch`
+/// does: a line that is taken out of a file can look like one.
 fn plain_patch(ws: Workspace, patch: str) -> str needs { std.sys.Fs } {
-    let lines = patch_lines(patch)
+    let lines = patch.split("\n")
     let (has_header, in_hunk) = (false, false)
     for i in 0..lines.len() {
         let line = lines[i].clone()
@@ -48,10 +26,12 @@ fn plain_patch(ws: Workspace, patch: str) -> str needs { std.sys.Fs } {
         }
         has_header = has_header || line.starts_with("+++ ")
         in_hunk = in_hunk || line.starts_with("@@ ")
-        if !in_hunk && is_file_header(line) && header_path(line) is .Some(path) {
+        if !in_hunk && is_file_header(line) && header_path(line.replace("\r", "")) is .Some(path) {
             let plain = plain_path(ws, path)
             if plain != path {
-                lines[i] = "${line[0..4]}${plain}"
+                // A time and the end of the line follow the path.
+                let end = line.find("\t") ?? (if line.ends_with("\r") { line.len() - 1 } else { line.len() })
+                lines[i] = "${line[0..4]}${plain}${line[end..]}"
             }
         }
     }
