@@ -1,0 +1,314 @@
+/// What a conversation begins with: from what there is, what somebody asked for, and what the window of the
+/// model has room for. Every capability is described once, in `SUBSYSTEMS`, and `Subsystem.level` alone says
+/// how much of it is there.
+///
+/// In a small window it is the core: the tools for files and commands, the rules, and some of what the project
+/// and the user say. In a larger one it is as it always was, and only a part that is too long is cut; a large
+/// window is no reason to send more.
+namespace gambit.agent
+
+/// How much of a capability is there. Its details come one step later, when the model reads the files that
+/// its instructions name.
+@derive(std.Eq, std.Show, Copy)
+enum Level {
+    /// Nobody hears of it.
+    Hidden,
+    /// It can be loaded, by a command of the user or by its name. But nothing invites the model to do so, because
+    /// it takes much of the window.
+    Quiet,
+    /// One line says that it can be loaded.
+    Named,
+    Loaded,
+}
+
+/// Below this a window is small. It is where a start with every usual tool takes more than a sixth, and no usual
+/// size is close: models have 32,768 or 40,960.
+const SMALL: u64 = 40_000
+/// From here on a window is large, and nothing is cut.
+const LARGE: u64 = 128_000
+/// The most of a window, in percent, that a start may take.
+const START_SHARE: u64 = 20
+/// The same for the core. In less than 30,000 tokens that would leave nothing for the guide of the project, so there
+/// it may have `CORE` tokens, and never more than a third.
+const CORE_SHARE: u64 = 10
+const CORE: u64 = 3_000
+/// What comes back in a small window.
+const IN_CORE: [str; 2] = [DOCS, MEMORIES]
+/// In a small window, what takes more than this to load is not offered, in percent, and loading it says what it takes.
+const OFFERED_SHARE: u64 = 2
+/// The most that the result of one call may take, and those of a step together.
+const RESULT_SHARE: u64 = 10
+const STEP_SHARE: u64 = 25
+/// Shorter results are no use. In letters.
+const LEAST_RESULT: u64 = 2_400
+/// The same for one of many in a step.
+const LEAST_PART: u64 = 800
+/// Tokens for the request of the user and one result: with less beside the start nothing can be done.
+const LEAST_WORK: u64 = 800
+/// Files that tell about the project or the user are not cut shorter than this. In letters.
+const LEAST_TEXT: u64 = 300
+
+const INSTRUCTIONS: str = "instructions"
+const DOCS: str = "project docs"
+const MEMORIES: str = "memories"
+const SKILLS: str = "skills"
+const SERVERS: str = "MCP tools"
+
+/// What comes back first when there is room for more than the least, and the most of the room left, in
+/// percent, that it may take. What is longer is shortened, or stays out. Read from the end, it is the order in
+/// which things are left out.
+const ORDER: [(str, u64); 13] = [
+    ("files", 100), (INSTRUCTIONS, 100), (DOCS, 50), (MEMORIES, 50), (SKILLS, 50), ("background", 100), ("todos", 100), ("questions", 100), ("web", 100), ("code", 100), ("pictures", 100), ("commands", 100), (SERVERS, 100),
+]
+
+/// What of `ORDER` a start has, and how long each may be. In letters, and `WHOLE` for no limit.
+@derive(std.Eq, std.Show)
+struct Fit {
+    window: u64 = 0,
+    /// There are skills besides the built-in ones.
+    has_skills: bool = false,
+    parts: Vec<(str, u64)>,
+}
+
+const WHOLE: u64 = 1_000_000_000
+
+/// Room for everything.
+fn Fit.whole(window: u64, has_skills: bool = false) -> Fit {
+    let fit = Fit { window, has_skills, parts: [] }
+    for (name, _) in ORDER {
+        fit.parts.push((name.clone(), WHOLE))
+    }
+    fit
+}
+
+fn Fit.size_of(fit: Fit, name: str) -> u64 {
+    for (known, size) in fit.parts {
+        if known == name {
+            return size
+        }
+    }
+    0
+}
+
+/// The one place that decides how much of a capability is there, for a run with these `tools`.
+fn Subsystem.level(one: Subsystem, tools: Vec<gambit.providers.ToolDef>, fit: Fit) -> Level {
+    // What belongs to something that is not there stands alone.
+    if !tools.any({ tool => one.tools == tool.function.name || one.tools.starts_with("${tool.function.name} ") }) {
+        return .Loaded
+    }
+    if (one.is_usual || (one.name == SKILLS && fit.has_skills)) && fit.size_of(one.name) > 0 {
+        return .Loaded
+    }
+    one.offer(tools, fit.window)
+}
+
+/// The same for what is not sent in full: whether it is offered, goes by what it takes to load.
+fn Subsystem.offer(one: Subsystem, tools: Vec<gambit.providers.ToolDef>, window: u64) -> Level {
+    // Teams bring all of a swarm.
+    let size = load_text(tools, [if one.name == "teams" { SWARM } else { one.name.clone() }]).len() / 4
+    // With more it would fill the window, and go again with the next summary.
+    if window > 0 && size > window * LOADED_SHARE / 100 { .Hidden } else if takes_much(size, window) { .Quiet } else { .Named }
+}
+
+fn is_small(window: u64) -> bool { window > 0 && window < SMALL }
+
+/// Whether `size` tokens to load are so much of a small window that somebody has to hear of it.
+fn takes_much(size: u64, window: u64) -> bool { is_small(window) && size > window * OFFERED_SHARE / 100 }
+
+/// Tokens that a start may take.
+fn start_room(window: u64) -> u64 { if is_small(window) { std.num.max(window * CORE_SHARE / 100, std.num.min(CORE, window / 3)) } else { window * START_SHARE / 100 } }
+
+/// A start as it is sent.
+@derive(std.Eq, std.Show)
+pub struct Composed {
+    pub tools: Vec<gambit.providers.ToolDef>,
+    /// Those that are only named.
+    pub waiting: Vec<gambit.providers.ToolDef>,
+    pub system: str,
+    /// Letters of it that are documents of the project, and memories.
+    pub docs: u64 = 0,
+    pub memories: u64 = 0,
+    /// What the window had no room for, or not for all of it.
+    pub left_out: Vec<str> = [],
+    /// What could not even be loaded.
+    pub hidden: Vec<str> = [],
+    /// It is the one that the conversation began with, and not one made now.
+    pub is_kept: bool = false,
+}
+
+/// Most letters that one result may have in a window.
+fn result_chars(window: u64) -> u64 { if window == 0 || window >= LARGE { gambit.tools.MAX_RESULT_CHARS } else { std.num.clamp(window * 4 * RESULT_SHARE / 100, LEAST_RESULT, gambit.tools.MAX_RESULT_CHARS) } }
+
+/// Most letters that all results of a step may have together.
+fn step_chars(window: u64) -> u64 { if window == 0 || window >= LARGE { WHOLE } else { window * 4 * STEP_SHARE / 100 } }
+
+/// Most letters for the next of `calls` results, when `left` are left for them. What a short one leaves is there for
+/// those after it.
+fn next_share(left: u64, calls: u64, longest: u64) -> u64 { std.num.clamp(left / std.num.max(calls, 1), std.num.min(LEAST_PART, longest), longest) }
+
+/// The smallest window in which something can be done beside a start of `overhead` tokens.
+fn least_window(overhead: u64) -> u64 { (overhead + LEAST_WORK) * 4 / 3 + 1 }
+
+/// Whether something can be done beside a start of `overhead` tokens.
+fn has_room(window: u64, overhead: u64) -> bool { window == 0 || overhead + LEAST_WORK <= gambit.config.highest_compact_at(window) }
+
+/// What the user reads instead of an error of the server, or nothing when there is room beside what a run sends
+/// with every request. `outside` are the tools of others.
+fn no_room(cfg: AgentConfig, outside: Vec<gambit.providers.ToolDef>, with_board: bool, overhead: u64) -> str needs { std.sys.Fs } {
+    if has_room(cfg.fits, overhead) {
+        return ""
+    }
+    // In a larger window more is named, which takes some more again.
+    let (needed, size) = (cfg.fits, overhead)
+    for _ in 0..4u64 {
+        needed = (std.num.max(least_window(size), needed + 1) + 499) / 500 * 500
+        size = begin(AgentConfig { fits: needed, ..cfg.clone() }, outside, with_board, cfg.system_prompt).size()
+        if has_room(needed, size) {
+            break
+        }
+    }
+    let set = if cfg.set_window(cfg.model) > 0 { "If the model takes more than is set for it, ${cfg.rules().window_hint(cfg.model)}. Or start" } else { "Start" }
+    "The window of ${cfg.model} has ${cfg.fits} tokens, and this conversation needs about ${needed}. Nothing was sent. ${set} the server with a larger window (`-c` of llama.cpp, `--max-model-len` of vLLM, GAMBIT_OLLAMA_CONTEXT_LENGTH for Ollama, the settings of the model in LM Studio), or choose another model with /model."
+}
+
+/// What somebody hears about the room that `text` takes, which was just loaded, or nothing.
+fn cost_of(text: str, window: u64) -> str {
+    let size = text.len() / 4
+    if takes_much(size, window) { "This takes about ${std.num.max(size / 100, 1) * 100} of the ${window} tokens of the window." } else { "" }
+}
+
+/// What the user hears when a command asks for something that the window has no room for, or nothing.
+fn no_room_for(cfg: AgentConfig, start: Start, tools: Vec<gambit.providers.ToolDef>) -> str {
+    let sent = all_tools(start)
+    // Others were taken away by somebody, and the window has nothing to do with it.
+    let missing = cfg.given.loads.filter { name => has_subsystem(tools, name) && !has_subsystem(sent, name) }
+    if cfg.fits == 0 || missing.is_empty() { "" } else { "${cfg.model} takes ${cfg.fits} tokens. That is too little for ${std.text.join(missing, " and ")}, so it does without." }
+}
+
+fn has_subsystem(tools: Vec<gambit.providers.ToolDef>, name: str) -> bool { if name == SWARM { can_swarm(tools) } else { subsystems_in(tools).any { one => one.name == name } } }
+
+/// Puts the start together. `text` is the system prompt with everything in it, and `tools` are all there are.
+fn compose(cfg: AgentConfig, tools: Vec<gambit.providers.ToolDef>, text: str, mode: str) -> Composed needs { std.sys.Fs } {
+    let window = cfg.fits
+    let fit = Fit.whole(window, has_own_skills(tools))
+    let most = start_room(window)
+    let all = assemble(cfg, tools, text, mode, fit)
+    if window == 0 || window >= LARGE || (!is_small(window) && all.size() <= most) {
+        return all
+    }
+    fit.parts.clear()
+    let best = assemble(cfg, tools, text, mode, fit)
+    let left_out: Vec<str> = []
+    for (name, share) in ORDER {
+        // First all of it, then what its share has room for.
+        let room = (most - std.num.min(best.size(), most)) * 4
+        let is_done = false
+        for size in [WHOLE, room * share / 100] {
+            if is_done || (size != WHOLE && (share == 100 || size < LEAST_TEXT)) {
+                continue
+            }
+            let more = fit.clone()
+            more.parts.push((name.clone(), size))
+            let next = assemble(cfg, tools, text, mode, more)
+            if next == best {
+                // There is nothing of it.
+                is_done = true
+            } else if is_small(window) && !IN_CORE.to_vec().contains(name) {
+                break
+            } else if next.size() <= (if size == WHOLE { best.size() + room * share / 400 } else { most }) {
+                is_done = true
+                fit = more
+                best = next
+                if size != WHOLE {
+                    left_out.push("${name} (shortened)")
+                }
+            }
+        }
+        if !is_done {
+            left_out.push(name.clone())
+        }
+    }
+    let hidden = subsystems_in(tools).filter({ one => one.level(tools, fit) == .Hidden }).map { one => one.name.clone() }
+    Composed { left_out: left_out.filter { name => !hidden.contains(name) }, hidden, ..best }
+}
+
+fn Composed.size(start: Composed) -> u64 { overhead_of(start.system, start.tools) }
+
+/// Gives the tool for skills another list of them.
+fn put_catalog(catalog: str, mut tools: Vec<gambit.providers.ToolDef>) {
+    if tools.find_index({ tool => tool.function.name == "activateSkill" }) is .Some(at) {
+        tools[at].function.description = catalog.clone()
+    }
+}
+
+fn assemble(cfg: AgentConfig, all: Vec<gambit.providers.ToolDef>, text: str, mode: str, fit: Fit) -> Composed needs { std.sys.Fs } {
+    let most = std.num.min(fit.size_of(SKILLS), MAX_CATALOG)
+    let catalog = gambit.skills.short_catalog_on(cfg.workspace.shelves, most, if most == MAX_CATALOG { MIN_DESCRIPTION } else { 0 })
+    // First, because what it takes to load is measured, and again over what else is said about it.
+    let tools = all.clone()
+    put_catalog(catalog, mut tools)
+    let (direct, waiting) = hold_back(cfg, tools, fit)
+    put_catalog(catalog, mut direct)
+    put_catalog(catalog, mut waiting)
+    if !waiting.is_empty() {
+        direct.append_move(load_defs(waiting, fit.window))
+    }
+    let memories = ""
+    for (name, listed) in cfg.changing {
+        if name == MEMORIES {
+            memories = listed.clone()
+        }
+    }
+    let docs = shortened(cfg.docs, fit.size_of(DOCS), "Read the whole of it before you change anything: ${std.text.join(cfg.doc_files, ", ")}")
+    let listed = shortened(memories, fit.size_of(MEMORIES), "There are more, in ${if cfg.workspace.memory is .Some(store) { gambit.paths.to_slash(store.dir) } else { "the folder of the memories" }}")
+    let system = text.clone()
+    for (whole, cut) in [(cfg.docs.clone(), docs.clone()), (memories, listed.clone())] {
+        if whole != cut {
+            system = system.replace(whole, cut)
+        }
+    }
+    Composed { docs: docs.len(), memories: listed.len(), system: sent_prompt(cfg, system, direct, waiting, Tone { unreviewed: mode == hook_mode(.AutoAccept), in_short: fit.size_of(INSTRUCTIONS) == 0 }), tools: direct, waiting }
+}
+
+/// `part` cut to `most` letters: its beginning, the headings of the rest, and where that is.
+fn shortened(part: str, most: u64, rest: str) -> str {
+    if part.len() <= std.num.max(most, LEAST_TEXT) {
+        return part.clone()
+    }
+    let note = "[Cut to fit the window of the model. ${rest}]"
+    let room = most - std.num.min(most, note.len())
+    let end = part[0..part.floor_char_boundary(room * 7 / 10)].rfind("\n") ?? 0
+    let kept: str = part[0..end].clone()
+    // What begins a block of code that is open. In there a # begins a comment, and only the same mark ends it.
+    let fence = ""
+    for line in kept.lines() {
+        fence = fence_after(fence, line)
+    }
+    if !fence.is_empty() {
+        kept.push("\n${fence}")
+    }
+    for line in part[end..].lines() {
+        let is_code = !fence.is_empty()
+        fence = fence_after(fence, line)
+        if is_code {
+            continue
+        }
+        // A heading, or the name of a memory.
+        let shown = if line.starts_with("#") { line.clone() } else if line.starts_with("- **") { line[0..(line.find("** ") ?? line.len() - 2) + 2].clone() } else { "" }
+        if !shown.is_empty() && kept.len() + shown.len() < room {
+            kept.push("\n${shown}")
+        }
+    }
+    "${kept.trim()}\n${note}"
+}
+
+/// The mark of the block of code that is open behind `line`, or nothing.
+fn fence_after(fence: str, line: str) -> str {
+    let text = line.trim()
+    for mark in ["```", "~~~"] {
+        if text.starts_with(mark) && (fence.is_empty() || fence == mark) {
+            return if fence.is_empty() { mark.clone() } else { "" }
+        }
+    }
+    fence.clone()
+}
