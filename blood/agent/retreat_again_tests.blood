@@ -254,7 +254,8 @@ test "a conversation is not given up for a summary that cannot be had just now" 
                 assert !asked.done && asked.messages == talk(32) && (asked.trouble ?? "").contains(why.text())
             }
             let told = std.sync.Mutex.into_inner(move warnings)
-            assert told.any { text => text.contains("could not be summarized") }
+            // Only who goes on is told that Gambit goes on. Otherwise the error says it.
+            assert told.any({ text => text.contains("Gambit goes on while there is room") }) == goes_on
             let _ = std.sync.Mutex.into_inner(move heard)
         }
     }
@@ -304,4 +305,41 @@ test "a server that was started again with a smaller window is believed in one t
     let learned = cfg.keys.proven_window("custom:m", 0)
     assert learned > 20_000 && learned < 33_000
     let _ = std.sync.Mutex.into_inner(move heard)
+}
+
+test "a question about running work that fails is not taken for a request the model took" {
+    let windows: Vec<u64> = []
+    for steps in [1u64, 9u64] {
+        let heard = std.sync.Mutex.new(Script {})
+        let cfg = AgentConfig { max_steps: steps, ends_with_turn: true, ..speaker("s") }
+        provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Capture } {
+            let ran = with_board({ board =>
+                // A command still runs when the answer is there, so the model is asked about it, which fails.
+                board.add(Task { kind: .Command, session: "s", ..task("build", "", false) }, work_command())
+                assert (board.background_shell("build") ?? .None).is_some()
+                provide { Outside.Nothing, Frontend.Thrifty, Model.Answered(heard) } { let _ = run_prompt(cfg, .Some(board), [], "go") }
+            })
+            assert ran
+        }
+        assert std.sync.Mutex.into_inner(move heard).steps.len() == (if steps == 1 { 1 } else { 2 })
+        // Never below the largest request it took, so that is what this gives.
+        cfg.keys.narrow_window("custom:m", 1, 999_999)
+        windows.push(cfg.keys.proven_window("custom:m", 0))
+    }
+    assert windows[0] > 1 && windows[0] == windows[1]
+}
+
+/// Answers once, and turns down everything after that as too long.
+layer Model.Answered(heard: view std.sync.Mutex<Script>): Model {
+    fn step(request: gambit.providers.ChatRequest, shown: bool) -> gambit.providers.Turn fails { gambit.providers.ChatError } {
+        let count = heard.with { mut all =>
+            all.steps.push(request.clone())
+            all.steps.len()
+        }
+        if count > 1 {
+            fail refusal_of(TAKEN_IN)
+        }
+        gambit.providers.Turn { message: gambit.providers.assistant_message(.Some("The answer."), []), usage: gambit.providers.Usage {}, finish_reason: .None, model: .None, reasoning: "" }
+    }
+    fn window(id: str) -> u64 { 0 }
 }
