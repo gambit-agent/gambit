@@ -4,6 +4,8 @@ namespace gambit.mentions
 const MAX_FILES: u64 = 8
 const MAX_FILE_BYTES: u64 = 24_000
 const MAX_TOTAL_BYTES: u64 = 96_000
+/// Read beyond that, to see a key that stands at the end whole.
+const MOST_OF_KEY: u64 = 8_192
 /// How the attached files start. Saved conversations of both versions have it.
 const CONTEXT_START: str = "\n\nFile context from @ mentions:\n\n<file_context>\n"
 
@@ -77,20 +79,29 @@ fn find_named(root: str, mention: str) -> Option<Found> needs { std.sys.Fs } {
     .None
 }
 
-/// The start of a file, or `.None` when it cannot be read or is not text.
-fn preview(path: str, most: u64) -> Option<str> needs { std.sys.Fs } {
+/// The start of a file without the keys in it, and whether more follows, or `.None` when it cannot be read or
+/// is not text.
+fn preview(path: str, most: u64, vault: gambit.secrets.Vault) -> Option<(str, bool)> needs { std.sys.Fs } {
     let bytes = std.bytes.Bytes.new()
     try {
         let fd = std.sys.Fs.open(path, .Read)?
         defer std.sys.Fs.close_quiet(move fd)
-        let _ = std.sys.Fs.read_at(fd, 0, most, mut bytes)?
+        let _ = std.sys.Fs.read_at(fd, 0, most + MOST_OF_KEY, mut bytes)?
     } catch {
         std.sys.IoError { .. } => return .None
     }
     if std.bytes.find_byte(bytes, 0, bytes.len(), 0u8) < bytes.len() {
         return .None
     }
-    .Some(std.text.from_utf8_lossy(bytes))
+    vault.learn(path)
+    // Hidden before it is cut, and without what may be the first half of a key at the end of what was read.
+    let flow = gambit.secrets.Flow {}
+    let clean = flow.pass(vault, bytes.view_of())
+    if bytes.len() < most + MOST_OF_KEY {
+        clean.push_bytes(flow.finish(vault).view_of())
+    }
+    let text = std.text.from_utf8_lossy(clean)
+    .Some((text[0..text.floor_char_boundary(most)].clone(), bytes.len() > most || text.len() > most))
 }
 
 /// A message with what it mentions.
@@ -103,7 +114,7 @@ pub struct Expansion {
 }
 
 /// Attaches the files that `text` mentions. A mention that names no file stays a word.
-pub fn expand(root: str, text: str) -> Expansion needs { std.sys.Fs } {
+pub fn expand(root: str, text: str, vault: gambit.secrets.Vault = gambit.secrets.Vault {}) -> Expansion needs { std.sys.Fs } {
     let found: Vec<Found> = []
     for mention in named(text) {
         if find_named(root, mention) is .Some(file) && !found.any({ other => other.name == file.name }) {
@@ -116,14 +127,14 @@ pub fn expand(root: str, text: str) -> Expansion needs { std.sys.Fs } {
     let body = ""
     for file in found {
         let most = std.num.min(MAX_FILE_BYTES, left)
-        let read: Option<str> = if files.len() < MAX_FILES && most > 0 { preview(file.path, most) } else { .None }
-        let .Some(content) = read else {
+        let read: Option<(str, bool)> = if files.len() < MAX_FILES && most > 0 { preview(file.path, most, vault) } else { .None }
+        let .Some((content, is_cut)) = read else {
             omitted.push(file.name.clone())
             continue
         }
         left -= std.num.min(file.size, most)
         files.push(file.name.clone())
-        body.push("<file path=\"${file.name}\">\n${content}\n${if file.size > most { "\n[truncated]" } else { "" }}\n</file>\n")
+        body.push("<file path=\"${file.name}\">\n${content}\n${if is_cut { "\n[truncated]" } else { "" }}\n</file>\n")
     }
     if files.is_empty() {
         return Expansion { content: text.clone() }

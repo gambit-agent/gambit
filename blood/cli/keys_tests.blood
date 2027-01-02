@@ -1,0 +1,127 @@
+/// A whole run with keys everywhere: none of them may get to the provider, to the output or to the disk.
+namespace gambit.cli
+
+const OWN_KEY: str = "sk-FAKE-own-0123456789abcd"
+const ENV_KEY: str = "sk-FAKE-env-0123456789abcd"
+const FILE_KEY: str = "sk-FAKE-file-0123456789abcd"
+
+priv fn note(asked: std.sync.Mutex<Vec<str>>, text: str) { asked.with { mut all => all.push(text.clone()) } }
+
+/// Like `be_provider`, and remembers what it was asked. An answer that begins with `HTTP` is sent as it is.
+priv fn be_scribe(listener: std.os.Fd, answers: Vec<str>, asked: std.sync.Mutex<Vec<str>>) needs { std.sys.Net } {
+    let next: u64 = 0
+    while next < answers.len() {
+        let fd = std.sys.Net.accept(listener) catch { std.sys.IoError { .. } => return }
+        let got = std.bytes.Bytes.new()
+        loop {
+            let text = std.text.from_utf8_lossy(got)
+            let end = text.find("\r\n\r\n") ?? 0
+            let head = text[0..end].lower()
+            let at = head.find("content-length: ") ?? head.len()
+            let rest = if at < head.len() { head[at + 16..].clone() } else { "0" }
+            let size = std.num.parse_u64(rest[0..rest.find("\r\n") ?? rest.len()]) ?? 0
+            if end > 0 && got.len() >= end + 4 + size || (std.sys.Net.recv(fd, mut got) ?? 0) == 0 {
+                break
+            }
+        }
+        let text = std.text.from_utf8_lossy(got)
+        let is_question = text.starts_with("POST")
+        let body = if is_question { answers[next].clone() } else { "{\"data\":[]}" }
+        if is_question {
+            note(asked, text)
+            next += 1
+        }
+        let whole = if body.starts_with("HTTP") { body } else { "HTTP/1.1 200 OK\r\nContent-Type: ${if is_question { "text/event-stream" } else { "application/json" }}\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n${body}" }
+        std.sys.Net.send(fd, std.bytes.of_str(whole)) ?? ()
+        std.sys.Net.close_quiet(move fd)
+    }
+}
+
+priv fn calling(calls: Vec<(str, str)>) -> str {
+    let out: Vec<str> = []
+    for i in 0..calls.len() {
+        out.push("{\"index\":${i},\"id\":\"c${i}\",\"type\":\"function\",\"function\":{\"name\":\"${calls[i].0}\",\"arguments\":${std.json.encode(calls[i].1)}}}")
+    }
+    chunk("{\"tool_calls\":[${std.text.join(out, ",")}]}", "tool_calls", 10, "0")
+}
+
+priv fn told_key(text: str) -> str {
+    for key in [OWN_KEY, ENV_KEY, FILE_KEY] {
+        if text.contains(key[8..]) {
+            return key.clone()
+        }
+    }
+    ""
+}
+
+/// The files below `folder` that have a key in them, without those in which it belongs.
+priv fn files_with_keys(folder: str, mut out: Vec<str>) needs { std.sys.Fs } {
+    for entry in std.sys.Fs.list(folder) ?? [] {
+        let path = gambit.paths.join(folder, entry.name)
+        if entry.kind is .Dir {
+            files_with_keys(path, mut out)
+        } else if !entry.name.ends_with(".env") && entry.name != "config.json" && !told_key(std.sys.Fs.read_text(path) ?? "").is_empty() {
+            out.push(path)
+        }
+    }
+}
+
+test "no key gets out of a run, and the provider still gets its own" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, std.sys.ProcSys, std.tasks.PoolTasks, http.DnsLookup, tls.Unaudited, http.tls.Live, http.Client.Reactor(gambit.providers.client_config()), gambit.session.AgentFiles } {
+        let dir = std.r#test.TempDir.with_prefix("gambit-run-keys")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let folder = std.sys.Fs.resolve(dir.path())?
+        let data = gambit.paths.join(folder, "data")
+        let work = gambit.paths.to_slash(gambit.paths.join(folder, "work"))
+        let config = gambit.paths.to_slash(gambit.paths.join(data, "config.json"))
+        std.sys.Fs.make_dir_all(data)?
+        std.sys.Fs.make_dir_all(work)?
+        std.sys.write_text(config, "{\"providers\":{\"custom\":{\"baseURL\":\"http://127.0.0.1:${std.sys.Net.local_port(listener)?}/v1\",\"apiKey\":\"${OWN_KEY}\"}}}")?
+        std.sys.write_text("${work}/.env", "FILE_TOKEN=${FILE_KEY}\n")?
+        // More than goes into a result, so that it is saved in a file.
+        std.sys.write_text("${work}/large.env", "${ENV_KEY}\n".repeat(3_000))?
+        let map = std.sys.EnvMap.from([("HOME", folder.clone()), ("USERPROFILE", folder.clone()), ("GAMBIT_DATA_HOME", data.clone()), ("WORKSPACE_ROOT", work.clone()), ("ENV_TOKEN", ENV_KEY.clone()), ("PATH", std.sys.Env.var("PATH") ?? "")])?
+        let refusal = "{\"error\":{\"message\":\"Incorrect API key provided: ${OWN_KEY}\"}}"
+        let answers: Vec<str> = [
+            calling([
+                ("bash", "{\"command\":\"cat '${config}'\"}"), ("bash", "{\"command\":\"cat large.env\"}"), ("read", "{\"path\":\".env\"}"), ("grep", "{\"pattern\":\"TOKEN\",\"path\":\".env\"}"),
+                ("runScript", std.json.encode(gambit.agent.ScriptArgs { description: "x", code: "return call('bash', { command = [[cat .env '${config}']] })" })),
+                ("spawnAgent", "{\"description\":\"look\",\"prompt\":\"look\"}"),
+            ]),
+            // The agent does the same.
+            calling([("bash", "{\"command\":\"cat .env '${config}'\"}")]), chunk("{\"content\":\"seen\"}", "stop", 10, "0"), chunk("{\"content\":\"done\"}", "stop", 10, "0"),
+            "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: ${refusal.len()}\r\nConnection: close\r\n\r\n${refusal}",
+        ]
+        let asked: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new([])
+        let (printed, complained) = provide { crypto.Unaudited, std.sys.Env.Fixed(move map), std.sys.Stdio.Capture } {
+            scope {
+                let provider = fork { be_scribe(listener, answers, asked) }
+                let _ = run(["-p", "use ${ENV_KEY} and @.env", "--model", "custom:m", "--output-format", "stream-json", "--verbose"])
+                let _ = run(["-p", "again", "-c", "--model", "custom:m"])
+                let _ = run(["-p", "/export full ${work}/out.md", "-c", "--model", "custom:m"])
+                let _ = run(["-p", "!cat .env", "-c", "--model", "custom:m"])
+                std.tasks.Task.join_ok(move provider)
+            }
+            (std.sys.Stdio.CaptureControl.stdout_text() ?? "", std.sys.Stdio.CaptureControl.stderr_text() ?? "")
+        }
+        let requests = std.sync.Mutex.into_inner(move asked)
+        assert requests.len() == 5
+        for request in requests {
+            let head = request[0..request.find("\r\n\r\n") ?? 0].clone()
+            assert head.contains("Bearer ${OWN_KEY}") && told_key(request[head.len()..].clone()) == ""
+        }
+        // Each way has been gone, and ended in marks.
+        let last = requests[3]
+        for mark in ["[hidden: custom apiKey]", "[hidden: ENV_TOKEN]", "[hidden: FILE_TOKEN]"] {
+            assert last.contains(mark) && printed.contains(mark)
+        }
+        assert complained.contains("Incorrect API key provided: [hidden: custom apiKey]")
+        assert told_key(printed) == "" && told_key(complained) == ""
+        assert std.sys.Fs.read_text("${work}/out.md")?.contains("[hidden: FILE_TOKEN]")
+        let left: Vec<str> = []
+        files_with_keys(folder, mut left)
+        assert left == []
+    }
+}

@@ -1,0 +1,79 @@
+/// Keys that only an editor knows.
+namespace gambit.acp
+
+const KEY: str = "aqwe-1111-bqwe"
+
+/// Opens a conversation twice, lists all, and copies it. Answers with the titles and the copy.
+priv fn look_back(desk: Desk, asked: Workspace) -> (Vec<str>, str) needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } fails { jsonrpc.RpcError } {
+    for id in [1i64, 2] {
+        let _ = reopen(desk, .Int(id), asked, true)?
+    }
+    let titles: Vec<str> = list_sessions(desk, ListAsked { cwd: .Some("/w") })?.sessions.map { one => one.title.clone() }
+    let copy = open_room(desk, asked, .Fork)?
+    (titles, gambit.files.read("/g/conversations/${copy.session}/transcript.jsonl") ?? "")
+}
+
+test "a key that an editor gives to its servers is hidden in what was said before" {
+    let map = std.sys.EnvMap.from([("HOME", "/home/u"), ("USERPROFILE", "/home/u"), ("GAMBIT_DATA_HOME", "/g"), ("LMSTUDIO_BASE_URL", "http://127.0.0.1:1/v1")])?
+    provide { std.sys.Stdio.Capture, std.sys.MemFs, std.sys.Env.Fixed(move map), std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live } {
+        std.sys.Fs.make_dir_all("/w/.git")?
+        std.sys.Fs.make_dir_all("/other")?
+        gambit.files.save("/other/.env", "B_TOKEN=cqwe-2222-dqwe\n")?
+        let old = gambit.session.start("/g", "/w")?
+        old.add_user("use ${KEY} and cqwe-2222-dqwe")?
+        let asked = Workspace {
+            cwd: "/w", sessionId: .Some(old.id.clone()), additionalDirectories: .Some(["/other"]), mcpServers: .Some([AskedServer { name: "docs", command: "docs-server", args: ["--token", KEY.clone()] }]),
+        }
+        let state = std.sync.Mutex.new(DeskState { entries: [] })
+        let changed = gambit.bell.Bell.new()
+        let out = std.sync.Mutex.new(0u64)
+        let desk = Desk { state, changed, out }
+        // Once as it is opened, and once more while it is open.
+        let went = try look_back(desk, asked)
+        let _ = std.sync.Mutex.into_inner(move state)
+        let _ = std.sync.Mutex.into_inner(move out)
+        let (told, text) = went?
+        told.push(std.sys.Stdio.Capture.stdout_text()?)
+        assert told.len() == 2 && told.all { one => one.contains("use [hidden: docs token] and [hidden: B_TOKEN]") && !one.contains("1111") && !one.contains("2222") }
+        assert text.contains("[hidden: docs token]") && !text.contains("1111") && !text.contains("2222")
+    }
+}
+
+test "every variable and header of an editor counts that can be a key, and plain values do not" {
+    let plain: Vec<(str, str)> = [
+        ("A", "true"), ("B", "production"), ("C", "/home/me/some-work"), ("D", "8080"), ("E", "Europe/Berlin"), ("F", "claude-opus-5-6"), ("G", "my-project-12345"), ("H", "orders_production"),
+        ("I", "2027-01-02"), ("J", "1.22.3-beta.4"), ("K", "http://127.0.0.1:8080/mcp"), ("L", "db.example.com:5432"), ("M", "C:\\Users\\me\\work"), ("N", "chromium-1234"), ("O", "Gambit desktop"),
+    ]
+    let variables = plain.clone()
+    variables.push(("ANY_NAME", "fr3sh-9x8y-7z6w"))
+    let vault = gambit.secrets.Vault.open([], [])
+    learn_from_editor(vault, [gambit.mcp.given_program("docs", "x", [], "/w", variables), gambit.mcp.given_address("net", "http://127.0.0.1:1", [("X-Workspace", KEY.clone()), ("X-Team", "blue-team")])], [])
+    assert vault.hide_latest("fr3sh-9x8y-7z6w ${KEY} blue-team") == "[hidden: ANY_NAME] [hidden: net X-Workspace] blue-team"
+    for (_, value) in plain {
+        assert vault.hide_latest(value.clone()) == value
+    }
+}
+
+/// Opens a conversation with one key of the editor and then with another, and lists the titles.
+priv fn replace_key(desk: Desk, asked: Workspace) -> str needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random } fails { jsonrpc.RpcError } {
+    for key in [KEY, "new1-2222-new3"] {
+        let _ = reopen(desk, .Int(1), Workspace { mcpServers: .Some([AskedServer { name: "docs", command: "docs-server", args: ["--token", key.clone()] }]), ..asked.clone() }, false)?
+    }
+    std.text.join(list_sessions(desk, ListAsked { cwd: .Some("/w") })?.sessions.map({ one => one.title.clone() }), "\n")
+}
+
+test "a key that the editor has replaced is still hidden in the list of conversations" {
+    let map = std.sys.EnvMap.from([("HOME", "/home/u"), ("USERPROFILE", "/home/u"), ("GAMBIT_DATA_HOME", "/g"), ("LMSTUDIO_BASE_URL", "http://127.0.0.1:1/v1")])?
+    provide { std.sys.Stdio.Capture, std.sys.MemFs, std.sys.Env.Fixed(move map), std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live } {
+        std.sys.Fs.make_dir_all("/w/.git")?
+        let old = gambit.session.start("/g", "/w")?
+        old.add_user("use ${KEY} or new1-2222-new3")?
+        let state = std.sync.Mutex.new(DeskState { entries: [] })
+        let changed = gambit.bell.Bell.new()
+        let out = std.sync.Mutex.new(0u64)
+        let went = try replace_key(Desk { state, changed, out }, Workspace { cwd: "/w", sessionId: .Some(old.id.clone()) })
+        let _ = std.sync.Mutex.into_inner(move state)
+        let _ = std.sync.Mutex.into_inner(move out)
+        assert went? == "use [hidden: docs token] or [hidden: docs token]"
+    }
+}

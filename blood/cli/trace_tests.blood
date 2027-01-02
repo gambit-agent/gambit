@@ -48,13 +48,13 @@ test "the newest conversation is taken, and a recording only when it is that one
     provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let (old, new, other) = ("11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222", "33333333-3333-4333-8333-333333333333")
         let none = gambit.trace.Hidden {}
-        assert (try find_conversation("/d", "/w", .None)) is .Err(nothing) && nothing.message.contains("no conversation")
+        assert (try find_conversation("/d", "/w", .None, gambit.secrets.Vault {})) is .Err(nothing) && nothing.message.contains("no conversation")
         keep(old, "/w", "2027-01-01", "First sk-Made0up0Key0For0A0Test")?
         keep(new, "/w", "2027-01-02", "Second")?
         keep(other, "/other", "2027-01-03", "Third")?
         std.sys.write_text(gambit.paths.join(gambit.trace.folder_of("/d", old), "requests.jsonl"), "{\"kind\":\"start\"}\n")?
-        assert find_conversation("/d", "/w", .None)?.id == new && find_conversation("/d", "/w", .Some(other.clone()))?.title == "Third"
-        assert (try find_conversation("/d", "/w", .Some("../x"))) is .Err(wrong) && wrong.message.contains("was not found")
+        assert find_conversation("/d", "/w", .None, gambit.secrets.Vault {})?.id == new && find_conversation("/d", "/w", .Some(other.clone()), gambit.secrets.Vault {})?.title == "Third"
+        assert (try find_conversation("/d", "/w", .Some("../x"), gambit.secrets.Vault {})) is .Err(wrong) && wrong.message.contains("was not found")
         let (made, source, _) = material("/d", new, false, none)?
         assert source == "saved" && made.requests.len() == 2
         let (found, kind, missing) = material("/d", old, false, none)?
@@ -64,7 +64,7 @@ test "the newest conversation is taken, and a recording only when it is that one
         let lines = listed.lines()
         assert lines.len() == 3 && lines[1].starts_with(new) && lines[1].contains("2027-01-02 10:00") && lines[1].contains("250.0k") && lines[1].contains("$$1.50") && lines[2].contains("recorded") && lines[2].contains("First") && !listed.contains("sk-Made")
         assert gambit.session.places("/d", .Some("/w")).len() == 2 && gambit.session.places("/d", .None).len() == 3
-        assert gambit.session.uncut_title("/d", other) == "Third" && counted_in("/d", other)[0].input == 250_000
+        assert gambit.session.uncut_title("/d", other, gambit.secrets.Vault {}) == "Third" && counted_in("/d", other)[0].input == 250_000
         assert gambit.session.project_of("/d", other) == .Some("/other") && gambit.session.project_of("/d", "none").is_none()
     }
 }
@@ -77,9 +77,9 @@ test "a key is taken out of a title before it is cut, and out of addresses" {
         // The key goes on behind the last letter of the title.
         keep(id, "/w", "2027-01-01", "Please look why this login does not work, the key that I use is made-up-secret-of-mine and ghp_Made0Up0Key0For0A0Test0Only")?
         let hidden = gambit.trace.Hidden { secrets: ["made-up-secret-of-mine"] }
-        let .Some(one) = gambit.session.summary("/d", id) else { assert false; return }
+        let .Some(one) = gambit.session.summary("/d", id, gambit.secrets.Vault {}) else { assert false; return }
         assert one.title.contains("made-up") && !title_without_keys("/d", one, hidden).contains("made-up") && !list_conversations("/d", "/w", hidden).contains("made-up")
-        assert gambit.session.uncut_title("/d", id).ends_with("Only") && title_without_keys("/d", one, hidden).len() <= 82
+        assert gambit.session.uncut_title("/d", id, gambit.secrets.Vault {}).ends_with("Only") && title_without_keys("/d", one, hidden).len() <= 82
         assert hidden_of(gambit.accounts.Keys { variables: [("LMSTUDIO_BASE_URL", "http://me.test/k3y0made1up2abc/v1")] }).clean("at k3y0made1up2abc") == "at ${gambit.trace.Hidden { secrets: ["k3y0made1up2abc"] }.clean("k3y0made1up2abc")}"
         // As /cost says it.
         std.sys.write_text("/d/conversations/${id}/usage.jsonl", "{\"at\":\"2027-01-01T10:00:09Z\",\"source\":\"conversation\",\"modelId\":\"custom:m\",\"input\":9,\"cacheRead\":9,\"cacheWrite\":0,\"output\":5,\"costUsd\":0,\"basis\":\"unknown\"}\n")?
@@ -126,5 +126,27 @@ test "the script of the page does what it says" {
     provide { std.sys.Host } {
         let said = check_page()
         assert said.contains("checks passed") || said == "not in the top folder" || said == "no node here"
+    }
+}
+
+test "a page is made without the keys of the project and of every provider" {
+    let map = std.sys.EnvMap.from([("GAMBIT_DATA_HOME", "/d"), ("AWS_CONFIG_FILE", "/keys/aws"), ("OLLAMA_HOST", "http://127.0.0.1:1/k3y0made1up2abc")])?
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Fixed(move map), std.sys.Process.Test } {
+        std.sys.Fs.make_dir_all("/w")?
+        std.sys.Fs.make_dir_all("/keys")?
+        std.sys.write_text("/w/.env", "SHOP_TOKEN=shop-9x8y-1a2b3c\n")?
+        std.sys.write_text("/keys/aws", "[default]\naws_secret_access_key = aws/9x8y/1a2b3c\n")?
+        let said = "Use shop-9x8y-1a2b3c, aws/9x8y/1a2b3c and http://127.0.0.1:1/k3y0made1up2abc"
+        keep("11111111-1111-4111-8111-111111111111", "/w", "2027-01-01", said)?
+        let settings = gambit.config.load_config("/w", .None, false)?
+        // There is no home folder here.
+        let keys = gambit.accounts.Keys { data_dir: "/d", variables: settings.provider_keys.clone(), vault: gambit.launch.vault_for(settings, "/w") }
+        keys.vault.look()
+        let hidden = hidden_of(keys)
+        let found = find_conversation("/d", "/w", .None, keys.vault)?
+        for text in [hidden.clean(said), list_conversations("/d", "/w", hidden), title_without_keys("/d", found, hidden), std.json.encode(gambit.session.saved_records("/d", found.id, keys.vault))] {
+            assert !text.contains("9x8y") && (text.contains("[hidden: SHOP_TOKEN]") || text.contains("[hidden: SHOP"))
+        }
+        assert !hidden.clean(said).contains("k3y0made")
     }
 }

@@ -125,6 +125,62 @@ pub struct Record {
     pub metadata: Option<Metadata> = .None,
 }
 
+/// A line of a transcript with marks in the place of keys, in every text of it, whatever field it is in: one
+/// that is added later, or that only a newer version knows, is hidden without anybody thinking of it.
+///
+/// Thinking that its provider has signed (`metadata.original`) cannot be changed, so with a key in it that is
+/// left out. The words of it stay.
+fn line_without_keys(vault: gambit.secrets.Vault, line: str) -> str {
+    let record = std.json.Value.parse(line) catch {
+        // Half a line can have a key in it all the same.
+        std.json.Bad { .. } => return vault.hide_latest(line.clone())
+    }
+    let .Object { keys, values } = record else { return vault.hide_json(line) }
+    let out = std.json.object()
+    for i in 0..keys.len() {
+        out.push(vault.hide_latest(keys.get(i).clone()), if keys.get(i) == "metadata" { metadata_without_keys(vault, values.get(i)) } else { vault.hide_value(values.get(i)) })
+    }
+    out.finish().encode()
+}
+
+/// A number that is a key becomes a text in what tools were given and gave back. The other numbers in a
+/// record are what Gambit counts, and it could not be read with a text there.
+const OF_TOOLS: [str; 2] = ["toolArgs", "toolResult"]
+
+/// The images of a message. Their data stays as it is: what looks like a key in it is none, and it can be large.
+fn pictures_without_keys(vault: gambit.secrets.Vault, value: std.json.Value) -> std.json.Value {
+    match value {
+        .List(items) => {
+            let out: Vec<std.json.Value> = []
+            for i in 0..items.len() {
+                out.push(pictures_without_keys(vault, items.get(i)))
+            }
+            std.json.Value.List { items: out.items }
+        }
+        .Object { keys, values } => {
+            let out = std.json.object()
+            for i in 0..keys.len() {
+                out.push(vault.hide_latest(keys.get(i).clone()), if keys.get(i) == "data" { values.get(i).clone() } else { vault.hide_value(values.get(i)) })
+            }
+            out.finish()
+        }
+        _ => vault.hide_value(value),
+    }
+}
+
+fn metadata_without_keys(vault: gambit.secrets.Vault, value: std.json.Value) -> std.json.Value {
+    let .Object { keys, values } = value else { return vault.hide_value(value) }
+    let out = std.json.object()
+    for i in 0..keys.len() {
+        let (key, entry) = (keys.get(i).clone(), values.get(i).clone())
+        let clean = if key == "attachments" { pictures_without_keys(vault, entry) } else { vault.hide_value(entry, OF_TOOLS.any { one => one == key }) }
+        if key != "original" || clean == entry {
+            out.push(vault.hide_latest(key.clone()), clean)
+        }
+    }
+    out.finish()
+}
+
 /// A record made now.
 fn new_record(role: str, content: str, move metadata: Option<Metadata>) -> Record needs {
     std.sys.Clock,

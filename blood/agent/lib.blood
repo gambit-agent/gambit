@@ -354,6 +354,16 @@ fn ask_front(arguments: str) -> Option<str> needs { Frontend } {
     if said.ok { .Some(said.text.clone()) } else { .None }
 }
 
+/// Tells the user of keys that were in a result, each once. An agent is nobody's to look at.
+fn tell_hidden(cfg: AgentConfig, output: str) needs { Frontend } {
+    if !cfg.me.is_empty() || cfg.side {
+        return
+    }
+    for name in cfg.workspace.vault.news_in(cfg.session, output) {
+        Frontend.show(Event.Notice { text: "Your ${name} was in what a tool returned. The model got [hidden: ${name}] instead." })
+    }
+}
+
 /// Runs the hooks for something in this conversation or agent, and passes on their warnings.
 fn run_hooks(cfg: AgentConfig, move about: gambit.hooks.Occasion) -> gambit.hooks.Outcome needs { Frontend, std.sys.Fs, std.sys.Process } {
     if !cfg.hooks.has(about.event) {
@@ -406,6 +416,56 @@ fn has_free_commands(cfg: AgentConfig, bounds: Vec<Vec<gambit.tools.Active>>) ->
     if cfg.judge is .Some(judge) { judge.frees_commands(bounds) } else { false }
 }
 
+/// Whether a mark in a call of this tool could end up somewhere in the place of the key: programs, servers
+/// and plugins do with a text what they like. The file tools put the key back or refuse by themselves, and
+/// what an agent, a script or the web gets to read does no harm.
+fn takes_no_marks(tool: str) -> bool {
+    let name = gambit.tools.canonical_id(tool)
+    name == "bash" || name == "writeStdin" || name == "schedule" || name == "writeMemory" || name.starts_with("mcp__") || name.contains("-mcp-") || name.starts_with(gambit.plugins.TOOL_PREFIX)
+}
+
+/// The mark in a call that must not have one, or `.None`. A line that is typed in pieces counts whole.
+///
+/// It has to be the mark of a key that is known now: other text of this kind can be meant as it is, in a
+/// commit or in a search. Only where the call changes the servers with their keys does everything count that
+/// looks like one. Commands that only read may have any.
+fn mark_in_call(cfg: AgentConfig, board: Option<Board>, call: gambit.providers.ToolCall) -> Option<str> needs { std.sys.Fs } {
+    if !takes_no_marks(call.function.name) {
+        return .None
+    }
+    // As the tool gets it: in JSON a letter can be written in other ways.
+    let given = if (try std.json.Value.parse(call.function.arguments)) is .Ok(value) { value.encode() } else { call.function.arguments.clone() }
+    let facts = gambit.tools.call_facts(call.function.name, call.function.arguments)
+    if board is .Some(shared) {
+        facts = shared.typed_stdin(facts)
+    }
+    for line in facts.typed {
+        given.push("\n${line}")
+    }
+    let alike = gambit.secrets.texts_like_marks(given).filter { mark => mark != gambit.secrets.EXAMPLE }
+    if alike.is_empty() {
+        return .None
+    }
+    if facts.tool == "bash" && gambit.permissions.is_read_only(facts.command) {
+        return .None
+    }
+    let vault = cfg.workspace.vault
+    vault.look()
+    let marks = vault.marks_in(given)
+    if !marks.is_empty() {
+        return .Some(marks[0].clone())
+    }
+    if facts.tool.contains("-mcp-") { .Some(alike[0].clone()) } else { .None }
+}
+
+/// What the model is told about it. `by_hook` when it has written none itself.
+fn mark_refused(mark: str, by_hook: bool) -> str {
+    if by_hook {
+        return "This call was not run: a hook of the user has changed it, and put ${mark} in, which stands for a key. You have done nothing wrong. Do it in another way, or tell the user that the hook has to take the key from its variable or its file."
+    }
+    "This call was not run: it has ${mark}, which stands for a key you cannot see or looks like it. Use the variable or the file the key is in, and never the mark. To change a file that holds the key, use edit, write or patchFile. If you mean the text itself and no key, write exactly ${gambit.secrets.EXAMPLE}."
+}
+
 /// Runs the hooks before a call and asks whether it may run. Otherwise answers with what the model
 /// is told. `active` are the limits of the skills in use.
 fn clear_call(cfg: AgentConfig, board: Option<Board>, active: Vec<gambit.tools.Active>, asked: gambit.providers.ToolCall) -> Result<ClearedCall, (gambit.tools.ToolResult, ToolStatus)> needs {
@@ -416,6 +476,8 @@ fn clear_call(cfg: AgentConfig, board: Option<Board>, active: Vec<gambit.tools.A
     if Frontend.stopped() {
         return .Err((plain_result(CANCELLED_RESULT, false), .Cancelled))
     }
+    // Before the first tool runs, if the search beside the start is not done yet.
+    cfg.workspace.vault.search()
     let call = asked.clone()
     // A side conversation may not use this tool at all, so neither hooks nor the user hear of it.
     if cfg.side && !is_side_tool(call.function.name) {
@@ -437,6 +499,9 @@ fn clear_call(cfg: AgentConfig, board: Option<Board>, active: Vec<gambit.tools.A
     if before.arguments is .Some(changed) {
         call.function.arguments = changed.clone()
         about.arguments = changed.clone()
+    }
+    if mark_in_call(cfg, board, call) is .Some(mark) {
+        return .Err((plain_result(mark_refused(mark, mark_in_call(cfg, board, asked).is_none()), false), .Failed))
     }
     let bounds = cfg.bounds.clone()
     if !active.is_empty() {
@@ -466,10 +531,29 @@ fn clear_call(cfg: AgentConfig, board: Option<Board>, active: Vec<gambit.tools.A
     .Ok(ClearedCall { call, about, notes: before.context.clone(), picture })
 }
 
+/// Whether a call can have brought new files into the project, such as a checkout with `.env` files.
+fn changes_files(call: gambit.providers.ToolCall) -> bool {
+    let facts = gambit.tools.call_facts(call.function.name, call.function.arguments)
+    match facts.tool {
+        "bash" => !gambit.permissions.is_read_only(facts.command),
+        "read" | "glob" | "grep" | "viewImage" | "write" | "edit" | "patchFile" | "webFetch" | "webSearch" => false,
+        _ => true,
+    }
+}
+
 /// Runs the hooks after a call, and adds what they and those before had to say. Also tells whether
 /// they put something else in the place of the result. `room` is what a command may put into the
-/// conversation, and 0 for a script, which gets all of it.
+/// conversation, and 0 for a script, which gets all of it. Nobody gets a key that is in the result,
+/// neither the hooks nor whoever asked, and none that a hook adds.
 fn close_call(cfg: AgentConfig, ready: ClearedCall, move result: gambit.tools.ToolResult, room: u64 = 0) -> (gambit.tools.ToolResult, ToolStatus, bool) needs { Frontend, Outside, std.sys.Fs, std.sys.Process, std.sys.Random } {
+    let vault = cfg.workspace.vault
+    if changes_files(ready.call) {
+        vault.search(true)
+    }
+    result.text = vault.hide(std.mem.take(mut result.text))
+    if result.answer is .Some(list) {
+        result.answer = .Some(vault.hide_latest(list.clone()))
+    }
     if !result.ok && Frontend.stopped() {
         return (result, .Cancelled, false)
     }
@@ -478,7 +562,7 @@ fn close_call(cfg: AgentConfig, ready: ClearedCall, move result: gambit.tools.To
     about.data.push((if result.ok { "tool_response" } else { "error" }, gambit.hooks.text_value(result.text)))
     let after = run_hooks(cfg, about)
     if after.result is .Some(changed) {
-        result.text = changed.clone()
+        result.text = vault.hide(changed.clone())
         // They may show just what the hook took out.
         result.pictures = []
     }
@@ -489,7 +573,7 @@ fn close_call(cfg: AgentConfig, ready: ClearedCall, move result: gambit.tools.To
     let notes = ready.notes.clone()
     notes.append_move(after.context.clone())
     if !notes.is_empty() {
-        result.text = "${result.text}\n\n${gambit.hooks.context_text(notes)}"
+        result.text = "${result.text}\n\n${vault.hide(gambit.hooks.context_text(notes))}"
     }
     // Last, because a hook may have formatted the file.
     if result.ok && gambit.permissions.is_file_change(gambit.tools.canonical_id(ready.call.function.name)) {
@@ -815,6 +899,7 @@ pub fn sent_prompt(cfg: AgentConfig, text: str, tools: Vec<gambit.providers.Tool
         has_hooks: !cfg.hooks.list.is_empty() || !cfg.hooks.plugins.is_empty(), guides: front_guides(tools, waiting),
         unreviewed,
         can_remember: find_tool(waiting, "writeMemory").is_some(),
+        has_keys: !cfg.workspace.vault.is_empty(),
     })
 }
 
@@ -917,7 +1002,7 @@ pub fn run_prompt(
     // Behind the prompt, as they are saved.
     for text in [changed_since, load_for(cfg, waiting, messages, cfg.hooks.mode)] {
         if !text.is_empty() && !cfg.side {
-            messages.push(hear_hook(text))
+            messages.push(hear_hook(cfg.workspace.vault.hide(text.clone())))
         }
     }
     if !cfg.team.is_empty() {
@@ -1201,7 +1286,7 @@ pub fn run_prompt(
                         break
                     }
                 }
-                error = .Some(problem.text())
+                error = .Some(cfg.workspace.vault.hide(problem.text()))
                 failure = .Provider(problem.clone())
                 break
             }
@@ -1365,7 +1450,8 @@ pub fn run_prompt(
             let pictures = std.mem.take(mut result.pictures)
             let shown = pictures.clone()
             messages.push(gambit.providers.Message { pictures, ..gambit.providers.tool_message(call.id.clone(), output.clone()) })
-            Frontend.show(Event.ToolEnd { call: real.clone(), preamble: preamble.clone(), output, status, pictures: shown, step: steps, made: .Some(call.function.clone()) })
+            Frontend.show(Event.ToolEnd { call: real.clone(), preamble: preamble.clone(), output: output.clone(), status, pictures: shown, step: steps, made: .Some(call.function.clone()) })
+            tell_hidden(cfg, output)
             // Only the first call of a step has the step's text as its reason.
             preamble = .None
         }
@@ -1401,7 +1487,7 @@ pub fn run_prompt(
             // Errors may come later than the change they are about.
             if late_looks < MAX_LATE_LOOKS && Outside.errors(true) is .Some(found) {
                 late_looks += 1
-                messages.push(hear(Letter.Problems { text: found }))
+                messages.push(hear(Letter.Problems { text: cfg.workspace.vault.hide(found.clone()) }))
                 continue
             }
             // Something arrived during the last step.
@@ -1448,7 +1534,7 @@ pub fn run_prompt(
             continue
         }
         if Outside.errors(false) is .Some(found) {
-            messages.push(hear(Letter.Problems { text: found }))
+            messages.push(hear(Letter.Problems { text: cfg.workspace.vault.hide(found.clone()) }))
         }
     }
     if is_told {
