@@ -74,7 +74,7 @@ const blocksByKey = new Map()
 /** The same block every time the same is sent, so that comparing two requests is comparing objects. */
 function block(kind, role, text, more = {}) {
   text = typeof text === "string" ? text : text == null ? "" : JSON.stringify(text, null, 2)
-  const key = [kind, role, more.name || "", more.id || "", more.sealed || "", text].join("\0")
+  const key = [kind, role, more.name || "", more.id || "", more.size || "", more.sealed || "", text].join("\0")
   let known = blocksByKey.get(key)
   if (!known) {
     known = { kind, role, text, name: "", id: "", ...more, tokens: kind === "image" ? IMAGE_TOKENS : estimate(text) + (more.name ? estimate(more.name) : 0) }
@@ -97,12 +97,12 @@ const imageText = data => `[Image, ${sizeText(Math.round((data || "").length * 3
 function resultBlocks(role, id, content) {
   const out = [], list = Array.isArray(content) ? content : [content]
   out.push(block("result", role, plainText(Array.isArray(content) ? list.filter(one => !isObject(one) || "text" in one) : content), { id }))
-  for (const one of list) if (isObject(one) && !("text" in one)) out.push(imageOf(one, role))
+  for (const one of list) if (isObject(one) && !("text" in one)) out.push(imageOf(one, "tool"))
   return out
 }
 function imageOf(one, role) {
   const data = one.source?.data ?? one.source?.bytes ?? one.image?.source?.bytes ?? one.image_url?.url ?? one.image_url ?? ""
-  return block("image", role, imageText(typeof data === "string" ? data : ""), { sealed: typeof data === "string" ? `${data.length} ${data.slice(-40)}` : "" })
+  return block("image", role, imageText(typeof data === "string" ? data : ""), { sealed: typeof data === "string" ? data : "" })
 }
 
 function contentBlocks(content, role) {
@@ -138,7 +138,7 @@ function messageBlocks(message) {
   if (thought || message.reasoning_details) out.push(block("thinking", role, thought || "", { sealed: message.reasoning_details ? JSON.stringify(message.reasoning_details).slice(-40) : "" }))
   out.push(...contentBlocks(message.content, role))
   for (const call of message.tool_calls || []) out.push(block("call", role, json(call.function?.arguments), { name: call.function?.name || "", id: call.id || "" }))
-  for (const image of message.images || []) out.push(block("image", role, imageText(image), { sealed: String(image).slice(-40) }))
+  for (const image of message.images || []) out.push(block("image", role, imageText(image), { sealed: String(image) }))
   return out
 }
 
@@ -146,7 +146,7 @@ function toolBlock(tool, size) {
   const own = tool?.function || tool?.toolSpec || tool || {}
   const schema = own.parameters ?? own.input_schema ?? own.inputSchema?.json ?? own.inputSchema ?? null
   const text = `${own.description || ""}${schema ? `\n\n${JSON.stringify(schema, null, 2)}` : ""}`.trim()
-  const made = block("tool", "", text, { name: own.name || tool?.type || "tool" })
+  const made = block("tool", "", text, { name: own.name || tool?.type || "tool", size })
   // The whole definition is sent, with all its names and brackets.
   made.tokens = Math.ceil(size / 4)
   made.about = own.description || ""
@@ -163,7 +163,7 @@ function once(name, make) {
 /** Takes a request apart: its tools, its system prompt, what was said, and everything else it asks for. */
 function read(request) {
   if (request.read) return request.read
-  const out = { tools: [], system: [], blocks: [], rest: {}, broken: request.lost }
+  const out = { tools: [], system: [], blocks: [], rest: {}, broken: request.lost || request.pieces.some(piece => typeof piece !== "string" && !partTexts.has(piece.part)) }
   let body
   try {
     body = JSON.parse(request.pieces.map((piece, at) => typeof piece === "string" ? piece : `{"\\u0001part":${at}}`).join(""))
@@ -295,7 +295,8 @@ function diffLines(before, now) {
   while (tail < a.length - from && tail < b.length - from && a[a.length - 1 - tail] === b[b.length - 1 - tail]) tail++
   const x = a.slice(from, a.length - tail), y = b.slice(from, b.length - tail), middle = []
   if (x.length * y.length > 4e6) {
-    middle.push(...x.map(line => [-1, line]), ...y.map(line => [1, line]))
+    for (const line of x) middle.push([-1, line])
+    for (const line of y) middle.push([1, line])
   } else {
     const width = y.length + 1, best = new Uint32Array((x.length + 1) * width)
     for (let i = x.length - 1; i >= 0; i--) for (let j = y.length - 1; j >= 0; j--) best[i * width + j] = x[i] === y[j] ? best[(i + 1) * width + j + 1] + 1 : Math.max(best[(i + 1) * width + j], best[i * width + j + 1])
@@ -306,7 +307,7 @@ function diffLines(before, now) {
       else middle.push([1, y[j++]])
     }
   }
-  return { first: from, lines: [...a.slice(0, from).map(line => [0, line]), ...middle, ...a.slice(a.length - tail).map(line => [0, line])] }
+  return { lines: a.slice(0, from).map(line => [0, line]).concat(middle, a.slice(a.length - tail).map(line => [0, line])) }
 }
 
 // ---- Putting things on the page ----------------------------------------------------------------
@@ -863,7 +864,7 @@ function hitsIn(one, tab) {
   return texts.filter(text => text && hits(text)).length
 }
 const hits = text => !!state.search && text.toLowerCase().includes(state.search)
-const tools = (said, ...buttons) => h("div", { class: "tools" }, h("p", { class: "note" }, said), h("div", { class: "buttons" }, buttons))
+const tools = (said, ...buttons) => h("div", { class: "tools" }, h("p", { class: "note" }, said), h("div", { class: "buttons" }, buttons.filter(Boolean)))
 const copyButton = (name, make) => h("button", { onclick: event => copy(make(), event.currentTarget) }, name)
 function openAll(box, which = "details") {
   const button = h("button", { onclick: () => {
@@ -1052,7 +1053,7 @@ function rawView(one) {
   const draw = isPretty => box.replaceChildren(textBox(isPretty ? pretty(body) : body, "text raw"))
   draw(true)
   const sent = h("button", { "aria-pressed": "false", onclick: () => { const is = sent.getAttribute("aria-pressed") !== "true"; sent.setAttribute("aria-pressed", String(is)); draw(!is) } }, "Letter by letter")
-  return [tools(`The body of the request, ${sizeText(bytesOf(body))}. Its headers are not recorded, because they carry your keys.`, copyButton("Copy as sent", () => body), sent), box]
+  return [tools(`The body of the request, ${sizeText(bytesOf(body))}. Its headers are not recorded, because they carry your keys.`, !read(one).broken && copyButton("Copy as sent", () => body), sent), box]
 }
 
 const VIEWS = { prompt: promptView, tools: toolsView, messages: messagesView, changes: changesView, answer: answerView, raw: rawView }
@@ -1148,7 +1149,7 @@ function start() {
     document.documentElement.style.colorScheme = isDark ? "light" : "dark"
     look.textContent = isDark ? "Dark colours" : "Light colours"
   } }, matchMedia("(prefers-color-scheme: dark)").matches ? "Light colours" : "Dark colours")
-  const input = total("input"), cached = total("cached")
+  const input = requests.reduce((sum, one) => sum + inputOf(one), 0), counts = total("input"), cached = total("cached"), isGuess = requests.some(one => one.input === null)
   const help = h("details", { class: "help" }, h("summary", null, "About the numbers, and keys"), h("div", null,
     h("p", null, "Input, cache and output are the provider's own counts. A ~ marks an estimate: a token for every four bytes of text, as in /context, and 1,500 for an image. Where the provider counted the whole request, a place in it is worked out as a share of that count."),
     h("p", null, "Under Time, a bar shows when a request was sent, how long the model took to begin, and how long it wrote. What follows is its tools at work, up to the next request. Every turn begins at 0, and all are drawn to the same scale. Under Input, a bar is as long as the input. The line below it is grey for what the request before had sent already, and red for what comes after the first change. A provider reads tools first, then the prompt, then the messages, and its cache is good up to the first letter that differs. Other providers than Anthropic do not say in which order they read, so there it is a good guess."),
@@ -1156,7 +1157,7 @@ function start() {
     h("p", null, h("kbd", null, "j"), " ", h("kbd", null, "k"), ": next and previous request. Arrows: through the tree, and open or close. ", h("kbd", null, "z"), ": only the time of this turn or agent. ", h("kbd", null, "t"), " ", h("kbd", null, "c"), ": timeline and charts. ", h("kbd", null, "1"), " to ", h("kbd", null, "6"), ": the tabs. ", h("kbd", null, "/"), ": search. ", h("kbd", null, "o"), ": open or close all. ", h("kbd", null, "Esc"), ": back to the list.")))
   const head = h("header", { class: "top" },
     h("div", { class: "name" }, h("h1", null, about.title || "Conversation"), h("p", { class: "note" }, `${about.project}. Recorded by Gambit ${about.version}.`)),
-    h("p", { class: "totals" }, `${plural(requests.length, "request")}, ${short(input)} tokens in, `, h("b", null, `${input ? percent(cached / input) : "0%"} from the cache`), `, ${short(total("output"))} out, ${money(total("cost"))}`, failed > 0 && h("span", { class: "bad" }, `, ${plural(failed, "error")}`)),
+    h("p", { class: "totals" }, `${plural(requests.length, "request")}, ${isGuess ? "~" : ""}${short(input)} tokens in, `, h("b", null, `${counts ? percent(cached / counts) : "0%"} from the cache`), `, ${short(total("output"))} out, ${money(total("cost"))}`, failed > 0 && h("span", { class: "bad" }, `, ${plural(failed, "error")}`)),
     h("div", { class: "filters" }, search, purpose, errors, look, counted), help,
     recorded.damaged > 0 && h("p", { class: "problem" }, `${plural(recorded.damaged, "line")} of the files could not be read and ${recorded.damaged === 1 ? "is" : "are"} left out.`))
   root = buildTree()

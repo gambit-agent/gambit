@@ -12,8 +12,8 @@ fn AgentConfig.trace_for(cfg: AgentConfig, purpose: gambit.usage.Purpose, step: 
     })
 }
 
-/// Notes whether requests are recorded, for those beside the conversation; see `Board.trace_review`.
-fn Board.note_traces(board: Board, is_on: bool) { board.state.with { mut state => state.traces = is_on } }
+/// Notes whether requests are recorded. Turning it off counts at once, also for agents at work.
+pub fn Board.note_traces(board: Board, is_on: bool) { board.state.with { mut state => state.traces = is_on } }
 
 /// Where a request of auto-review is recorded, which has no settings of its own.
 pub fn Board.trace_review(board: Board, data_dir: str, origin: Origin) -> Option<gambit.providers.Trace> {
@@ -23,8 +23,8 @@ pub fn Board.trace_review(board: Board, data_dir: str, origin: Origin) -> Option
     .Some(gambit.providers.Trace { folder: gambit.trace.folder_of(data_dir, origin.session), conversation: origin.session.clone(), purpose: gambit.usage.Purpose.Review.word(), agent: origin.agent.clone() })
 }
 
-/// Text as it may be written down: without the keys to the provider, wherever they turn up.
-fn without_keys(access: gambit.providers.Access, text: str) -> str { gambit.trace.without(text, [access.key.clone(), access.secret_key.clone(), access.session_token.clone(), access.access_key.clone()]) }
+/// Text as it may be written down: without the keys to any provider, wherever they turn up.
+fn without_keys(secrets: Vec<str>, text: str) -> str { gambit.trace.without(text, secrets) }
 
 /// Writes down what `stream_chat_traced` tells of a request. `span` is the name of the attempt that is on
 /// its way.
@@ -32,6 +32,12 @@ fn Board.write_trace(board: Board, traces: std.sync.Mutex<gambit.trace.Ledger>, 
     crypto.Crypto, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.sys.Fs,
 } {
     let .Some(about) = request.trace else { return }
+    let (is_on, keys): (bool, gambit.accounts.Keys) = board.state.with { mut state => (state.traces, state.keys.clone()) }
+    if !is_on || (span.is_empty() && event is .Over { .. }) {
+        return
+    }
+    let secrets: Vec<str> = [access.key.clone(), access.secret_key.clone(), access.session_token.clone(), access.access_key.clone()]
+    secrets.append_move(keys.secrets())
     let now = std.sys.Clock.wall().ns
     let problem = match event {
         .Sent { url, body, wire, resends } => {
@@ -39,19 +45,19 @@ fn Board.write_trace(board: Board, traces: std.sync.Mutex<gambit.trace.Ledger>, 
             span = gambit.trace.span_of("${about.folder} ${number} ${now} ${std.perf.now_ns()}")
             gambit.trace.write_start(about.folder, gambit.trace.Request {
                 span: span.clone(), started: now, provider: gambit.providers.definition(model.provider).id, model: model.name.clone(), url: url.clone(), wire: wire.clone(),
-                conversation: about.conversation.clone(), purpose: about.purpose.clone(), agent: about.agent.clone(), role: about.role.clone(), title: without_keys(access, about.title), starter: about.starter.clone(), step: about.step,
-                resends, is_copy, window: request.window, body: without_keys(access, body),
+                conversation: about.conversation.clone(), purpose: about.purpose.clone(), agent: about.agent.clone(), role: about.role.clone(), title: without_keys(secrets, about.title), starter: about.starter.clone(), step: about.step,
+                resends, is_copy, window: request.window, body: without_keys(secrets, body),
             }, traces)
         }
         .Over { turn, error, status, first_byte, first_word, is_stopped } => gambit.trace.write_end(about.folder, gambit.trace.End {
             span: span.clone(), ended: now, first_byte, first_word, status: status.to_u64(), is_stopped,
             error: if error is .Some(problem) { problem.word() } else { "" },
-            detail: if error is .Some(problem) { without_keys(access, problem.text()) } else { "" },
+            detail: if error is .Some(problem) { without_keys(secrets, problem.text()) } else { "" },
             model: (turn.model ?? "").clone(), host: (turn.host ?? "").clone(), finish_reason: (turn.finish_reason ?? "").clone(),
             input: turn.usage.prompt_tokens, cached: turn.usage.cache_read, written: turn.usage.cache_write, output: turn.usage.completion_tokens,
-            cost: board.keys().cost(request.model, turn.usage),
-            text: without_keys(access, turn.message.content ?? ""), reasoning: without_keys(access, turn.reasoning),
-            calls: turn.message.tool_calls.map { call => (call.id.clone(), call.function.name.clone(), without_keys(access, call.function.arguments)) },
+            cost: keys.cost(request.model, turn.usage),
+            text: without_keys(secrets, turn.message.content ?? ""), reasoning: without_keys(secrets, turn.reasoning),
+            calls: turn.message.tool_calls.map { call => (call.id.clone(), call.function.name.clone(), without_keys(secrets, call.function.arguments)) },
         }, traces),
     }
     if problem is .Some(text) {

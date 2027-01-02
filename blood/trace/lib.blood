@@ -121,8 +121,15 @@ pub fn span_of(seed: str) -> str { hash_of(seed)[0..16].clone() }
 pub fn without(text: str, secrets: Vec<str>) -> str {
     let out = text.clone()
     for secret in secrets {
-        if secret.len() >= LEAST_SECRET && out.contains(secret) {
-            out = out.replace(secret, HIDDEN)
+        if secret.len() < LEAST_SECRET {
+            continue
+        }
+        // In a body it stands as JSON writes it.
+        let coded = std.json.encode(secret)
+        for form in [secret.clone(), coded[1..coded.len() - 1].clone()] {
+            if out.contains(form) {
+                out = out.replace(form, HIDDEN)
+            }
         }
     }
     out
@@ -309,11 +316,12 @@ const PART_START: str = "{\"part\":\""
 
 /// The hash in a line of `PARTS`.
 fn part_name(line: [u8]) -> Option<str> {
-    let from = PART_START.len()
-    if line.len() < from + 34 || !std.bytes.starts_with(line, std.bytes.of_str(PART_START)) || line[line.len() - 1] != '}' {
+    if !std.bytes.starts_with(line, std.bytes.of_str(PART_START)) {
         return .None
     }
-    try { .Some(std.text.from_utf8_slice(line[from..from + 32])?) } catch { std.Malformed { .. } => .None }
+    // All of it is read: one that broke off can still end like a whole one.
+    let value = std.json.Value.parse_bytes(line) ?? return .None
+    if value.get_view("part") is .Some(hash) && value.get_view("text").is_some() { hash.as_str() } else { .None }
 }
 
 fn part_line(hash: str, text: str) -> str { "${PART_START}${hash}\",\"text\":${std.json.encode(text)}}\n" }
@@ -342,7 +350,7 @@ fn Ledger.take_in(mut ledger: Ledger, folder: str, request: Request, pieces: Vec
             }
         }
     }
-    let thread = "${folder} ${request.agent} ${request.purpose}"
+    let thread = thread_of(folder, request)
     let base: Option<Base> = .None
     let own = written.clone()
     if ledger.last.find_index({ one => one.thread == thread }) is .Some(at) {
@@ -351,13 +359,22 @@ fn Ledger.take_in(mut ledger: Ledger, folder: str, request: Request, pieces: Vec
             base = .Some(Base { span: ledger.last[at].span.clone(), first, last })
             own = written.slice(first, written.len() - last)
         }
-        ledger.last.retain { one => one.thread != thread }
-    } else if ledger.last.len() >= KEPT_THREADS {
+    }
+    (parts, start_line(request, base, own))
+}
+
+/// Lets the next request of the same kind build on this one. Only once it is in the file: one that is sent
+/// at the same time would otherwise name a request that is not there yet.
+fn Ledger.remember(mut ledger: Ledger, folder: str, request: Request, written: Vec<str>) {
+    let thread = thread_of(folder, request)
+    ledger.last.retain { one => one.thread != thread }
+    if ledger.last.len() >= KEPT_THREADS {
         ledger.last = ledger.last[1..].to_vec()
     }
     ledger.last.push(Last { thread, span: request.span.clone(), pieces: written.clone() })
-    (parts, start_line(request, base, own))
 }
+
+fn thread_of(folder: str, request: Request) -> str { "${folder} ${request.agent} ${request.purpose}" }
 
 /// Gives up on a folder, with all that is thought to be in it.
 fn Ledger.give_up(mut ledger: Ledger, folder: str) -> bool {
@@ -406,6 +423,7 @@ pub fn write_start(folder: str, request: Request, book: std.sync.Mutex<Ledger>) 
             add(gambit.paths.join(folder, PARTS), parts)?
         }
         add(gambit.paths.join(folder, REQUESTS), line)?
+        book.with { mut ledger => ledger.remember(folder, request, written) }
     } catch {
         error => failed = .Some(trouble(error)),
     }

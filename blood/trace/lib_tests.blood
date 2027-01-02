@@ -104,6 +104,8 @@ test "an address says nothing about who asks" {
         assert bare_url(given) == wanted
     }
     assert without("a sk-secret-1 b sk-secret-1", ["", "b", "sk-secret-1"]) == "a ${HIDDEN} b ${HIDDEN}"
+    // In a body a key stands as JSON writes it.
+    assert without(std.json.encode("is se\\cr\"et-1"), ["se\\cr\"et-1"]) == "\"is ${HIDDEN}\""
     let line = start_line(asked("s", "{}"), .None, [])
     assert !line.contains("pw") && !line.contains("abc") && line.contains("\"gen_ai.request.model\":\"claude\"")
 }
@@ -155,6 +157,46 @@ test "many agents can write at the same time" {
         assert found.requests.len() == 256 && found.parts.len() == 129 && back.len() == 128
         for (span, body) in back {
             assert body == body_of(["all", span.clone()])
+        }
+    }
+}
+
+test "a part that broke off is written again, however it ends" {
+    provide { std.sys.MemFs } {
+        let folder = folder_of("/d", "c")
+        let body = body_of(["a"])
+        let .Part { hash, text, .. } = split(body)[1] else { assert false; return }
+        std.sys.Fs.make_dir_all(folder)?
+        let line = part_line(hash, text)
+        // Its last letter is the one a whole line ends with.
+        let cut = line[0..std.text.rfind(line[0..line.len() - 2], "}")? + 1].clone()
+        assert cut.ends_with("}") && part_name(std.bytes.of_str(cut)).is_none() && part_name(std.bytes.of_str(line.trim())) == .Some(hash.clone())
+        std.sys.write_text(gambit.paths.join(folder, PARTS), "${cut}\n")?
+        let ledger = std.sync.Mutex.new(Ledger.new())
+        let told = write_start(folder, asked("s", body), ledger)
+        let _ = std.sync.Mutex.into_inner(move ledger)
+        assert told.is_none() && read_back(folder)[0].1 == body
+    }
+}
+
+test "requests of one agent at the same time never build on one that is not there" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("trace")?
+        let folder = folder_of(dir.path(), "s")
+        let ledger = std.sync.Mutex.new(Ledger.new())
+        let numbers: Vec<u64> = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+        let _ = std.tasks.par_map(numbers, { number =>
+            for step in 0..12u64 {
+                let _ = write_start(folder, asked("${number}-${step}", body_of(["all", "${number} ${step}"])), ledger)
+            }
+            number
+        })
+        let _ = std.sync.Mutex.into_inner(move ledger)
+        let back = read_back(folder)
+        std.r#test.TempDir.close(move dir)?
+        assert back.len() == 192
+        for (span, body) in back {
+            assert body == body_of(["all", span.replace("-", " ")])
         }
     }
 }
