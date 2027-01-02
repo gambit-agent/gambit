@@ -55,13 +55,17 @@ struct Reader {
 }
 
 fn Reader.take(mut reader: Reader, mut draft: Draft, data: str, on_event: |Event| -> bool) -> bool fails { std.json.Bad } {
-    match reader.form {
+    let going = match reader.form {
         .Chat => reader.chat.take(mut draft, data, on_event)?,
         .Responses => reader.responses.take(mut draft, data, on_event)?,
         .Messages => reader.messages.take(mut draft, data, on_event)?,
         .Ollama => reader.ollama.take(mut draft, data, on_event)?,
         .Bedrock => reader.bedrock.take(mut draft, data, on_event)?,
     }
+    if draft.first_call == 0 && !draft.calls.is_empty() {
+        draft.first_call = std.perf.now_ns()
+    }
+    going
 }
 
 fn Reader.finish(reader: Reader, mut draft: Draft, model: ModelName) {
@@ -355,7 +359,7 @@ fn attempt(
     let ready = build_request(access, request, model)?
     if trip.is_traced && ready.body is .Json { data } {
         watch(.Sent { url: ready.url.clone(), body: data.clone(), wire: form_of(model.provider).word(), resends: trip.resends })
-        trip.sent = .Some(std.sys.Clock.now())
+        trip.sent = .Some(std.perf.now_ns())
     }
     let opened = open_soon(ready, stopped)?
     let (status, headers, body): (u16, http.ClientHeaders, http.BodyHandle) = http.OpenedResponse.into_parts(move opened)
@@ -377,6 +381,11 @@ fn attempt(
         }
         on_event(event)
     }, stopped)
+    // A model that only calls tools says no word, but it writes as well.
+    if draft.first_call > 0 {
+        let called = draft.first_call - std.num.min(trip.sent ?? draft.first_call, draft.first_call)
+        trip.first_word = if trip.first_word == 0 { std.num.max(called, 1) } else { std.num.min(trip.first_word, std.num.max(called, 1)) }
+    }
     http.Client.close_body_quiet(move body)
     if draft.failure is .Some(failure) {
         fail failure.clone()

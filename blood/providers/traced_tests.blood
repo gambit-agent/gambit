@@ -50,3 +50,33 @@ test "without a wish to record nothing is told" {
         assert !told
     }
 }
+
+/// Answers with the first piece of a call at once, and with the rest later.
+priv fn answer_slowly(listener: std.os.Fd, first: str, rest: str, pause_ms: i64) needs { std.sys.Net, std.sys.Clock } {
+    let fd = std.sys.Net.accept(listener) catch { std.sys.IoError { .. } => return }
+    let _ = read_request(fd)
+    std.sys.Net.send(fd, std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: ${first.len() + rest.len()}\r\nConnection: close\r\n\r\n${first}")) ?? ()
+    std.sys.Clock.sleep(std.time.millis(pause_ms))
+    std.sys.Net.send(fd, std.bytes.of_str(rest)) ?? ()
+    std.sys.Net.close_quiet(move fd)
+}
+
+test "a call that is being written is writing, and not waiting" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, crypto.Unaudited, tls.Unaudited, http.tls.Live, http.Client.Reactor(gambit.providers.client_config()) } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let access = Access { base_url: "http://127.0.0.1:${std.sys.Net.local_port(listener)?}" }
+        let request = ChatRequest { model: "lmstudio:m", messages: [user_message("hi")], trace: .Some(Trace { folder: "/t", conversation: "c", purpose: "conversation" }) }
+        let first = "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"a\",\"function\":{\"name\":\"write\",\"arguments\":\"{\\\"a\\\":\"}}]}}]}\n\n"
+        let rest = "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"1}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n"
+        let (word, whole): (u64, u64) = (0, 0)
+        scope {
+            let server = fork { answer_slowly(listener, first, rest, 600) }
+            let began = std.perf.now_ns()
+            let _ = try stream_chat_traced(access, request, { _ => true }, { => false }, { event => if event is .Over { first_word, .. } { word = first_word } })
+            whole = std.perf.now_ns() - began
+            std.tasks.Task.join_ok(move server)
+        }
+        assert word > 0 && word + 400_000_000 < whole
+    }
+}
