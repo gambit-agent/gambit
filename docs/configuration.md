@@ -54,7 +54,7 @@ Ollama support is new, and has only been tried with a server made for the tests,
 
 Any server that speaks the OpenAI form — a gateway such as [Kilo](https://kilo.ai), a proxy, a local server — can be connected by its address: `/connect custom`, then type the base URL, for example `https://api.kilo.ai/api/gateway`. Its models are called `custom:<model>`, with the model's own name after the colon, slashes and all: `custom:kilo-auto/free`.
 
-Gambit asks the server for its list of models (`GET <base URL>/models`) and takes from it what it says: the window, prices, whether a model takes images, can call tools, and can be told how hard to think. A list that only names its models works too. Gambit then goes by the name for the window, and assumes 128,000 tokens when that says nothing. When your model takes in less, use `/compact` before it is full. A model whose list says it cannot call tools is marked in `/model`. The list is kept for a day, and the last one is used when the server cannot be reached.
+Gambit asks the server for its list of models (`GET <base URL>/models`) and takes from it what it says: the window (also as vLLM, SGLang and llama.cpp name it), prices, whether a model takes images, can call tools, and can be told how hard to think. A list that only names its models works too. Gambit then goes by the name for the window, and assumes 128,000 tokens when that says nothing. When your model takes in less and turns a request down, Gambit [makes the conversation shorter](guide.md#long-conversations) and goes on. Some servers cut off the beginning without saying so: use `/compact` in time there. A model whose list says it cannot call tools is marked in `/model`. The list is kept for a day, and the last one is used when the server cannot be reached.
 
 The key is optional — some gateways answer without one. When yours wants one, put it in `~/.gambit/config.json` or the environment:
 
@@ -101,7 +101,7 @@ This is new, and has only been tried with a server made for the tests, not with 
 - `/settings <name> <value>` does the same without the dialog, also with `gambit -p` and in editors: `/settings reviewer anthropic:claude-sonnet-5-6 medium`. `/settings reviewer default` takes it back. `/settings` alone lists all of them there.
 - Or tell Gambit what you want, such as "use Sonnet for reviews from now on". It knows these settings.
 
-They live in `~/.gambit/config.json` (under `GAMBIT_DATA_HOME` when set), and every entry is optional. `agentModels`, `compactionModel`, `keepCacheWarm`, `spendingLimit` and `providers` count from the next message on, also when you change the file by hand, and `autoReview`, `autoReviewModel`, `sidebar`, `showThinking` and `theme` at once with `/settings`. The others count after a restart:
+They live in `~/.gambit/config.json` (under `GAMBIT_DATA_HOME` when set), and every entry is optional. `agentModels`, `compactionModel`, `keepCacheWarm`, `spendingLimit`, `trace` and `providers` count from the next message on, also when you change the file by hand, and `autoReview`, `autoReviewModel`, `notifications`, `sidebar`, `showThinking` and `theme` at once with `/settings`. The others count after a restart:
 
 | Entry | Default | Meaning |
 |---|---|---|
@@ -112,7 +112,7 @@ They live in `~/.gambit/config.json` (under `GAMBIT_DATA_HOME` when set), and ev
 | `nextSteps` | `true` | End answers with what could come next |
 | `lsp` | `true` | Use [language servers](lsp.md) |
 | `updateCheck` | `true` | Look for a [newer release](../INSTALL.md#update) when the terminal UI starts, by asking GitHub |
-| `trace` | `false` | Record every request to a model, so that `gambit trace` can show its prompt and tools, too. A trace holds everything the model was sent, also what it read in files, but not your keys to providers, and of `/side` only the numbers. It is kept in the folder of the conversation and deleted with it. Turned on, it counts from the next message, and turned off at once. `GAMBIT_TRACE=1` does it for one run, and does not count in `.env` |
+| `trace` | `false` | Record every request to a model, so that [`gambit trace`](guide.md#what-was-sent-to-the-model) can show its prompt and tools, too. A trace holds everything the model was sent, also what it read in files, but not your keys to providers, and of `/side` only the numbers. It is kept in the folder of the conversation and deleted with it. Turned on, it counts from the next message, and turned off at once. `GAMBIT_TRACE=1` does it for one run, and does not count in `.env` |
 | `imageProtocol` | `"blocks"` | How [images](guide.md#images) are drawn: `blocks`, `auto` (sharp where the terminal can), `kitty` or `sixel` |
 | `sandbox` | `false` | Confine the commands that Gambit runs: `true`, or `{"enabled": true, "network": false, "writable": ["..."]}`; see [Sandbox](sandbox.md) |
 | `spendingLimit` | none | US dollars a conversation may cost before Gambit asks, unless it has a limit of its own |
@@ -183,6 +183,7 @@ They also count in a `.env` file in the folder where Gambit starts, except for t
 | `GAMBIT_MODEL`, `OPENROUTER_MODEL` | Model when none was chosen |
 | `GAMBIT_MAX_DIRECT_MCP_TOKENS` | How large the tools of MCP servers may be before they are only [listed by name](mcp.md#tools-on-demand) (2,000) |
 | `GAMBIT_IMAGE_PROTOCOL` | The same as `imageProtocol`, and comes before it |
+| `GAMBIT_TRACE` ¹ | `1` records requests and `0` does not, whatever the setting `trace` says |
 | `PROJECT_DOC_MAX_BYTES` | Most that `AGENTS.md` files add to the prompt (64,000) |
 | `PROJECT_DOC_FALLBACK_FILENAMES` ¹ | Names to try where there is no `AGENTS.md`, separated by commas |
 | `GAMBIT_ACP_VERSION` | `1` lets `gambit acp` speak only version 1 of its protocol; see [acp.md](acp.md) |
@@ -203,14 +204,15 @@ They also count in a `.env` file in the folder where Gambit starts, except for t
 | `AWS_SHARED_CREDENTIALS_FILE`, `AWS_CONFIG_FILE` ¹ | Other places of the files in `~/.aws` |
 | `AWS_ENDPOINT_URL_BEDROCK_RUNTIME`, `AWS_ENDPOINT_URL_BEDROCK`, `AWS_ENDPOINT_URL` ¹ | Other addresses of Bedrock: for requests, for the list of models, for both |
 
-¹ Counts only in the environment itself. A `.env` file can come with a repository, and a folder must not decide where your keys go, whose account is used, which files are read, or where your settings are. Gambit says so when it leaves one out. Many projects also keep the AWS keys of their own program in a `.env`.
+¹ Counts only in the environment itself. A `.env` file can come with a repository, and a folder must not decide where your keys go, whose account is used, which files are read, where your settings are, or that requests are recorded. Gambit says so when it leaves one out. Many projects also keep the AWS keys of their own program in a `.env`.
 
 ## Files
 
 Gambit keeps its things in `~/.gambit/` (or `GAMBIT_DATA_HOME`), never in the repository. `config.json` and `mcp-oauth.json` hold keys, so do not share them:
 
 - `config.json` — settings, including provider credentials (see [Settings](#settings)).
-- `conversations/<id>/` — transcript, costs, and the agents and commands of a conversation. `output/` has the [long output](guide.md#long-output-of-commands) of its commands, which can contain secrets.
+- `conversations/<id>/` — transcript, costs, and the agents and commands of a conversation. `output/` has the [long output](guide.md#long-output-of-commands) of its commands, which can contain secrets. `trace/` has recorded requests, and `trace.html` is the last page of [`gambit trace`](guide.md#what-was-sent-to-the-model).
+- `trace.html` — the last page of `gambit trace --project` or `--all`.
 - `memory/` — memories as Markdown files; `MEMORY.md` there is a generated list.
 - `plans/` — plans of Plan mode.
 - `commands/`, `skills/`, `prompts/`, `agents/`, `plugins/` — your own additions.

@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **`gambit trace` shows what was sent to the model**, as a page in the browser: each request, what changed since the one before, what came from the cache, how long it took and what it cost. `--list`, `--project` and `--all` look over many conversations. With `/settings trace on`, or `GAMBIT_TRACE=1` for one run, requests are recorded with their system prompt and tools. That is off unless you turn it on. See [docs/guide.md](docs/guide.md#what-was-sent-to-the-model).
+- **The list of `/resume` also finds what was said**, and shows the sentence. See [docs/guide.md](docs/guide.md#start).
+- **Gambit calls you when it needs you**: a notification when it asks something or longer work has ended, while its window is not in front. `/settings notifications` changes that to the bell or turns it off. See [docs/guide.md](docs/guide.md#what-you-see).
+- Terminals that know OSC 7501 can show whether Gambit is idle, at work, waiting for you, done or stopped with an error.
+- The result of `gambit -p` in `json` and `stream-json` has `steps`, and `--verbose` also shows the input, how much of it was cached, and the output.
+
+### Changed
+- `gambit -p` leaves out of its instructions what only makes sense with someone at the screen, so each request is a little smaller.
+
+### Fixed
+- **A conversation that is too long for the model goes on.** Gambit makes it shorter and asks again. Before, every turn ended with an error until `/compact`. Long work with a small window is no longer given up after three summaries close together.
+- **A conversation stays whole when it cannot be summarized**, for example because the provider cannot be reached. Before, a list of the tools that were used took the place of its older messages.
+- **Going on with a saved conversation costs less**: it is sent as it was before, so what the provider has cached of it still counts. Before, nearly all of it was paid for anew after `-c`, `/resume`, `/fork` or undoing a message.
+- The window of models on vLLM, SGLang and llama.cpp is read from the server. Before, Gambit assumed 128,000 tokens.
+- When a llama.cpp server has no room for more requests, Gambit says so, waits up to half a minute and tries again.
+- `gambit -r` without an id opens the list of conversations. Before, it ended with an error.
+- `gambit -p` followed by an option, such as `gambit -p --verbose`, says what is wrong. Before, the option was sent to the model as the prompt.
+- `/context` with `gambit -p` shows the window of the model. Before, it always showed 128,000 tokens.
+
 ## [0.34.2] — 2027-01-01
 
 ### Changed

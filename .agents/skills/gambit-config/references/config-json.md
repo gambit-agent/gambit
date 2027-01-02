@@ -81,7 +81,7 @@ The safest way to change one is `gambit -p "/settings reviewer anthropic:claude-
 
 ## Environment
 
-Read when Gambit starts, also from a `.env` file in the folder where it starts. Variables that are set already come first. `GAMBIT_DATA_HOME`, `WORKSPACE_ROOT`, `OPENROUTER_BASE_URL`, `LMSTUDIO_BASE_URL`, `OLLAMA_HOST`, `GAMBIT_CUSTOM_BASE_URL`, `GAMBIT_CUSTOM_API_KEY`, `GAMBIT_CUSTOM_ALLOW_HTTP`, `PROJECT_DOC_FALLBACK_FILENAMES`, the logins of `codex` and all `AWS_` variables do not count in a `.env` file: a folder must not say where keys go, where settings are, where Gambit works, which files are read or whose account is used.
+Read when Gambit starts, also from a `.env` file in the folder where it starts. Variables that are set already come first. `GAMBIT_DATA_HOME`, `GAMBIT_TRACE`, `WORKSPACE_ROOT`, `OPENROUTER_BASE_URL`, `LMSTUDIO_BASE_URL`, `OLLAMA_HOST`, `GAMBIT_CUSTOM_BASE_URL`, `GAMBIT_CUSTOM_API_KEY`, `GAMBIT_CUSTOM_ALLOW_HTTP`, `PROJECT_DOC_FALLBACK_FILENAMES`, the logins of `codex` and all `AWS_` variables do not count in a `.env` file: a folder must not say where keys go, where settings are, where Gambit works, which files are read, whose account is used or that requests are recorded.
 
 | Variable | Meaning |
 |---|---|
@@ -92,6 +92,7 @@ Read when Gambit starts, also from a `.env` file in the folder where it starts. 
 | `GAMBIT_LMSTUDIO_CONTEXT_LENGTH` | Window of models in LM Studio |
 | `GAMBIT_OLLAMA_CONTEXT_LENGTH` | Window asked of Ollama (at most 32,768 unless set) |
 | `GAMBIT_IMAGE_PROTOCOL` | Same as `imageProtocol`, and comes before it |
+| `GAMBIT_TRACE` | `1` records requests and `0` does not, whatever `trace` says |
 | `PROJECT_DOC_MAX_BYTES` | Most that project docs add to the prompt (64,000) |
 | `PROJECT_DOC_FALLBACK_FILENAMES` | Names to try where there is no `AGENTS.md`, separated by commas |
 | Keys of providers | See the table above |
