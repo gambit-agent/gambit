@@ -20,7 +20,7 @@ Skills are discovered, in precedence order, from:
 
 Project-scope skills shadow user-scope skills with the same `name`, and both shadow built-in skills with the same `name`. [`/import`](import.md) copies skills from Claude Code.
 
-A skill in one of the two folders in your home can be a link to a folder elsewhere, such as the checkout you work on it in. `read`, `glob` and `grep` open the files in that folder, and nothing around it. [Rules](permissions.md#rules) that deny or ask about the skill hold under both names. A skill of a project that is a link out of the project does not open its files this way.
+A skill in one of the two folders in your home can be a link to a folder elsewhere, such as the checkout you work on it in. `read`, `glob` and `grep` open the files in that folder without asking, but not what is around it. [Rules](permissions.md#rules) that deny or ask about the skill hold under both names. The files of a project's skill that is a link out of the project count as [outside of the folder](permissions.md#reading-outside-of-the-folder).
 
 The files of a built-in skill are written to `~/.gambit/builtin-skills/<version>/` when it is first used, so that the `read` tool can open them.
 

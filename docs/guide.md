@@ -315,7 +315,7 @@ The page is one file that loads nothing and sends nothing. Recordings and pages 
 
 Some terminals keep `Ctrl+V` for their own paste, which only knows text. Use `Alt+V` there. Over SSH, Gambit cannot reach the images on your clipboard: copy the file to that computer and paste its path.
 
-**Gambit can open images itself** with the tool `viewImage`: "look at `docs/logo.png` and describe it". For an image where `read` may not look, such as in `/tmp`, it [asks first](permissions.md#images-outside-of-the-folder), except in Auto where commands are free. It also sees the images that tools of [MCP servers](mcp.md#results) answer with, such as screenshots. Both need a model that can see images.
+**Gambit can open images itself** with the tool `viewImage`: "look at `docs/logo.png` and describe it". For an image outside of the folder, such as in `/tmp`, it [asks first](permissions.md#images-outside-of-the-folder), except in Auto where commands are free. It also sees the images that tools of [MCP servers](mcp.md#results) answer with, such as screenshots. Both need a model that can see images.
 
 PNG, JPEG, GIF, WebP and BMP work, up to 20 MB each. AVIF cannot be read yet, so convert it first.
 
@@ -359,9 +359,9 @@ The agent can load pages with `webFetch` and search with `webSearch`. Both ask f
 
 | Tool | What it does |
 |---|---|
-| `read` | Read a file or folder, in pages of 2,000 lines |
+| `read` | Read a file or folder, in pages of 2,000 lines. It may [ask first](permissions.md#reading-outside-of-the-folder) about one outside of the folder |
 | `viewImage` | Open an [image](#images) and see it. It may [ask first](permissions.md#images-outside-of-the-folder) about one outside of the folder. Only for models that can see images |
-| `glob`, `grep` | Find files by name; search in them with a regular expression |
+| `glob`, `grep` | Find files by name; search in them with a regular expression. Outside of the folder they may ask first, like `read` |
 | `lsp` | Ask a [language server](lsp.md) for definitions, uses and problems, when one is installed |
 | `edit`, `write`, `patchFile` | Replace exact text, in several places of a file at once; write a whole file; apply a unified diff to one or more files |
 | `bash` | Run a command from the workspace folder. Waits 2 minutes by default (`timeoutMs`, at most 10 minutes), then gives a task ID and keeps running. With `background: true` it returns at once and a positive timeout stops the command. With `tty: true` as well, it runs in [a terminal of its own](#programs-that-ask-for-something) |
@@ -383,7 +383,7 @@ The agent can load pages with `webFetch` and search with `webSearch`. Both ask f
 
 When the model asks for several things in one step, commands, web pages, web searches, tools of MCP servers and agents run at the same time. Changes of files, commands that change git and questions to you come one after the other.
 
-Tools read and change files only inside the workspace, except that `viewImage` can [open images elsewhere](permissions.md#images-outside-of-the-folder) and `read` opens the [saved output](#long-output-of-commands) of commands, installed [skills](skills.md) and saved memories. A path can begin with `~/`, and on Windows with `/c/`; [some others](permissions.md#paths-on-windows) are refused there. They never change what is in `.git`. When you start Gambit in a folder of a repository you trust, they [reach the rest of it](permissions.md#folders-inside-a-repository), too. A conversation begins with the tools for files, commands, web pages, todos and questions. The others, such as those for agents, memory, Plan mode and MCP servers, are loaded when they are needed; see [Tools on demand](mcp.md#tools-on-demand). In a [small window](#small-windows) it begins with fewer.
+Tools change files only inside the workspace. They can [read elsewhere](permissions.md#reading-outside-of-the-folder), too: Auto and Plan do so without asking, the other modes ask. The [saved output](#long-output-of-commands) of commands, installed [skills](skills.md) and saved memories never ask. A path can begin with `~/`, and on Windows with `/c/`; [some others](permissions.md#paths-on-windows) are refused there. They never change what is in `.git`. When you start Gambit in a folder of a repository you trust, they also [change files in the rest of it](permissions.md#folders-inside-a-repository). A conversation begins with the tools for files, commands, web pages, todos and questions. The others, such as those for agents, memory, Plan mode and MCP servers, are loaded when they are needed; see [Tools on demand](mcp.md#tools-on-demand). In a [small window](#small-windows) it begins with fewer.
 
 ## Long output of commands
 

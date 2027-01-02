@@ -153,6 +153,8 @@ There is one way from the model to a tool, also for scripts, workflows, `useTool
 First the list of the run: an agent, `--agent` or `--allowed-tools` leaves it only some tools, and a call of any other
 is refused, whatever the model was offered (`blood/agent/given.blood`). No hook, rule or answer of the user lifts that.
 Then its path is written in full (`blood/tools/spelling.blood`), so that all who follow mean the same file.
+For a call that reads, it is also looked up where that file really is. What is allowed later is about this place, and the
+tool opens no other (`read_place` in `blood/tools/files.blood`).
 Then `PreToolUse` hooks and plugins, then `allowed-tools` and the limits of the agent, then permission rules (deny, ask,
 allow), then the permission mode. Where these leave the decision to the user, auto-review (`gambit.guardian`) may
 answer first when it is on, and otherwise the user is asked. Then the tool runs, commands in the sandbox

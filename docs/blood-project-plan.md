@@ -27,7 +27,7 @@ Done means it works and is tested. Partly says what is missing. Last checked aga
 
 ### Tools
 
-- [x] `read`, `write`, `edit`, `glob`, `grep`, `patchFile`, confined to the workspace
+- [x] `read`, `write`, `edit`, `glob`, `grep`, `patchFile`. Changes stay in the workspace; reading [elsewhere](permissions.md#reading-outside-of-the-folder) goes by the mode
 - [x] `bash`: time limit, stops when the user stops, `background`, and `tty` with `writeStdin`
 - [x] `viewImage`. New, not in the TypeScript version
 - [x] `updateTodos`

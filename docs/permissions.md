@@ -13,7 +13,7 @@ Gambit starts in **Auto** in a folder you trust, and in **Normal** in any other.
 | Plan | No. Gambit looks around and hands you a plan first | Only those that just read, such as `git log` | `Plan` |
 | Auto | Without asking | Without asking | `Auto-accept` |
 
-Reading and searching files never asks, except for [images outside of the folder](#images-outside-of-the-folder). Loading web pages, searching the web and tools of MCP servers ask in every mode but Auto.
+Reading and searching files in the folder never asks. Outside of it, Normal and Accept edits ask first; see [Reading outside of the folder](#reading-outside-of-the-folder). Loading web pages, searching the web and tools of MCP servers ask in every mode but Auto.
 
 ![In Normal mode Gambit shows a change and asks before it edits the file](images/permission.png)
 
@@ -42,7 +42,7 @@ A change counts from the next call on, also while Gambit works.
 | `Bash(git push:*)` | The command with any arguments. `Bash(npm test)` allows exactly that. |
 | `WriteStdin(rm:*)` | [Text typed into a program](#text-typed-into-a-program). `Bash(...)` rules cover it, too |
 | `Edit(src/**)` | Every way to change files there, also `write` and `patchFile` |
-| `Read(.env)` | Reading, `viewImage`, and results of `grep`, `glob` and `lsp`. Without a slash, the name counts in any folder; with one, the path starts at the workspace root, `~/` or the root of the disk. |
+| `Read(.env)` | Reading, `viewImage`, and results of `grep`, `glob` and `lsp`. Searches leave such a file out, also with an ask rule. The model is told how many an ask rule kept back, and can name one to have you asked. Without a slash, the name counts in any folder; with one, the path starts at the workspace root, `~/` or the root of the disk. |
 | `mcp__github`, `mcp__github__create_issue` | A server, or one of its tools |
 | `plugin__jira`, `plugin__jira__find` | A plugin, or one of its tools |
 | `Agent`, `Agent(reviewer)` | Starting agents, or that one |
@@ -92,7 +92,7 @@ The reviewing model answers with **allow**, **ask** or **deny** and a reason. Al
 
 ![Auto-review allows running the tests and a commit, and denies a push](images/auto-review.png)
 
-- **It only stands in front of a question.** In Auto mode there are none, so it does nothing there. What a rule or a hook wants you to decide still comes to you, and so does everything in Plan mode. Text [typed into a program](#text-typed-into-a-program) is never judged by the reviewer either.
+- **It only stands in front of a question.** In Auto mode there are none, so it does nothing there. What a rule or a hook wants you to decide still comes to you, and so do [files outside of the folder](#reading-outside-of-the-folder) and everything in Plan mode. Text [typed into a program](#text-typed-into-a-program) is never judged by the reviewer either.
 - **`/approve`** allows the call it denied last, once. It runs when the model tries exactly that call again.
 - **When in doubt, you are asked:** when the answer makes no sense, the request fails or takes longer than 30 seconds, or the call is longer than 32 KB. After three denials in one turn you are asked as well. With `gambit -p`, where nobody can answer, such a call is refused.
 - **What it sees:** the call with all its arguments, the working folder and your last five messages, without attached files. It looks for calls that delete things, leave the folder, send data out, change accounts or settings, publish something, or do what you did not ask for.
@@ -116,6 +116,7 @@ What happens then:
 
 - **You are told once** for each key in a conversation. What you type and the files you attach with `@` are looked through, too.
 - **Files keep their keys.** When the model changes a file that has a key, the key is put back in the place of its mark. If that is not clear, nothing is written, and the model is told why.
+- **Some files stay closed.** No file tool shows or changes `config.json`, `mcp-servers.json` and the saved sign-ins of MCP servers in `~/.gambit`, a file given with `--mcp-config`, the login of `codex`, or `credentials` and `config` in `~/.aws`. Searches leave them out. Commands can still read them.
 - **A mark is never used as a key.** A command, or a call of an MCP server or a plugin, that has one in it does not run. Commands can use the key through its variable or its file, as before.
 - **Hooks and plugins** get marks, too, and so do saved conversations, exports, memories and `stream-json`. Conversations from before are shown without keys, but their files stay as they are.
 
@@ -146,15 +147,26 @@ Start Gambit in a folder of a repository you trust, such as `packages/web`, and 
 - With the [sandbox](sandbox.md) on, or with `--allowed-tools`, the rest of the repository is only read.
 - `deny` and `ask` rules hold everywhere in the repository.
 
-The rest stays closed when you do not trust the repository, and when it contains your home folder or Gambit's own data.
+When you do not trust the repository, or when it contains your home folder or Gambit's own data, the rest of it counts as outside: file tools change nothing there, and read it as described below.
+
+### Reading outside of the folder
+
+`read`, `grep` and `glob` can also open files elsewhere on the disk, such as another project or a log in `/var/log`. Your folder, the rest of a repository you trust, installed skills and saved memories are free. For everything else:
+
+- Auto and Plan read it without asking. Normal and Accept edits ask, and the question names the file or folder that would be opened, also when the model names a link to it.
+- Auto and Plan ask as well where commands are not free: with a rule that denies or asks about all commands, where only some commands are allowed, or when the [sandbox](sandbox.md) is on but does not work. With the sandbox on, they also ask about `/proc`, `/run` and `/dev` on Linux.
+- An agent without `Bash`, such as `explorer`, cannot read there, and you are not asked. The same goes for a run with `--allowed-tools` that does not list `Bash`.
+- `gambit -p` refuses what it would have to ask about.
+- `deny` and `ask` rules hold everywhere: `/permissions deny Read(~/private/**) everywhere`. An `allow` rule does not spare you the question.
+- A search there ends after 30 seconds and leaves out files over 50 MB. The model is told about both. `/proc`, `/sys` and `/dev` are never searched.
+
+What is read goes to the provider of your model. [Files with keys](#hidden-keys) stay closed. `edit`, `write` and `patchFile` change nothing there.
 
 ### Images outside of the folder
 
-Commands often leave screenshots and plots in folders such as `/tmp`. `viewImage` can open images there, and anywhere else on the disk. An image it opens is sent to the provider of your model, so the same limits hold as for changes outside of the folder:
+Commands often leave screenshots and plots in folders such as `/tmp`. `viewImage` can open images there, and anywhere else on the disk. An image it opens is sent to the provider of your model, so it asks more often than `read`:
 
-- It asks about an image that `read` may not open. The folder, the rest of a repository you trust, installed skills and saved memories are free.
+- It asks about an image that is not in one of the places that are [free](#reading-outside-of-the-folder).
 - The question names the file that would be opened, also when the model names a link to it.
-- Only Auto opens the others without asking, and it asks as well where commands are not free. `gambit -p` refuses what it would have to ask about.
+- Only Auto opens it without asking, and it asks as well where commands are not free. Plan asks, too. `gambit -p` refuses what it would have to ask about.
 - `deny` and `ask` rules hold everywhere: `/permissions deny Read(~/Pictures/**) everywhere`.
-
-`read`, `glob` and `grep` still reach only what is free.

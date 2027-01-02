@@ -55,7 +55,7 @@ The permission mode is not saved; a session starts in Auto-accept when the folde
 4. Make the smallest edit, then parse the file to see that it is still valid.
 5. While Gambit runs it can write the same file, for example after `/themes` or `/connect`. Use the command where there is one.
 
-Files in `~/.gambit` are outside the workspace, where `edit` and `write` do not reach. Use `bash` with a small script that reads, changes and writes the JSON.
+Files in `~/.gambit` are outside the workspace, where `edit` and `write` do not reach. `read` does not open those that hold keys, such as `config.json` and `mcp-servers.json`. Use `bash` with a small script that reads, changes and writes the JSON.
 
 ## References
 

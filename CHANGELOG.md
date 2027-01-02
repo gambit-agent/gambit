@@ -14,6 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Keys are hidden from the model.** Gambit knows the keys in your environment, in the `.env` files of the project, in its own settings, and in those of `codex` and AWS. Where a command or a file would show one, the model, hooks and saved conversations get a mark such as `[hidden: STRIPE_API_KEY]`, and you are told once. When the model changes such a file, the key stays in it. This prevents accidents, and does not stop a program that wants to give a key away. See [docs/permissions.md](docs/permissions.md#hidden-keys).
 - **You can choose when a long conversation is summarized**: `/settings compactAt 180k`, or a share of the window such as `70%`, for all models or for one. Without it, 85% of the window counts as before. See [docs/configuration.md](docs/configuration.md#settings).
 - **The window of a model can be set by hand**, with `contextWindow` under `models` in `config.json`, for servers that do not say it or say it wrong. `/context` shows which window counts and who says so. Gambit tells you when it has to assume one.
+- **Gambit can read and search outside of the folder**: `read`, `grep` and `glob` open files anywhere on the disk. Auto and Plan do so without asking while commands are free, Normal and Accept edits ask. Your `deny` and `ask` rules hold there, too. Files in which Gambit, `codex` and AWS keep keys stay closed to all file tools. See [docs/permissions.md](docs/permissions.md#reading-outside-of-the-folder).
 - Terminals that know OSC 7501 can show whether Gambit is idle, at work, waiting for you, done or stopped with an error.
 - The result of `gambit -p` in `json` and `stream-json` has `steps`, and `--verbose` also shows the input, how much of it was cached, and the output.
 - `gambit -p` takes a prompt that looks like an option when it is in one word with it: `--prompt=--version`.
@@ -28,6 +29,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The spending limit is typed in the dialog of `/settings`, and no longer in the message field.
 - A model needs a window of at least 4,000 tokens instead of 8,000.
 - **Deny and ask rules hold for a file under each of its names**: also through a link, and in other capitals on Linux. One that begins with `**/` also holds outside of the project. See [docs/permissions.md](docs/permissions.md#rules).
+- Searches leave out files that an `ask` rule is about, as they do with `deny`. The model is told how many, and can name one to have you asked.
 - On Windows, file tools refuse paths on another computer, unless the project or your home folder is there, devices such as `CON`, and names that end in a dot or a space or have a `:`, such as `.env.`, which is `.env` to Windows. See [docs/permissions.md](docs/permissions.md#paths-on-windows).
 
 ### Fixed

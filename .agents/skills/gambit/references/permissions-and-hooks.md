@@ -6,11 +6,12 @@ The skill `gambit-config` has the file formats.
 
 | Mode | What runs without asking |
 |---|---|
-| Auto-accept | Everything, except what a rule asks about, or `viewImage` where `read` may not look while commands are limited |
-| Normal | Reading and searching (not `viewImage` where `read` may not look), following up on background work, skills, the todo list, scripts (their calls ask) |
+| Auto-accept | Everything, except what a rule asks about, or looking outside of the workspace while commands are limited |
+| Normal | Reading and searching in the workspace, following up on background work, skills, the todo list, scripts (their calls ask) |
 | Accept-edits | The same, and changes of files, commands that only read, and agents. Other commands ask |
-| Plan | Reading (not `viewImage` where `read` may not look), commands that only read, agents, and writing the plan file. Other commands and changes of files are denied; the rest asks |
+| Plan | Reading (not `viewImage` outside of the workspace), commands that only read, agents, and writing the plan file. Other commands and changes of files are denied; the rest asks |
 
+- `read`, `grep` and `glob` also reach files outside of the workspace: Auto-accept and Plan open them without asking while commands are free, Normal and Accept-edits ask. `allow` rules do not spare that question. Free in every mode are the rest of a trusted repository, installed skills and saved memories. An agent without `bash`, such as `explorer`, and a run whose `--allowed-tools` lacks `Bash` cannot read elsewhere at all. A search there ends after 30 seconds, leaves out files over 50 MB, and never looks at `/proc`, `/sys` or `/dev`.
 - At the start: Auto-accept in a trusted folder, otherwise Normal. `gambit -p` starts in Auto-accept, an editor in Normal.
 - `Shift+Tab` goes Auto-accept, Normal, Plan. `/mode <mode>` takes any of them. The mode is not saved.
 - With `-p` nobody can answer, so what would be asked is denied.
@@ -30,7 +31,7 @@ Rules come before the mode: `deny`, then `ask`, then `allow`.
 |---|---|
 | `Bash(git push:*)` | `git push` with anything after it |
 | `Edit(docs/**)` | Changes of files in `docs`, whichever tool makes them |
-| `Read(.env)` | Reading that file, and it disappears from searches |
+| `Read(.env)` | Reading that file. Searches leave it out, with `ask` as well as `deny`, and say how many an `ask` rule kept back |
 | `Agent(worker)` | Starting that kind of agent |
 | `WebFetch(*.python.org)`, `WebFetch(localhost:3000)` | Pages of those sites |
 | `mcp__github`, `mcp__github__create_issue` | A server, or one of its tools |
@@ -52,6 +53,7 @@ Always on, there is no setting. Where a result, a file or a message would show a
 
 - Known are keys in the environment, in `.env` files of the project and its folders (not samples such as `.env.example`), in Gambit's own settings and those of its MCP servers, in the login of `codex` and in `~/.aws`, and those an editor gives to its servers.
 - `edit`, `write` and `patchFile` put the key back in the place of its mark when the file has exactly one key of that name. Otherwise nothing is written.
+- No file tool shows or changes `config.json`, `mcp-servers.json` and the saved sign-ins of MCP servers in `~/.gambit`, a file given with `--mcp-config`, the login of `codex`, or `credentials` and `config` in `~/.aws`. Searches leave them out.
 - Commands and calls of MCP servers or plugins with a mark in them do not run. Use the variable or the file of the key. To write such a text without meaning a key, write exactly `[hidden: EXAMPLE_KEY]`.
 - Not hidden: values under 12 characters or made of plain words, keys in other files, and keys that a command has changed, as with `base64`. The copies of files for undo keep their keys. It prevents accidents, and does not stop a program that wants to give a key away.
 
@@ -63,7 +65,7 @@ Off unless `"sandbox": true` is in `config.json`. Commands the model runs with `
 
 Opening a repository for the first time asks. `Y` trusts it and remembers that, `N` or `Esc` goes on without, `Ctrl+C` leaves. The answer covers the whole repository.
 
-Without trust, Gambit starts in Normal mode and ignores the project's hooks, plugins and `allow` rules, and an `AGENTS.md` or `system.prompt.md` that links to a file outside of the project. `deny` and `ask` rules still count. The file tools then stay in the folder Gambit was started in, also when it is part of a repository, and `viewImage` asks about an image that `read` may not open, except in Auto-accept where commands are free. `gambit -p --trust` trusts the folder for one run. Editors follow the stored answer.
+Without trust, Gambit starts in Normal mode and ignores the project's hooks, plugins and `allow` rules, and an `AGENTS.md` or `system.prompt.md` that links to a file outside of the project. `deny` and `ask` rules still count. The file tools then change files only in the folder Gambit was started in, also when it is part of a repository. Reading beyond it goes by the mode, as above. `gambit -p --trust` trusts the folder for one run. Editors follow the stored answer.
 
 ## Hooks
 

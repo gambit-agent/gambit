@@ -132,13 +132,34 @@ test "a link to a .env shows marks, whatever it is called" {
     }
 }
 
+test "a .env outside of the project shows marks, by any name and in a search" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed } {
+        for folder in ["/w", "/other/api", "/else"] {
+            std.sys.Fs.make_dir_all(folder)?
+        }
+        std.sys.write_text("/other/api/.env", "FAR_TOKEN=far-1234-qwert\n")?
+        std.sys.write_text("/other/a.txt", "FAR far-1234-qwert\n")?
+        std.sys.Fs.symlink("/other/api/.env", "/else/innocent.txt")?
+        for (tool, path, more) in [("read", "/other/api/.env", ""), ("read", "/else/innocent.txt", ""), ("grep", "/other/api/.env", ",\"pattern\":\"FAR\""), ("grep", "/else/innocent.txt", ",\"pattern\":\"FAR\"")] {
+            let ws = knowing("/w")
+            let arguments = "{\"path\":\"${path}\"${more}}"
+            ws.permitted = read_beyond(ws, tool, arguments) ?? ""
+            let said = run_read(ws, arguments, tool)
+            assert said.contains("[hidden: FAR_TOKEN]") && !said.contains("1234")
+            // From then on in other files as well.
+            ws.permitted = "/other"
+            assert run_read(ws, "{\"path\":\"/other\",\"pattern\":\"FAR\"}", "grep").contains("a.txt:1:FAR [hidden: FAR_TOKEN]")
+        }
+    }
+}
+
 test "what was just written is read with marks, too" {
     provide { std.sys.MemFs } {
         std.sys.Fs.make_dir_all("/w")?
         let ws = Workspace { bash: "bash", ..knowing("/w") }
         std.sys.write_text("/w/.env", "K=${SECRET}\n")?
         let latest = "K=${SECRET}\nL=${"x".repeat(1_990)}${SECRET}\n"
-        let shown = provide { Drafts.Of(move latest) } { read_path(ws, ReadArgs { path: ".env" })? }
+        let shown = provide { Drafts.Of(move latest) } { read_path(ws, ReadArgs { path: ".env" }, { _, _ => true })? }
         assert shown.contains("1: K=${HIDDEN}\n") && !has_part(shown)
     }
 }
