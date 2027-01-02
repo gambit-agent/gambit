@@ -196,7 +196,16 @@ pub struct Command {
     pub unsandboxed: bool = false,
     /// Run in a pseudo terminal, so it can ask for input and use a terminal.
     pub tty: bool = false,
+    /// It runs without a question because it only looks.
+    pub only_looks: bool = false,
 }
+
+/// In front of such a command. A cloned repository can hold another in one of its folders, whose settings name programs
+/// that even `git status` runs. And for `rg` a file in the folder can be one with settings.
+const LOOKING: str = r#"for GAMBIT_SET in core.fsmonitor=false core.pager=cat log.showSignature=false safe.bareRepository=explicit; do export "GIT_CONFIG_KEY_${GIT_CONFIG_COUNT:-0}=${GAMBIT_SET%%=*}" "GIT_CONFIG_VALUE_${GIT_CONFIG_COUNT:-0}=${GAMBIT_SET#*=}" GIT_CONFIG_COUNT=$((${GIT_CONFIG_COUNT:-0}+1)); done; unset GAMBIT_SET; case "${RIPGREP_CONFIG_PATH-}" in /*|[A-Za-z]:*) ;; *) unset RIPGREP_CONFIG_PATH ;; esac; "#
+
+/// What the shell gets.
+fn Command.line(command: Command) -> str { if command.only_looks { "${LOOKING}${command.text}" } else { command.text.clone() } }
 
 pub fn command_of(ws: Workspace, args: BashArgs) -> Command needs { std.sys.Fs } fails { ToolError } {
     let text = args.command.trim().clone()
@@ -224,6 +233,7 @@ pub fn command_of(ws: Workspace, args: BashArgs) -> Command needs { std.sys.Fs }
         timeout_ms: if timeout.is_none() && !is_background { .Some(DEFAULT_TIMEOUT_MS) } else { timeout },
         unsandboxed: args.unsandboxed ?? false,
         tty: is_tty,
+        only_looks: ws.only_looks,
     }
 }
 
@@ -231,7 +241,7 @@ pub fn command_of(ws: Workspace, args: BashArgs) -> Command needs { std.sys.Fs }
 pub fn shell_command(ws: Workspace, command: Command) -> std.sys.Command {
     let cmd = std.sys.command(ws.bash)
     std.sys.arg(mut cmd, "-lc")
-    std.sys.arg(mut cmd, command.text)
+    std.sys.arg(mut cmd, command.line())
     std.sys.in_dir(mut cmd, command.folder)
     cmd
 }
@@ -254,7 +264,7 @@ struct Prepared {
 fn plain_command(ws: Workspace, command: Command) -> std.sys.Command {
     let cmd = std.sys.command(ws.bash)
     std.sys.arg(mut cmd, "-lc")
-    std.sys.arg(mut cmd, command.text)
+    std.sys.arg(mut cmd, command.line())
     std.sys.in_dir(mut cmd, command.folder)
     cmd
 }
@@ -378,7 +388,7 @@ fn prepared_command(ws: Workspace, command: Command) -> (Prepared, Option<std.sy
     }
     let policy = ready.policy
     let held = ready.lock
-    let call = gambit.sandbox.invocation(backend, policy, ws.bash, command.text, command.folder)
+    let call = gambit.sandbox.invocation(backend, policy, ws.bash, command.line(), command.folder)
     let oversized: u64 = 0
     for arg in call.args {
         if arg.len() > MAX_SANDBOX_ARG {
