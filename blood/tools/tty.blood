@@ -344,6 +344,9 @@ fn Plain.full(p: Plain, vault: gambit.secrets.Vault, is_over: bool = false) -> s
 /// kept back for the next call, unless `is_over` says that there is none.
 fn Plain.take_new(mut p: Plain, vault: gambit.secrets.Vault, is_over: bool = false) -> str {
     let (screen, is_partial) = p.screen()
+    if is_partial && !is_over {
+        hold_back(vault, mut screen)
+    }
     if p.term.is_alt_screen() {
         let text = hidden_rows(vault, screen)
         if text == p.told_full {
@@ -353,9 +356,6 @@ fn Plain.take_new(mut p: Plain, vault: gambit.secrets.Vault, is_over: bool = fal
         return "${FULL_SCREEN}\n${text}"
     }
     p.told_full = ""
-    if is_partial && !is_over {
-        hold_back(vault, mut screen)
-    }
     let screen_from = p.screen_from()
     let told_to = p.told_from + p.told.len()
     // The first line that is not as it was told. One that left the screen and was dropped is no
@@ -496,27 +496,24 @@ fn kill_group(pgid: u32) needs { std.sys.ProcSys } {
 /// Lines without keys. A key that goes on in the next row is found in both together: a full-screen program
 /// breaks its lines itself, and the terminal does not say where. Whoever calls this has looked for new keys.
 fn hidden_rows(vault: gambit.secrets.Vault, lines: Vec<str>) -> str {
-    let text = std.text.join(lines, "\n")
     let joined = ""
+    // Where a row ends that is full, so that the next one may go on with it.
+    let seams: Vec<u64> = []
     for i in 0..lines.len() {
         joined.push(lines[i])
-        if i + 1 < lines.len() && std.text.char_count(lines[i]) < TTY_COLS.to_u64() {
-            joined.push("\n")
+        if i + 1 == lines.len() {
+            break
         }
+        if std.text.char_count(lines[i]) < TTY_COLS.to_u64() { joined.push("\n") } else { seams.push(joined.len()) }
     }
-    let apart = vault.hide_latest(text)
-    let together = vault.hide_latest(joined.clone())
-    // Marks are only counted: most screens have none, and then the rows stay as they are.
-    if together != joined && together.split("[hidden: ").len() > apart.split("[hidden: ").len() { together } else { apart }
+    // Once more, for a key with lines of its own that are as long as a row.
+    vault.hide_latest(vault.hide_over(joined, seams))
 }
 
 /// Takes the beginning of a key from the end of the last line.
 fn hold_back(vault: gambit.secrets.Vault, mut screen: Vec<str>) {
     let at = screen.len() - 1
-    let open = vault.open_end(screen[at])
-    if open >= LEAST_KEPT_BACK {
-        screen[at] = screen[at][0..screen[at].len() - open].clone()
-    }
+    screen[at] = screen[at][0..vault.open_from(screen[at], LEAST_KEPT_BACK)].clone()
 }
 
 /// Shows the board the output at most every [[SHOW_NS]], and always when `force` is true.

@@ -186,6 +186,17 @@ fn insert(desk: Desk, mut room: Room, saved: str) needs { std.sys.Stdio } {
     desk.tell_active(session, "running")
 }
 
+/// The keys that an editor gives to its servers are in no file, and its folders can have files with others.
+fn learn_from_editor(vault: gambit.secrets.Vault, servers: Vec<gambit.mcp.Server>, folders: Vec<str>) {
+    for server in servers {
+        vault.add(server.given())
+        vault.add_arguments(server.name, server.args ?? [])
+    }
+    for folder in folders {
+        vault.watch(gambit.secrets.Place { path: folder.clone(), kind: .Folder })
+    }
+}
+
 /// What a turn is run with now. The editor may have changed anything since the last one.
 fn ready_now(desk: Desk, board: gambit.agent.Board, room: Room, setup: Setup, review: gambit.guardian.Watch) -> gambit.launch.Ready needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let id = room.session.id.clone()
@@ -193,12 +204,7 @@ fn ready_now(desk: Desk, board: gambit.agent.Board, room: Room, setup: Setup, re
     let servers = desk.servers(id)
     board.outer.mcp.give(servers)
     let ready = room.ready.clone()
-    for server in servers {
-        ready.agent.workspace.vault.add(server.given())
-    }
-    for folder in desk.folders(id) {
-        ready.agent.workspace.vault.watch(gambit.secrets.Place { path: folder.clone(), kind: .Folder })
-    }
+    learn_from_editor(ready.agent.workspace.vault, servers, desk.folders(id))
     ready.agent.model = setup.model.clone()
     ready.agent.reasoning_effort = setup.effort.clone()
     ready.agent.model_host = setup.host.clone()
@@ -793,6 +799,9 @@ fn open_room(desk: Desk, asked: Workspace, how: Opening) -> Room.Opened needs { 
     ready.agent.ends_with_turn = !client.is_second
     ready.agent.can_ask = client.forms
     ready.briefing.next_steps = ready.briefing.next_steps && client.suggestions
+    let (servers, others) = servers_of(asked.mcpServers ?? [], ready.agent.workspace.root)
+    // Before the conversation is read or copied.
+    learn_from_editor(ready.agent.workspace.vault, servers, folders)
     let start: gambit.launch.Start = if how is .New { .New } else { .Id((asked.sessionId ?? "").clone()) }
     let (session, records) = gambit.launch.open_session(ready, start) catch {
         gambit.session.SessionError { message } => fail jsonrpc.RpcError.new(-32002, message.clone())
@@ -801,7 +810,6 @@ fn open_room(desk: Desk, asked: Workspace, how: Opening) -> Room.Opened needs { 
         session = (session.fork() catch { gambit.session.SessionError { message } => fail jsonrpc.RpcError.internal_error(message.clone()) }).0
     }
     let setup = Setup { model: ready.agent.model.clone(), effort: ready.agent.reasoning_effort.clone(), host: ready.agent.model_host.clone(), models: first_models(ready), connected, data_dir: ready.data_dir.clone(), vault: ready.agent.workspace.vault }
-    let (servers, others) = servers_of(asked.mcpServers ?? [], ready.agent.workspace.root)
     let notes = ready.folder_notes()
     if !others.is_empty() {
         notes.push("These MCP servers of the editor are not connected, because Gambit only knows programs and HTTP: ${std.text.join(others, ", ")}.")
@@ -825,6 +833,7 @@ fn reopen(desk: Desk, id: jsonrpc.Id, asked: Workspace, wants_history: bool) -> 
         // Their keys may be new.
         desk.set_servers(session, servers_of(asked.mcpServers ?? [], root).0)
         desk.set_folders(session, folders_in(asked)?)
+        learn_from_editor(setup.vault, desk.servers(session), desk.folders(session))
         if wants_history {
             // Nothing may have been said yet.
             let known = try gambit.session.open(setup.data_dir, root, session, setup.vault)
@@ -875,6 +884,11 @@ fn list_sessions(desk: Desk, asked: ListAsked) -> Sessions needs { std.sys.Fs, s
     }
     let root = if asked.cwd is .Some(cwd) { folder_in(cwd)? } else { gambit.paths.working_dir() }
     let ready = gambit.launch.prepare_in(root, .None, false) catch { gambit.launch.LaunchError { message } => fail jsonrpc.RpcError.internal_error(message.clone()) }
+    // An old conversation can have been opened with a key of an editor in it.
+    let open: Vec<str> = desk.state.with { mut state => state.entries.map { entry => entry.session.clone() } }
+    for session in open {
+        learn_from_editor(ready.agent.workspace.vault, desk.servers(session), desk.folders(session))
+    }
     let out: Vec<SessionInfo> = gambit.session.list(ready.data_dir, root, false, ready.agent.workspace.vault).map { one => SessionInfo { sessionId: one.id.clone(), cwd: root.clone(), title: one.title.clone(), updatedAt: .Some(one.updated.clone()) } }
     desk.state.with { mut state =>
         for entry in state.entries {

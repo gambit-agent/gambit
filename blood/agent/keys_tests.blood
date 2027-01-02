@@ -181,6 +181,17 @@ test "the user hears once of each key that was hidden" {
     assert !all.any { one => one.contains("0123456789") }
 }
 
+test "the user hears of a key that only a script has read" {
+    let shown: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new([])
+    provide { Outside.Nothing, std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Capture, Frontend.Keeps(shown), Model.Lua } {
+        std.sys.Fs.make_dir_all("/w") ?? ()
+        std.sys.write_text("/w/a.txt", "${KEY}\n") ?? ()
+        let read = run_prompt(keyed("/w"), .None, [], "local t = call('read', { path = 'a.txt' }) return 'fine'")
+        assert read.text.contains("fine") && !read.text.contains(MARK)
+    }
+    assert std.sync.Mutex.into_inner(move shown).filter({ one => one.contains("Your OPENAI_API_KEY was in what a tool returned.") }).len() == 1
+}
+
 test "hooks and plugins get marks, and cannot bring a key back in" {
     provide { Outside.Nothing, std.sys.Host, Frontend.Free } {
         let dir = std.r#test.TempDir.with_prefix("gambit-hook-keys")?
@@ -325,5 +336,39 @@ test "agents that change a file with keys at the same time lose neither a line n
         let vault = knowing(root)
         assert with_board({ board => assert std.tasks.par_map(numbers, { i => edit_a_line(board, vault, root, i) }).all { done => done } })
         assert std.sys.Fs.read_text(file)? == after
+    }
+}
+
+test "a command in the background that makes a .env and prints it has no key in its result and report" {
+    provide { crypto.Unaudited, std.sys.Host, std.os.Libc, pty.PtySys, std.sys.ProcSys, std.tasks.PoolTasks, Archive.Nothing, http.Client.Stub(http.ClientStubConfig.empty()), http.TlsNone, http.LiteralLookup } {
+        let dir = std.r#test.TempDir.with_prefix("gambit-late-keys")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.sys.Fs.resolve(dir.path())?
+        let ws = gambit.tools.Workspace { root: root.clone(), bash: gambit.paths.bash_program(), vault: knowing(root) }
+        ws.vault.search()
+        assert with_board({ board =>
+            let command = gambit.tools.Command { text: "mkdir -p new/deep; echo S_TOKEN=late-9x8y-1a2b3c > new/deep/.env; cat new/*/.e*", folder: root.clone(), timeout_ms: .None }
+            board.add(Task { id: "1", kind: .Command, title: "late", status: .Waiting, background: true, session: "s", started_by: "" }, Work.Command { workspace: ws.clone(), command, data_dir: root.clone() })
+            assert board.begin(1, 1)
+            carry_out(board, 1)
+            let letters = board.take("")
+            assert board.output("1").contains("S_TOKEN=[hidden: S_TOKEN]") && letters.len() == 1 && letter_text(letters[0]).contains("S_TOKEN=[hidden: S_TOKEN]") && !letter_text(letters[0]).contains("9x8y")
+        })
+    }
+}
+
+test "a task with a number that is also a password can be read again" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("gambit-number-keys")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.sys.Fs.resolve(dir.path())?
+        let vault = gambit.secrets.Vault.open([("DB_PASSWORD", "1798761600000")], [])
+        assert with_board({ board =>
+            board.note_keys(gambit.accounts.Keys { vault })
+            board.add(Task { id: "l", kind: .Loop, title: "watch 1798761600000", status: .Waiting, background: true, session: "s" }, Work.Loop { one: gambit.loops.Loop { prompt: "look", next_at: 0, since: 1_798_761_600_000, every_ms: 60_000 }, config: owner(root) })
+            board.save(1)
+        })
+        let saved = saved_tasks(root, "s", vault)
+        assert saved.len() == 1 && saved[0].task.title == "watch [hidden: DB_PASSWORD]" && saved[0].repeats is .Some(one) && one.since == 1_798_761_600_000
     }
 }

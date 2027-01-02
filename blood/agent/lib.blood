@@ -331,6 +331,16 @@ fn ask_front(arguments: str) -> Option<str> needs { Frontend } {
     if said.ok { .Some(said.text.clone()) } else { .None }
 }
 
+/// Tells the user of keys that were in a result, each once. An agent is nobody's to look at.
+fn tell_hidden(cfg: AgentConfig, output: str) needs { Frontend } {
+    if !cfg.me.is_empty() || cfg.side {
+        return
+    }
+    for name in cfg.workspace.vault.news_in(cfg.session, output) {
+        Frontend.show(Event.Notice { text: "Your ${name} was in what a tool returned. The model got [hidden: ${name}] instead." })
+    }
+}
+
 /// Runs the hooks for something in this conversation or agent, and passes on their warnings.
 fn run_hooks(cfg: AgentConfig, move about: gambit.hooks.Occasion) -> gambit.hooks.Outcome needs { Frontend, std.sys.Fs, std.sys.Process } {
     if !cfg.hooks.has(about.event) {
@@ -409,7 +419,7 @@ fn mark_in_call(cfg: AgentConfig, board: Option<Board>, call: gambit.providers.T
     for line in facts.typed {
         given.push("\n${line}")
     }
-    let alike = gambit.secrets.texts_like_marks(given)
+    let alike = gambit.secrets.texts_like_marks(given).filter { mark => mark != gambit.secrets.EXAMPLE }
     if alike.is_empty() {
         return .None
     }
@@ -431,7 +441,7 @@ fn mark_refused(mark: str, by_hook: bool) -> str {
     if by_hook {
         return "This call was not run: a hook of the user has changed it, and put ${mark} in, which stands for a key. You have done nothing wrong. Do it in another way, or tell the user that the hook has to take the key from its variable or its file."
     }
-    "This call was not run: it has ${mark}, which stands for a key you cannot see or looks like it. Use the variable or the file the key is in, and never the mark. To change a file that holds the key, use edit, write or patchFile. If you mean the text itself and no key, give it a name that no key has, as in [hidden: EXAMPLE_KEY]."
+    "This call was not run: it has ${mark}, which stands for a key you cannot see or looks like it. Use the variable or the file the key is in, and never the mark. To change a file that holds the key, use edit, write or patchFile. If you mean the text itself and no key, write exactly ${gambit.secrets.EXAMPLE}."
 }
 
 /// Runs the hooks before a call and asks whether it may run. Otherwise answers with what the model
@@ -1320,12 +1330,8 @@ pub fn run_prompt(
             let pictures = std.mem.take(mut result.pictures)
             let shown = pictures.clone()
             messages.push(gambit.providers.Message { pictures, ..gambit.providers.tool_message(call.id.clone(), output.clone()) })
-            // An agent is nobody's to look at. What it gets of a key is a mark as well.
-            let hidden = if cfg.me.is_empty() && !cfg.side { cfg.workspace.vault.news_in(cfg.session, output) } else { [] }
-            Frontend.show(Event.ToolEnd { call: real.clone(), preamble: preamble.clone(), output, status, pictures: shown })
-            for name in hidden {
-                Frontend.show(Event.Notice { text: "Your ${name} was in what a tool returned. The model got [hidden: ${name}] instead." })
-            }
+            Frontend.show(Event.ToolEnd { call: real.clone(), preamble: preamble.clone(), output: output.clone(), status, pictures: shown })
+            tell_hidden(cfg, output)
             // Only the first call of a step has the step's text as its reason.
             preamble = .None
         }

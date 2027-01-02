@@ -217,3 +217,46 @@ test "a memory has no key, and says which one is meant" {
         assert all.contains("d ${HIDDEN}") && all.contains("It is ${HIDDEN}") && !all.contains("0123456789")
     }
 }
+
+test "a .env is found in quotes, in a folder with a space and in capitals" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("hidden")?
+        let ws = Workspace { bash: gambit.paths.bash_program(), ..knowing(temp.path()) }
+        let said: Vec<str> = []
+        for (i, folder, name, command) in [(1u64, "my one", ".env", "cat \"my one/.env\""), (2, "my two", ".env", "cd 'my two' && cat .env"), (3, "my three", ".env", "cat my\\ three/.env"), (4, "four", ".env", "bash -c \"cat four/.env\""), (5, "five", ".ENV", "cat five/.ENV"), (6, "six", ".DEV.VARS", "cat six/.DEV.VARS")] {
+            std.sys.Fs.make_dir_all("${ws.root}/${folder}") ?? ()
+            std.sys.write_text("${ws.root}/${folder}/${name}", "DEEP_TOKEN=deep${i}-1234-qwert\n") ?? ()
+            said.push(heard(ws, command).0.clone())
+        }
+        temp.close()?
+        assert said.all { one => one.contains("DEEP_TOKEN=[hidden: DEEP_TOKEN]") && !one.contains("1234-qwert") }
+    }
+}
+
+test "rows of a full screen stay apart, except within a key" {
+    let vault = knowing("/w").vault
+    let rows: Vec<str> = ["o".repeat(80), "${"x".repeat(60)}${SECRET[0..20]}", "${SECRET[20..]} end", "p".repeat(80), "last"]
+    assert hidden_rows(vault, rows) == "${"o".repeat(80)}\n${"x".repeat(60)}${HIDDEN} end\n${"p".repeat(80)}\nlast"
+    // Half a key waits for the rest there as well.
+    let p = Plain.new()
+    let first = say(mut p, vault, "\x1b[?1049h\x1b[2J\x1b[HKey: ${SECRET[0..20]}")
+    assert first.contains("Key: ") && !first.contains("sk-FAKE") && !p.full(vault).contains("sk-FAKE")
+    assert say(mut p, vault, SECRET[20..]).contains("Key: ${HIDDEN}")
+}
+
+test "a key that ends as it begins is not cut before it is hidden" {
+    let vault = gambit.secrets.Vault.open([("A_TOKEN", "abCD1234efGH5678abCD")], [])
+    let p = Plain.new()
+    assert say(mut p, vault, "Key: abCD1234efGH5678abCD") == "Key: "
+    assert say(mut p, vault, "\r\n").contains("[hidden: A_TOKEN]")
+}
+
+test "a memory with a key in its name is refused, so that no other is written over" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed } {
+        std.sys.Fs.make_dir_all("/w")?
+        let store = gambit.memory.Store { dir: "/m", project: "/w" }
+        let ws = Workspace { memory: .Some(store.clone()), ..knowing("/w") }
+        let result = alone(ws, "writeMemory", "{\"type\":\"project\",\"name\":\"about ${SECRET}\",\"description\":\"d\",\"content\":\"c\"}", { _, _ => true }, { => false })
+        assert !result.ok && result.text.contains("Name the memory without it") && !result.text.contains("0123456789") && store.list().is_empty()
+    }
+}

@@ -26,6 +26,9 @@ test "a prompt with a key goes to the model, to hooks and into the conversation 
         let result = run_command(ready, session, "cat .env; echo ${KEY}", { => false })?
         assert result.ok && result.text.contains("OPENAI_API_KEY=${MARK}\n${MARK}") && !result.text.contains(KEY)
         assert !std.sys.Fs.read_text(session.transcript_path())?.contains(KEY)
+        // One that makes a new file is no exception.
+        let made = run_command(ready, session, "mkdir -p new/deep; printf 'S_TOKEN=late-%s-1a2b3c' 9x8y > new/deep/.env; cat new/*/.e*", { => false })?
+        assert made.text.contains("S_TOKEN=[hidden: S_TOKEN]") && !std.sys.Fs.read_text(session.transcript_path())?.contains("late-9x8y")
     }
 }
 
@@ -71,5 +74,17 @@ test "Gambit looks for keys in its own files, in the project and where other pro
         // The provider still gets the key itself.
         let .Some(known) = ready.agent.keys.address(.OpenAI) else { assert false; return }
         assert known.contains("openai.com")
+    }
+}
+
+test "a key from the .env of another folder, and files that variables name, are known without a home" {
+    let map = std.sys.EnvMap.from([("GAMBIT_DATA_HOME", "/g"), ("WORKSPACE_ROOT", "/project"), ("CODEX_AUTH_FILE", "/keys/codex.json")])?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(move map), std.sys.Process.Test } {
+        std.sys.Fs.make_dir_all("/project")?
+        gambit.files.save(gambit.paths.join(gambit.paths.working_dir(), ".env"), "OPENAI_API_KEY=${KEY}\n")?
+        let ready = prepare(.None, false)?
+        assert gambit.paths.to_slash(ready.agent.workspace.root).ends_with("/project") && ready.agent.keys.variables.any { one => one.1 == KEY }
+        assert ready.agent.workspace.vault.hide(KEY.clone()) == MARK
+        assert places_of_keys("/g", "", "/project", [("CODEX_AUTH_FILE", "/keys/codex.json")]).filter({ one => one.owner == "codex" || one.kind == gambit.secrets.Kind.Aws }).map({ one => one.path.clone() }) == ["/keys/codex.json"]
     }
 }

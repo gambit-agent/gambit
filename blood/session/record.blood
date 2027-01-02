@@ -119,41 +119,29 @@ fn line_without_keys(vault: gambit.secrets.Vault, line: str) -> str {
         // Half a line can have a key in it all the same.
         std.json.Bad { .. } => return vault.hide_latest(line.clone())
     }
-    value_without_keys(vault, record, .Record).encode()
-}
-
-/// Where in a record a value is.
-@derive(std.Eq, Copy)
-enum Depth {
-    Record,
-    Metadata,
-    Below,
-}
-
-fn value_without_keys(vault: gambit.secrets.Vault, value: std.json.Value, depth: Depth) -> std.json.Value {
-    match value {
-        .Str(text) => .Str { value: vault.hide_latest(text.clone()) },
-        .List(items) => {
-            let out: Vec<std.json.Value> = []
-            for i in 0..items.len() {
-                out.push(value_without_keys(vault, items.get(i), .Below))
-            }
-            std.json.Value.List { items: out.items }
-        }
-        .Object { keys, values } => {
-            let out = std.json.object()
-            for i in 0..keys.len() {
-                let (key, entry) = (keys.get(i).clone(), values.get(i).clone())
-                let clean = value_without_keys(vault, entry, if depth == .Record && key == "metadata" { .Metadata } else { .Below })
-                if depth == .Metadata && key == "original" && clean != entry {
-                    continue
-                }
-                out.push(vault.hide_latest(key), clean)
-            }
-            out.finish()
-        }
-        _ => value.clone(),
+    let .Object { keys, values } = record else { return vault.hide_json(line) }
+    let out = std.json.object()
+    for i in 0..keys.len() {
+        out.push(vault.hide_latest(keys.get(i).clone()), if keys.get(i) == "metadata" { metadata_without_keys(vault, values.get(i)) } else { vault.hide_value(values.get(i)) })
     }
+    out.finish().encode()
+}
+
+/// A number that is a key becomes a text in what tools were given and gave back. The other numbers in a
+/// record are what Gambit counts, and it could not be read with a text there.
+const OF_TOOLS: [str; 2] = ["toolArgs", "toolResult"]
+
+fn metadata_without_keys(vault: gambit.secrets.Vault, value: std.json.Value) -> std.json.Value {
+    let .Object { keys, values } = value else { return vault.hide_value(value) }
+    let out = std.json.object()
+    for i in 0..keys.len() {
+        let (key, entry) = (keys.get(i).clone(), values.get(i).clone())
+        let clean = vault.hide_value(entry, OF_TOOLS.any { one => one == key })
+        if key != "original" || clean == entry {
+            out.push(vault.hide_latest(key.clone()), clean)
+        }
+    }
+    out.finish()
 }
 
 /// A record made now.
