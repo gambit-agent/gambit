@@ -15,6 +15,64 @@ pub fn AgentConfig.has_tool(cfg: AgentConfig, name: str) -> bool {
     gambit.roles.offers(list, tool) || !gambit.files.is_added_tool(tool) && list.any { one => std.text.lower(one) == std.text.lower(tool) }
 }
 
+/// Gives a run that is limited to its `tools` what it needs to follow the work it starts with them: commands
+/// in the background, agents and its team. What the user has named is not touched.
+pub fn AgentConfig.let_follow(mut cfg: AgentConfig) {
+    let .Some(tools) = cfg.tools.clone() else { return }
+    let more = gambit.roles.following(tools)
+    if tools.contains("startTeam") {
+        more.append_move(["sendMessage", "teamTasks", "messageTeam"])
+    }
+    more.retain { tool => !tools.contains(tool) }
+    cfg.along = more.clone()
+    tools.append_move(more)
+    cfg.tools = .Some(tools)
+}
+
+/// Whether a task was started in this run: by the conversation or any of its agents, and for an agent by
+/// itself or below it. A conversation that goes on also has the tasks of earlier runs.
+fn Board.is_own(board: Board, cfg: AgentConfig, id: str) -> bool {
+    let .Some(task) = board.task(id.trim()) else { return false }
+    if task.session != cfg.session || board.state.with({ mut state => state.earlier.contains(task.id) }) {
+        return false
+    }
+    cfg.me.is_empty() || board.is_below(task.id, cfg.me)
+}
+
+/// Why a tool that only came along may not do this, or `.None`. Arguments that cannot be read are left to the
+/// tool, which says so.
+fn not_own(cfg: AgentConfig, board: Board, tool: str, arguments: str) -> Option<str> {
+    if !cfg.along.contains(tool) {
+        return .None
+    }
+    let ids: Vec<str> = try {
+        match tool {
+            "waitForTasks" => gambit.tools.parse_args<WaitArgs>(arguments)?.taskIds.clone(),
+            "readTaskOutput" => [gambit.tools.parse_args<TaskOutputArgs>(arguments)?.taskId.clone()],
+            "getTaskStatus" | "cancelTask" => [gambit.tools.parse_args<TaskArgs>(arguments)?.taskId.clone()],
+            "sendMessage" => [gambit.tools.parse_args<SendMessageArgs>(arguments)?.taskId.clone()],
+            "teamTasks" => {
+                // Both also find the team of an earlier run, in its file.
+                let action = gambit.tools.parse_args<LeadTasksArgs>(with_text_id(arguments))?.action
+                let has_team = board.state.with { mut state => last_team(state, cfg.session).is_some() }
+                if !has_team && (action is .resume || action is .results) {
+                    return .Some("This run has started no team.")
+                }
+                []
+            }
+            _ => [],
+        }
+    } catch {
+        gambit.tools.ToolError { .. } => []
+    }
+    for id in ids {
+        if !board.is_own(cfg, id) {
+            return .Some("${id} is no task that ${if cfg.me.is_empty() { "this run" } else { "you" }} started. With --allowed-tools, ${tool} only reaches those.")
+        }
+    }
+    .None
+}
+
 /// What the model is told of a tool that the run was not given.
 fn AgentConfig.not_given(cfg: AgentConfig, name: str) -> str {
     let who = if cfg.me.is_empty() { "This run" } else if cfg.role.is_empty() { "This agent" } else { "This agent (${cfg.role})" }
