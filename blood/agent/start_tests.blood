@@ -390,6 +390,37 @@ test "the mode is told whenever it is not the one that was told last, and Plan m
     assert heard[4][0].contains("is now Plan: ") && heard[4][0].ends_with("Plan file: /plans/x.md") && heard[4][1].contains("\"name\":\"exitPlanMode\"")
 }
 
+test "the names of what was loaded outlast three summaries that have no room for it" {
+    let seen: std.sync.Mutex<Vec<(str, str, Vec<gambit.providers.Message>)>> = std.sync.Mutex.new([])
+    let calls: std.sync.Mutex<Vec<(str, str)>> = std.sync.Mutex.new([])
+    let kept: Vec<str> = []
+    let again = ""
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Capture, Frontend.Print, Model.Keeps(seen, calls), Outside.Nothing } {
+        std.sys.Fs.make_dir_all("/w") ?? ()
+        let _ = side_board_body({ board =>
+            // 15 percent of it are 1,200 tokens: enough for `loops`, and not for the others as well.
+            let cfg = AgentConfig { window: 8_000, changing: [("memories", SPACES.clone())], ..with_all(.Lean) }
+            let waiting = offered_tools(cfg, [], true).1
+            let history: Vec<gambit.providers.Message> = [
+                gambit.providers.user_message("begin"), gambit.providers.user_message(load_text(waiting, ["agents", "teams"])), gambit.providers.user_message(note_between([], [Part { name: "memories", lines: ["- **spaces** (feedback)"] }])),
+                gambit.providers.user_message(load_text(waiting, ["loops"])),
+            ]
+            for _ in 0..3u64 {
+                history.append_move([gambit.providers.assistant_message(.Some("word ".repeat(9_000)), []), gambit.providers.user_message("next"), gambit.providers.assistant_message(.Some("ok"), [])])
+                history = compact_now(cfg, .Some(board), history.clone(), "").messages
+                kept.push(gambit.compaction.still_valid(history[0]))
+            }
+            again = load_for(AgentConfig { given: Given { loads: ["teams", "loops"] }, ..cfg }, waiting, history, "")
+        })
+    }
+    let _ = std.sync.Mutex.into_inner(move seen)
+    let _ = std.sync.Mutex.into_inner(move calls)
+    assert kept.len() == 3 && kept[0] == kept[1] && kept[1] == kept[2]
+    assert kept[2].contains("${WERE_LOADED}agents, teams\n") && kept[2].contains("${LOADED}loops\">") && kept[2].starts_with(CHANGED) && kept[2].split(WERE_LOADED).len() == 2
+    // Who needs one of them gets it again, and what is there still is not sent twice.
+    assert again.contains("${LOADED}teams\">") && !again.contains("${LOADED}loops\">")
+}
+
 test "a run without a user does not speak of asking one" {
     assert mode_meaning(.Normal, true).contains("nobody can answer") && !mode_meaning(.Normal, true).contains("approval") && mode_meaning(.Normal).contains("approval")
 }

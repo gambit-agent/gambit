@@ -133,7 +133,8 @@ fn note_in(message: gambit.providers.Message) -> str {
     if !kept.starts_with(CHANGED) {
         return ""
     }
-    kept[0..kept.find("\n${LOADED}") ?? kept.len()].trim_end().clone()
+    let end = std.num.min(kept.find("\n${LOADED}") ?? kept.len(), kept.find("\n${WERE_LOADED}") ?? kept.len())
+    kept[0..end].trim_end().clone()
 }
 
 /// The call that one through `useTool` is about.
@@ -275,10 +276,14 @@ fn load_for(cfg: AgentConfig, waiting: Vec<gambit.providers.ToolDef>, messages: 
     if wanted.is_empty() || waiting.is_empty() {
         return ""
     }
-    let known: Vec<str> = loaded_in(messages).map { one => one.0.clone() }
+    // Of some only the name is left.
+    let known: Vec<str> = loaded_in(messages).filter({ one => !one.1.is_empty() }).map { one => one.0.clone() }
     let text = load_text(waiting, wanted.filter { name => !known.contains(name) })
     if text.is_empty() { "" } else { "${text}\nCall these tools with ${USE_TOOL}." }
 }
+
+/// In a summary in front of the names of what was loaded and did not fit.
+const WERE_LOADED: str = "These were loaded before and had to go. Load them again with findTools when you need them: "
 
 /// The most of a window, in percent, that loaded tools may take after a summary.
 const LOADED_SHARE: u64 = 15
@@ -301,14 +306,27 @@ fn still_needed(cfg: AgentConfig, messages: Vec<gambit.providers.Message>, windo
     if !notes.is_empty() {
         parts.push("${CHANGED}\n\n${std.text.join(notes, "\n\n")}")
     }
+    // As much as there is room for, what was loaded last first. Of the rest the names stay, also in the
+    // summary after this one.
     let loaded = loaded_in(messages)
-    if !loaded.is_empty() {
-        let text = std.text.join(loaded.map { one => one.1.clone() }, "\n")
-        if text.len() / 4 <= window * LOADED_SHARE / 100 {
-            parts.push(text)
+    let (texts, names): (Vec<str>, Vec<str>) = ([], [])
+    let size: u64 = 0
+    for back in 1..loaded.len() + 1 {
+        let (name, text) = loaded[loaded.len() - back]
+        if !text.is_empty() && (size + text.len()) / 4 <= window * LOADED_SHARE / 100 {
+            size += text.len()
+            texts.push(text.clone())
         } else {
-            parts.push("These were loaded and had to go. Load them again with ${FIND_TOOLS} when you need them: ${std.text.join(loaded.map { one => one.0.clone() }, ", ")}")
+            names.push(name.clone())
         }
+    }
+    if !names.is_empty() {
+        names.reverse()
+        parts.push("${WERE_LOADED}${std.text.join(names, ", ")}")
+    }
+    if !texts.is_empty() {
+        texts.reverse()
+        parts.push(std.text.join(texts, "\n"))
     }
     // It is the last part of a summary, and nothing in it may look like its beginning.
     std.text.join(parts, "\n\n").replace("still_valid>", "still-valid>")
