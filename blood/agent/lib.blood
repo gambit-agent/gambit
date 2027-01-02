@@ -36,8 +36,10 @@ pub enum Event {
     Said { text: str }
     /// A tool call is about to run. `preamble` is the model's one-line reason, when it gave one.
     ToolStart { call: gambit.providers.ToolCall, preamble: Option<str> }
-    /// The tool returned; `output` is what the model sees, and `pictures` go with it.
-    ToolEnd { call: gambit.providers.ToolCall, preamble: Option<str>, output: str, status: ToolStatus, pictures: Vec<gambit.providers.Picture> = [] }
+    /// The tool returned; `output` is what the model sees, and `pictures` go with it. `step` is the one the
+    /// model called it in, or 0, and `made` the call to the letter as it wrote it: a conversation that is
+    /// opened again has to be sent as it was, or the provider has cached it for nothing.
+    ToolEnd { call: gambit.providers.ToolCall, preamble: Option<str>, output: str, status: ToolStatus, pictures: Vec<gambit.providers.Picture> = [], step: u64 = 0, made: Option<gambit.providers.FunctionCall> = .None }
     /// Older messages are being summarized.
     Compacting,
     /// `summary` now stands for all messages but the last `kept` and the request being worked on.
@@ -237,8 +239,16 @@ pub struct AgentConfig {
     pub hooks: gambit.hooks.Hooks = gambit.hooks.Hooks {},
     /// Nobody goes on after this turn, so results have to be waited for.
     pub ends_with_turn: bool = false,
+    /// Nobody is there to follow the run or to answer, so neither it nor its agents are told how to work
+    /// with someone at the screen.
+    pub unattended: Option<gambit.prompt.Unattended> = .None,
     /// The git of Gambit's own calls.
     pub git: gambit.sandbox.Git = gambit.sandbox.Git {},
+    /// Every request to a model is recorded.
+    pub traces: bool = false,
+    /// Which agent started the one that runs, and what its work is called. Empty for the conversation.
+    pub starter: str = "",
+    pub title: str = "",
 }
 
 /// A copy without the user's environment, which is long. See `stow`.
@@ -296,6 +306,8 @@ pub struct RunOutcome {
     pub usage: gambit.providers.Usage,
     /// Tokens of the last request and its answer: how full the model's window is.
     pub context_tokens: u64,
+    /// Steps in which the model was asked. One that is asked again after an error is still one, and one
+    /// that a hook or a limit ended before that is none.
     pub steps: u64,
     pub error: Option<str>,
     /// Set when `error` is a limit of the provider.
@@ -775,6 +787,20 @@ pub fn offered_tools(cfg: AgentConfig, outside: Vec<gambit.providers.ToolDef>, w
     (direct, waiting)
 }
 
+/// What is sent of the system prompt `text` to someone with the tools `offered`, those included that are
+/// only named. It is the same for every step, or the provider would cache nothing.
+pub fn sent_prompt(cfg: AgentConfig, text: str, offered: Vec<str>) -> str {
+    // Agents always have a list of tools, and so has a conversation that is limited. One without a list
+    // that somebody watches keeps every word, and so does a side conversation of it: both have to begin
+    // alike for the cache.
+    let alone = cfg.unattended.clone()
+    if alone is .Some(run) && !cfg.me.is_empty() {
+        // Whoever started an agent reads in the list of tasks what it is doing: the line before its last call.
+        alone = .Some(gambit.prompt.Unattended { shows_reasons: true, ..run.clone() })
+    }
+    if cfg.tools.is_none() && alone.is_none() { text.clone() } else { gambit.prompt.fit(text, offered, alone) }
+}
+
 /// Whatever files the run changes belong to work that begins now.
 pub fn AgentConfig.begin_changes(mut cfg: AgentConfig) needs { std.sys.Clock } {
     if cfg.workspace.changes is .Some(log) {
@@ -855,6 +881,8 @@ pub fn run_prompt(
     let usage = gambit.providers.Usage {}
     let context_tokens: u64 = 0
     let steps: u64 = 0
+    // Those of them in which the model was asked.
+    let asked_steps: u64 = 0
     let first_step: u64 = 0
     let answers: Vec<str> = []
     let error: Option<str> = .None
@@ -892,9 +920,7 @@ pub fn run_prompt(
     if cfg.given.active is .Some(active) {
         limits.add(active)
     }
-    // Agents always have a list of tools, and so has a conversation that is limited. One without a list
-    // keeps every word, and so does a side conversation of it: both have to begin alike for the cache.
-    let system = if cfg.tools.is_none() { cfg.system_prompt.clone() } else { gambit.prompt.fit(cfg.system_prompt, offered) }
+    let system = sent_prompt(cfg, cfg.system_prompt, offered)
     let room = Room { window: cfg.window, overhead: overhead_of(system, tools) }
     if board is .Some(shared) {
         room.beginning = shared.beginning(cfg)
@@ -1067,8 +1093,10 @@ pub fn run_prompt(
             snapshot_source: !cfg.side && cfg.me.is_empty(),
             // A hook that decides about requests would not hear of these.
             keep: if cfg.me.is_empty() && !cfg.side && !cfg.hooks.has("PreModel") { cfg.keep_cache } else { .Not },
+            trace: cfg.trace_for(if cfg.side { .Side } else if cfg.me.is_empty() { .Conversation } else { .Agent }, steps),
         }
         let asked = std.perf.now_ns()
+        asked_steps += if is_made && !is_retry { 1 } else { 0 }
         // What it says to the question is not part of the answer when it has nothing to add, so it is
         // shown only when that is known.
         let is_open = delivered.is_none() && !is_told
@@ -1184,8 +1212,14 @@ pub fn run_prompt(
                 // The question goes, and what the user got is what was said last.
                 messages.truncate(messages.len() - 1)
                 said = list.clone()
-            } else if !said.is_empty() {
-                Frontend.show(Event.Text { text: said.clone() })
+            } else {
+                if was_asked {
+                    // It stays in the conversation, so it is saved with it.
+                    Frontend.show(Event.Heard { letter: Letter.Hook { text: MORE.clone() } })
+                }
+                if !said.is_empty() {
+                    Frontend.show(Event.Text { text: said.clone() })
+                }
             }
         }
         if !is_over && !Frontend.stopped() && (!turn.reasoning.trim().is_empty() || turn.message.original.is_some()) {
@@ -1231,7 +1265,7 @@ pub fn run_prompt(
                 gambit.tools.ToolError { message } => {
                     messages.push(gambit.providers.tool_message(call.id.clone(), message.clone()))
                     Frontend.show(Event.ToolStart { call: call.clone(), preamble: preamble.clone() })
-                    Frontend.show(Event.ToolEnd { call: call.clone(), preamble: preamble.clone(), output: message.clone(), status: .Failed })
+                    Frontend.show(Event.ToolEnd { call: call.clone(), preamble: preamble.clone(), output: message.clone(), status: .Failed, step: steps, made: .Some(call.function.clone()) })
                     preamble = .None
                     continue
                 }
@@ -1290,7 +1324,7 @@ pub fn run_prompt(
             let pictures = std.mem.take(mut result.pictures)
             let shown = pictures.clone()
             messages.push(gambit.providers.Message { pictures, ..gambit.providers.tool_message(call.id.clone(), output.clone()) })
-            Frontend.show(Event.ToolEnd { call: real.clone(), preamble: preamble.clone(), output, status, pictures: shown })
+            Frontend.show(Event.ToolEnd { call: real.clone(), preamble: preamble.clone(), output, status, pictures: shown, step: steps, made: .Some(call.function.clone()) })
             // Only the first call of a step has the step's text as its reason.
             preamble = .None
         }
@@ -1396,7 +1430,7 @@ pub fn run_prompt(
     if board is .Some(shared) && room.beginning is .Some(last) && last.request.system.is_empty() {
         shared.keep_beginning(cfg, Beginning { request: gambit.providers.ChatRequest { system: std.mem.take(mut system), ..last.request.clone() }, ..last })
     }
-    RunOutcome { text: given ?? changed ?? std.text.join(answers, "\n\n"), usage, context_tokens, steps, error, used_up, hurried, cut_off, interrupted: Frontend.stopped(), messages }
+    RunOutcome { text: given ?? changed ?? std.text.join(answers, "\n\n"), usage, context_tokens, steps: asked_steps, error, used_up, hurried, cut_off, interrupted: Frontend.stopped(), messages }
 }
 
 /// Whether a member of a team is done with a task by this call.

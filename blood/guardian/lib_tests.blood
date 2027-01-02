@@ -12,7 +12,8 @@ struct Part {
     finish: Option<str> = .Some("stop"),
     with_call: bool = false,
     fails: bool = false,
-    sleep_ms: i64 = 0,
+    /// It answers only when its time is over.
+    is_late: bool = false,
     /// What the user does while it thinks.
     turns_off: bool = false,
     opens_another: bool = false,
@@ -26,8 +27,8 @@ layer Plays(part: view std.sync.Mutex<Part>, watch: Watch): Reviewer needs { std
             p.seen.push(request.clone())
             Part { seen: [], ..p.clone() }
         }
-        if now.sleep_ms > 0 {
-            std.sys.Clock.sleep(std.time.millis(now.sleep_ms))
+        while now.is_late && std.perf.now_ns() < deadline_ns {
+            std.sys.Clock.sleep(std.time.millis(1))
         }
         if now.turns_off {
             watch.set_enabled(false)
@@ -222,9 +223,11 @@ test "only a whole, readable answer counts, and otherwise the user is asked" {
 }
 
 /// An answer that comes when the time is over.
-priv fn late() -> Part { Part { sleep_ms: 30 } }
+priv fn late() -> Part { Part { is_late: true } }
 
-priv const SHORT_NS: u64 = 10_000_000
+/// The time such an answer has. Long enough for a busy computer to get as far as asking: when it is over
+/// before that, nobody is asked, and nothing changes meanwhile.
+priv const SHORT_NS: u64 = 1_000_000_000
 
 test "an answer after the time limit does not count, and nobody is asked when it is over before" {
     provide { std.sys.MemFs, std.sys.Clock.Live } {
@@ -250,14 +253,14 @@ test "however a review ends, what has changed meanwhile counts" {
         ends.push(Part { reply: ASK })
         for part in ends {
             assert with_stage(part.clone(), true, { stage =>
-                let about = Context { limit_ns: if part.sleep_ms > 0 { SHORT_NS } else { LIMIT_NS }, ..context() }
+                let about = Context { limit_ns: if part.is_late { SHORT_NS } else { LIMIT_NS }, ..context() }
                 assert why(stage.after(about, Live { mode: .Normal, ruling: rule(.Deny) })).contains("Bash(npm test:*)")
                 // The rule that asks is named, so that the user knows why.
                 assert stage.after(about, Live { mode: .Normal, ruling: rule(.Ask) }).outcome == .Ask { always: .None, because: .Some("Bash(npm test:*)") }
                 assert why(stage.after(about, Live { mode: .Plan, ruling: .None })).contains("Plan mode")
                 assert why(stage.after(about, Live { is_open: false, ..normal() })).contains("another conversation is open")
                 // What became easier does not count, unless the reviewer agrees.
-                assert (stage.after(about, Live { mode: .AutoAccept, ruling: .None }).outcome == .Allow) == (part.reply == ALLOW && !part.fails && !part.with_call && part.sleep_ms == 0 && part.finish == .Some("stop"))
+                assert (stage.after(about, Live { mode: .AutoAccept, ruling: .None }).outcome == .Allow) == (part.reply == ALLOW && !part.fails && !part.with_call && !part.is_late && part.finish == .Some("stop"))
             })
         }
     }
