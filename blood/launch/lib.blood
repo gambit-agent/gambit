@@ -52,7 +52,7 @@ fn repository_around(root: str, data_dir: str) -> Option<str> needs { std.sys.Fs
     if gambit.paths.same(top, root) || !gambit.paths.same(top, gambit.paths.project_root(std.sys.Fs.resolve(root) ?? return .None)) {
         return .None
     }
-    let home = gambit.paths.home_dir() ?? return .None
+    let home = gambit.paths.settled(gambit.paths.home_dir() ?? return .None)
     for own in [home, data_dir.clone()] {
         if gambit.paths.contains(top, own) || gambit.paths.contains(top, std.sys.Fs.resolve(own) ?? own.clone()) {
             return .None
@@ -122,8 +122,10 @@ pub fn prepare_in(folder: str, model: Option<str>, show_reasoning: bool) -> Read
     let settings = gambit.config.load_config(if folder.is_empty() { gambit.paths.working_dir() } else { folder.clone() }, model, show_reasoning) catch {
         error => fail LaunchError { message: "failed to load configuration: ${std.text.show(error)}" }
     }
-    let root = if folder.is_empty() { settings.workspace_root } else { folder.clone() }
-    let shelves = gambit.skills.shelves(root, settings.gambit_dir, gambit.paths.home_dir())
+    let root = gambit.paths.settled(if folder.is_empty() { settings.workspace_root } else { folder })
+    settings.gambit_dir = gambit.paths.settled(settings.gambit_dir)
+    let home: Option<str> = if gambit.paths.home_dir() is .Some(own) { .Some(gambit.paths.settled(own)) } else { .None }
+    let shelves = gambit.skills.shelves(root, settings.gambit_dir, home)
     shelves.push(gambit.skills.built_in_shelf(settings.gambit_dir, VERSION))
     let memory = gambit.memory.Store.new(settings.gambit_dir, root)
     // Those of the project are inside the workspace.
@@ -179,17 +181,18 @@ pub fn prepare_in(folder: str, model: Option<str>, show_reasoning: bool) -> Read
         .None
     }
     let judge = gambit.permissions.Judge.new(settings.gambit_dir, root)
+    judge.shelves = shelves.clone()
     documents.follows_links = judge.store.trusted
     let vault = vault_for(settings, root)
     let workspace = gambit.tools.Workspace {
         root: root.clone(),
+        home: home ?? "",
         bash: if found.programs.bash == "bash" { gambit.paths.bash_program() } else { found.programs.bash.clone() },
         readable,
         memory: .Some(memory.clone()),
         shelves,
         commands: gambit.commands.shelves(root, settings.gambit_dir, judge.store.trusted),
         sandbox,
-        home: gambit.paths.home_dir() ?? "",
         vault,
     }
     if judge.store.trusted {
