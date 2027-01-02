@@ -570,6 +570,7 @@ pub struct AppState {
     pub scene_seconds: f32 = 6.0,
     /// Whether the terminal is in front. Nobody watches a picture behind other windows.
     pub focused: bool = true,
+    pub signal: Signal = Signal {},
     /// When the screen was drawn first, and last.
     pub first_at: Option<u64> = .None,
     pub drawn_at: u64 = 0,
@@ -700,10 +701,7 @@ fn last_offer(blocks: Vec<Block>) -> str {
 /// The next step while it can be taken with one key. Agents may still change what comes next, while
 /// a server or a loop just goes on.
 pub fn open_offer(s: AppState) -> str {
-    let working = s.team.is_some() || s.tasks.any { task =>
-        !task.status.is_over() && task.kind.has_agents()
-    }
-    if s.busy || working || s.zoom.is_some() || !s.input.is_empty() { "" } else { s.offer.clone() }
+    if s.busy || agents_at_work(s) || s.zoom.is_some() || !s.input.is_empty() { "" } else { s.offer.clone() }
 }
 
 /// Applies one message from the worker.
@@ -740,6 +738,8 @@ pub fn apply_msg(mut s: AppState, move msg: Msg) {
             // Results wait until the user goes on, unless the turn ended by itself.
             s.paused = interrupted || error.is_some()
             s.interrupted = interrupted
+            // A side conversation can have failed meanwhile.
+            s.signal.outcome = if interrupted { .Idle } else if error.is_some() || s.signal.outcome == .Failed { .Failed } else if s.signal.counts { .Done } else { .Idle }
             if context > 0 {
                 s.context = std.num.max(context, s.overhead)
             }
@@ -782,7 +782,10 @@ pub fn apply_msg(mut s: AppState, move msg: Msg) {
             change(mut s, "", { mut blocks => blocks.push(Block { kind: .User, text: prompt.clone(), time: label.clone() }) })
             s.follow = true
         }
-        .Click(hit) => apply_click(mut s, hit),
+        .Click(hit) => {
+            let _ = note_seen(mut s)
+            apply_click(mut s, hit)
+        }
         .Warn(text) => notice(mut s, "Warning: ${text}"),
         .Models { provider, models } => {
             s.models.retain { known => gambit.providers.model_name(known.id).provider != provider }
@@ -843,6 +846,7 @@ pub fn apply_msg(mut s: AppState, move msg: Msg) {
             s.side = ""
             s.side_start = .None
             s.beside = gambit.usage.Totals {}
+            s.signal.outcome = .Idle
             s.session = id.clone()
             s.goal = goal.clone()
             s.title = title.clone()
