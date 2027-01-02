@@ -8,13 +8,16 @@ All entries may be left out. Unknown ones are kept when Gambit writes the file.
 |---|---|---|
 | `theme` | `"dark-blood"` | `dark-blood`, `gambit-dark`, `gambit-light`, `github-dark`, `github-light`, `dracula`, `one-dark`, `monokai-pro`, `solarized-dark`, `solarized-light`, `nord`, `tokyo-night`, `gruvbox-dark`, `catppuccin-mocha` |
 | `sidebar` | `true` | Show the sidebar when there is room |
+| `notifications` | `"desktop"` | How you are called when Gambit asks something, or has worked for 10 seconds or more and ended, while its window is not in front: `desktop`, `bell` (for tmux and terminals that show no notifications) or `off`. Only where the terminal tells whether it is in front: tmux needs `focus-events on` |
 | `showThinking` | `false` | Show what the model thinks |
 | `nextSteps` | `true` | End answers with what could come next |
 | `lsp` | `true` | Use the language servers that are installed |
 | `updateCheck` | `true` | Look for a newer release when the terminal UI starts, by asking GitHub |
+| `trace` | `false` | Record every request to a model, so that `gambit trace` can show its prompt and tools, too. A trace holds everything the model was sent, also what it read in files, but not your keys to providers, and of `/side` only the numbers. It is kept in the folder of the conversation and deleted with it. Turned on, it counts from the next message, and turned off at once. `GAMBIT_TRACE=1` does it for one run, and does not count in `.env` |
 | `spendingLimit` | none | US dollars a conversation may cost before Gambit asks, unless it has a limit of its own |
 | `agentModels` | `{}` | Models for kinds of agents, see below |
 | `compactionModel` | none | Model that summarizes long conversations, instead of the one in use |
+| `compactAt` | `"85%"` | From when on older messages are summarized: tokens, such as `180000` or `"180k"`, or a share of the window, such as `"70%"`. At least 50,000 tokens or 10%, at most 95%; 16,000 tokens stay free, in small windows 15%. `"off"` is the usual value. For one model: `"models": { "<id as in /model>": { "compactAt": "100k" } }` |
 | `autoReview` | `false` | Have a model judge risky calls before the user is asked. `/auto-review on` sets it |
 | `autoReviewModel` | none | Model for that, instead of the one in use |
 | `sandbox` | `false` | Confine the model's commands: `true`, or `{"enabled": true, "network": false, "writable": ["../other"]}`. Not on Windows: there is none, and commands would be refused |

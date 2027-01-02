@@ -403,7 +403,7 @@ test "plugins hear of requests and failures, and choose the model, the answer an
         assert (outcome.messages[1].content ?? "") == "<hook_context>\nBe brief.\n</hook_context>"
         assert outcome.messages[3].content == .Some("nothing to see")
         let stopped = run_prompt(AgentConfig { model: "endless", ..cfg.clone() }, .None, [], "look")
-        assert stopped.error == .Some("A hook stopped the request to the model: Enough.") && stopped.steps == 2
+        assert stopped.error == .Some("A hook stopped the request to the model: Enough.") && stopped.steps == 1
         assert diary(cfg) == "ask step endless 1;got endless 0.5;ask step endless 2;failed blocked;"
         assert run_prompt(AgentConfig { model: "broken", ..cfg.clone() }, .None, [], "look").error.is_some()
         assert diary(cfg) == "ask step broken 1;got broken server_error;failed server_error;"
@@ -940,8 +940,6 @@ test "only refusals that can be about pictures are asked again without them" {
     provide { Outside.Nothing, std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live } {
         for (status, detail, times) in [
             (400u16, "x", 2u64), (404u16, "x", 2u64), (415u16, "x", 2u64), (422u16, "x", 2u64), (401u16, "x", 1u64), (402u16, "x", 1u64), (403u16, "x", 1u64), (408u16, "x", 1u64), (413u16, "x", 1u64), (429u16, "x", 1u64), (500u16, "x", 1u64),
-            // Less text would help as well, so it says nothing about the model.
-            (400u16, "prompt is too long: 210000 tokens > 200000 maximum", 1u64), (400u16, "This model's maximum context length is 8192 tokens", 1u64),
         ] {
             let cfg = AgentConfig { keys: gambit.accounts.Keys { data_dir: "/g" }, ..config("m") }
             let seen: std.sync.Mutex<Vec<(u64, u64, u64)>> = std.sync.Mutex.new([])
@@ -951,6 +949,22 @@ test "only refusals that can be about pictures are asked again without them" {
             assert std.sync.Mutex.into_inner(move seen).len() == times
             assert outcome.error.is_none() == (times == 2) && sees_images(cfg) == (times == 1)
             let _ = std.sync.Mutex.into_inner(move warnings)
+        }
+    }
+}
+
+test "a request with pictures that was too long is made shorter, and says nothing about the model" {
+    provide { Outside.Nothing, std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live } {
+        for detail in ["prompt is too long: 210000 tokens > 200000 maximum", "This model's maximum context length is 8192 tokens", "request (9000 tokens) exceeds the available context size (8192 tokens), try increasing it"] {
+            let cfg = AgentConfig { keys: gambit.accounts.Keys { data_dir: "/g" }, ..config("m") }
+            let seen: std.sync.Mutex<Vec<(u64, u64, u64)>> = std.sync.Mutex.new([])
+            let warnings: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new([])
+            let refusal = (400u16, detail.clone())
+            let outcome = provide { Model.Picky(seen, refusal, false, 0.0), Frontend.Warned(warnings) } { run_prompt(cfg, .None, with_tool_pictures([4]), "and now?") }
+            assert outcome.error.is_none() && sees_images(cfg)
+            let asked = std.sync.Mutex.into_inner(move seen)
+            assert asked.len() > 1 && asked.len() <= 4 && asked[0] == (1, 1, 1)
+            assert std.sync.Mutex.into_inner(move warnings).any { text => text.contains("too long for m") }
         }
     }
 }

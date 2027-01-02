@@ -1,0 +1,80 @@
+/// Asking for a summary with a request that begins like the conversation's last one, so that the
+/// provider reads it from its cache. That costs a small part of reading the conversation anew, and the
+/// model sees all of it instead of an excerpt.
+namespace gambit.agent
+
+/// How long after the last request its cache is surely still there. Claude forgets it after five
+/// minutes, and nobody else says to forget it sooner.
+const CACHE_SURE_NS: i64 = 270_000_000_000
+/// Tokens for the instruction, the thinking and the note.
+const NOTE_ROOM: u64 = 16_000
+
+/// The last request of a conversation that was answered, without its messages.
+@derive(std.Eq, std.Show)
+struct Beginning {
+    request: gambit.providers.ChatRequest,
+    /// Pictures of tools were left out of it.
+    is_blind: bool,
+    /// Wall clock.
+    at: i64,
+    /// The provider said that it read most of it from its cache. Where it never says so, there may be none.
+    was_cached: bool,
+}
+
+/// What tells the requests of a conversation or an agent from those of others.
+fn AgentConfig.conversation_key(cfg: AgentConfig) -> str { if cfg.me.is_empty() || cfg.side { cfg.session.clone() } else { "${cfg.session}-${cfg.me}" } }
+
+/// Notes a request that was answered. Its tools are taken; the system prompt is only lent to it.
+fn Beginning.of(mut request: gambit.providers.ChatRequest, is_blind: bool, usage: gambit.providers.Usage, now: i64) -> Beginning {
+    Beginning {
+        request: gambit.providers.ChatRequest {
+            tools: std.mem.take(mut request.tools), system: "", messages: [], keep: .Not, crowd: "", snapshot_source: false, model: request.model.clone(),
+            effort: request.effort.clone(), host: request.host.clone(), conversation: request.conversation.clone(), window: request.window,
+        },
+        is_blind, at: now, was_cached: usage.cache_read * 2 >= usage.prompt_tokens && usage.cache_read > 0,
+    }
+}
+
+/// The request for a note that begins like the last one and ends with `instruction`, or `.None` when that
+/// one is not there any more, was for another model, or there is no room for it in `window`.
+fn Beginning.ask(last: Beginning, plan: RequestPlan, window: u64, size: u64, messages: Vec<gambit.providers.Message>, instruction: str, now: i64) -> Option<gambit.providers.ChatRequest> {
+    let request = last.request
+    let age = now - last.at
+    if !last.was_cached || age < 0 || age > CACHE_SURE_NS || request.model != plan.model || request.host != plan.host || size + NOTE_ROOM > window {
+        return .None
+    }
+    let all: Vec<gambit.providers.Message> = messages.clone()
+    // As they were left out of the request before.
+    let _ = hold_tool_pictures(mut all, last.is_blind)
+    all.push(gambit.providers.user_message(instruction.clone()))
+    .Some(gambit.providers.ChatRequest { messages: all, ..request.clone() })
+}
+
+/// Keeps how the conversation's last request began, for a summary at the start of the next turn or for
+/// `/compact`. Agents have no next turn.
+fn Board.keep_beginning(board: Board, cfg: AgentConfig, last: Beginning) {
+    if cfg.me.is_empty() && !cfg.side {
+        board.state.with { mut state => state.beginning = .Some(last.clone()) }
+    }
+}
+
+/// How the last request of this conversation began. A request that only kept the cache warm counts, too.
+fn Board.beginning(board: Board, cfg: AgentConfig) -> Option<Beginning> {
+    if !cfg.me.is_empty() || cfg.side {
+        return .None
+    }
+    let key = cfg.conversation_key()
+    board.state.with { mut state =>
+        let .Some(last) = state.beginning else { return .None }
+        if last.request.conversation != key {
+            return .None
+        }
+        let at = last.at
+        for one in state.warm {
+            if one.session == key && one.used > at {
+                at = one.used
+            }
+        }
+        .Some(Beginning { at, ..last.clone() })
+    }
+}

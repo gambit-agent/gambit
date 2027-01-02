@@ -87,10 +87,24 @@ priv fn do_both(board: Board) needs { std.sys.Clock } {
     board.finish(2, .Completed, "{\"n\":\"2\"}", "", 2)
 }
 
+/// Keeps the hidden notes that are saved with the conversation.
+layer Frontend.Hears(heard: view std.sync.Mutex<Vec<str>>): Frontend {
+    fn show(event: Event) {
+        if event is .Heard(.Hook(text)) {
+            heard.with { mut all => all.push(text.clone()) }
+        }
+    }
+    fn authorize(call: gambit.providers.ToolCall, limits: Vec<Vec<gambit.tools.Active>>, advice: gambit.permissions.Advice) -> Verdict { .Allow }
+    fn consult(call: gambit.providers.ToolCall) -> gambit.tools.ToolResult { gambit.tools.ToolResult { text: "", ok: false } }
+    fn read_guard(tool: str) -> gambit.permissions.ReadGuard { gambit.permissions.ReadGuard.open() }
+    fn stopped() -> bool { false }
+}
+
 test "the user gets the list at once, and the model only goes on when there is more to do" {
-    provide { std.sys.Host, std.tasks.PoolTasks, Outside.Nothing, Frontend.Free, Model.Lister } {
+    provide { std.sys.Host, std.tasks.PoolTasks, Outside.Nothing, Model.Lister } {
         for (prompt, wanted, count) in [("list", "a=1\nb=2", 4u64), ("list and sum up", "a=1\nb=2\n\nTogether 3.", 6)] {
-            let ran = with_board({ board =>
+            let heard: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new([])
+            let ran = with_board({ board => provide { Frontend.Hears(heard) } {
                 let outcome = scope {
                     let agents = fork { do_both(board) }
                     let outcome = run_prompt(lead(), .Some(board), [], prompt.clone())
@@ -99,8 +113,10 @@ test "the user gets the list at once, and the model only goes on when there is m
                 }
                 assert outcome.text == wanted && outcome.error.is_none() && outcome.steps == 2
                 assert outcome.messages.len() == count && outcome.messages[2].content == .Some(ANSWERED) && outcome.messages[3].content == .Some("a=1\nb=2")
-            })
-            assert ran
+            } })
+            // What stays in the conversation is saved with it, or it would begin otherwise when it is opened again.
+            let saved = std.sync.Mutex.into_inner(move heard)
+            assert ran && saved.contains(MORE) == (count == 6)
         }
     }
 }

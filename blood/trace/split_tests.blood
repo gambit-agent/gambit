@@ -1,0 +1,60 @@
+namespace gambit.trace
+
+priv fn joined(pieces: Vec<Piece>) -> str {
+    let out = ""
+    for piece in pieces {
+        match piece {
+            .Plain(text) | .Small(text) => out.push(text),
+            .Part { text, marks, .. } => out.push(with_marks(text, marks)),
+        }
+    }
+    out
+}
+
+priv fn parts(pieces: Vec<Piece>) -> Vec<str> {
+    let out: Vec<str> = []
+    for piece in pieces {
+        if piece is .Part { text, .. } {
+            out.push(text.clone())
+        }
+    }
+    out
+}
+
+const LONG: str = "0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789"
+
+test "a body is cut at its messages and tools, and is the same again" {
+    let message = "{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"[a, \\\"b\\\"] {${LONG}\\\\\"}]}"
+    let tool = "{\"toolSpec\":{\"name\":\"read\",\"description\":\"${LONG}\"}}"
+    let body = "{\"model\":\"m\",\"instructions\":\"${LONG}\",\"messages\":[${message},{\"role\":\"user\"},${message}],\"toolConfig\":{\"tools\":[${tool}, ${tool}]},\"stream\":true}"
+    let pieces = split(body)
+    assert joined(pieces) == body
+    assert parts(pieces) == ["\"${LONG}\"", message.clone(), message, tool.clone(), " ${tool}"]
+    // A short one stands by itself, between two commas.
+    assert pieces[5] == Piece.Small("{\"role\":\"user\"}") && pieces[4] == Piece.Plain(",") && pieces[6] == Piece.Plain(",")
+}
+
+test "what marks the cache is not part of a part" {
+    let plain = "{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"ä ${LONG}\"}]}"
+    let marked = plain.replace("\"}]}", "\"${MARKS[0]}}]}")
+    let pointed = plain.replace("\"}]}", "\"}${MARKS[1]}]}")
+    let found: Vec<Vec<str>> = []
+    for one in [plain.clone(), marked, pointed] {
+        let body = "{\"messages\":[${one}]}"
+        assert joined(split(body)) == body
+        found.push(parts(split(body)))
+    }
+    assert found[0] == [plain] && found[1] == found[0] && found[2] == found[0]
+    // Words about it in a text are left alone.
+    let said = std.json.encode("${LONG}${MARKS[0]}")
+    assert parts(split("{\"input\":[${said}]}")) == [said]
+    // A letter of several bytes behind it: it stays, because the page could not find the place.
+    let late = "{\"content\":[{\"text\":\"${LONG}\"${MARKS[0]}},{\"text\":\"é\"}]}"
+    assert parts(split("{\"messages\":[${late}]}")) == [late.clone()] && joined(split("{\"messages\":[${late}]}")) == "{\"messages\":[${late}]}"
+}
+
+test "text that is no JSON, or only half of it, comes back as it was" {
+    for body in ["", "{", "[[[", "}}]],", "\"", "{\"a\":\"${LONG}", "{\"a\":[\"${LONG}", "{\"a\":\"\\", "not json ${LONG}"] {
+        assert joined(split(body)) == body
+    }
+}

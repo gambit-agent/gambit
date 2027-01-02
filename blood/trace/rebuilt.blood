@@ -1,0 +1,106 @@
+/// Lines like those of a recording, for requests that were not recorded but whose conversation is saved.
+/// They only ever go into a page, which says so, and never into the files of a recording.
+namespace gambit.trace
+
+/// What is known of a request that was not recorded.
+@derive(std.Eq, std.Show)
+pub struct Rebuilt {
+    /// Names the request, and the one of the same agent before it, or empty.
+    pub span: str,
+    pub before: str = "",
+    /// How many of its messages it has in common with that one, from the first on.
+    pub shared: u64 = 0,
+    /// The messages after those, each as `Pages.message` gives it. Empty when none are saved.
+    pub messages: Vec<str> = [],
+    pub has_messages: bool = true,
+    pub conversation: str,
+    pub purpose: str,
+    pub provider: str = "",
+    pub model: str = "",
+    pub agent: str = "",
+    pub role: str = "",
+    pub title: str = "",
+    pub starter: str = "",
+    pub step: u64 = 0,
+    /// The moment of the last thing that was saved before it. It was sent then or later.
+    pub started: i64 = 0,
+    /// When the last of its tools was done, or 0.
+    pub tools_end: i64 = 0,
+    /// How the numbers were found: `sure`, `unsure`, or `none` when there are none.
+    pub numbers: str = "sure",
+    /// What the user should know about it.
+    pub note: str = "",
+    pub end: End,
+}
+
+/// The lines of a page that is made from what is saved.
+pub struct Pages {
+    hidden: Hidden,
+    seen: Set<str> = Set.new(),
+    requests: Vec<str> = [],
+    parts: Vec<str> = [],
+}
+
+pub fn Pages.new(move hidden: Hidden) -> Pages { Pages { hidden } }
+
+/// Takes in a message, which is JSON, and answers with what stands for it in a request.
+pub fn Pages.message(mut pages: Pages, json: str) -> str {
+    let text = pages.hidden.clean(json)
+    let hash = hash_of(text)
+    if pages.seen.insert(hash.clone()) {
+        pages.parts.push(part_line(hash, text).trim_end().clone())
+    }
+    "{\"part\":\"${hash}\"}"
+}
+
+const HEAD: str = "{\"messages\":["
+const TAIL: str = "]}"
+
+/// Writes down a request with its end.
+pub fn Pages.add(mut pages: Pages, one: Rebuilt) {
+    let request = Request {
+        span: one.span.clone(), started: one.started, provider: one.provider.clone(), model: one.model.clone(), url: "", wire: "saved", conversation: one.conversation.clone(),
+        purpose: one.purpose.clone(), agent: one.agent.clone(), role: one.role.clone(), title: pages.hidden.clean(one.title), starter: one.starter.clone(), step: one.step, body: "", is_mute: !one.has_messages,
+    }
+    let pieces: Vec<str> = []
+    let base: Option<Base> = .None
+    if one.has_messages {
+        if !one.before.is_empty() && one.shared > 0 {
+            // The head, and each message with the comma before the next.
+            base = .Some(Base { span: one.before.clone(), first: one.shared * 2, last: 1 })
+            for message in one.messages {
+                pieces.push("\",\"")
+                pieces.push(message.clone())
+            }
+        } else {
+            pieces.push(std.json.encode(HEAD))
+            for i in 0..one.messages.len() {
+                if i > 0 {
+                    pieces.push("\",\"")
+                }
+                pieces.push(one.messages[i].clone())
+            }
+            pieces.push(std.json.encode(TAIL))
+        }
+    }
+    let more: Vec<(str, str)> = [("gambit.source", "saved"), ("gambit.numbers", one.numbers.clone())]
+    if one.tools_end > 0 {
+        more.push(("gambit.tools_end_unix_nano", std.text.show(one.tools_end)))
+    }
+    if !one.note.is_empty() {
+        more.push(("gambit.note", one.note.clone()))
+    }
+    pages.requests.push(start_line(request, base, pieces, more).trim_end().clone())
+    let end = one.end.clone()
+    pages.requests.push(end_line(End {
+        span: one.span.clone(), text: pages.hidden.clean(end.text), reasoning: pages.hidden.clean(end.reasoning),
+        calls: end.calls.map { call => (call.0.clone(), call.1.clone(), pages.hidden.clean(call.2)) }, ..end
+    }).trim_end().clone())
+}
+
+pub fn Pages.finish(move pages: Pages) -> Recorded { Recorded { requests: pages.requests, parts: pages.parts } }
+
+/// A recording as it can go into a page.
+pub fn Recorded.cleaned(recorded: Recorded, hidden: Hidden) -> Recorded {
+    Recorded { requests: recorded.requests.map { line => hidden.clean(line) }, parts: recorded.parts.map { line => hidden.clean(line) }, damaged: recorded.damaged }
+}

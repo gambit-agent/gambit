@@ -41,6 +41,12 @@ fn set_window(mut ready: gambit.launch.Ready, controls: Controls) {
     ready.agent.window = current_window(controls)
 }
 
+/// Says from when on messages are summarized now.
+fn tell_summaries(line: Line, ready: gambit.launch.Ready) needs { terminal.TermWakeSys, std.sys.Fs } {
+    let reach = ready.agent.reach(ready.agent.model, 0)
+    tell(line, Msg.Summaries { rules: reach.rules.clone(), model: ready.agent.model.clone(), learned: reach.window })
+}
+
 /// Notes the mode to go back to after Plan mode.
 fn keep_mode(controls: Controls) { controls.before_plan.store(controls.mode.load(.Acquire), .Release) }
 
@@ -104,7 +110,11 @@ layer Screen(
             .Heard(letter) => tell(line, Msg.Heard { letter: letter.clone() }),
             .Notice(text) => tell(line, Msg.Note { text: text.clone() }),
             .Warning(text) => tell(line, Msg.Warn { text: text.clone() }),
-            .Spent { usage, context } => tell(line, Msg.Spent { usage, context }),
+            .Spent { usage, context } => {
+                tell(line, Msg.Spent { usage, context })
+                // The file can have been changed since, and the model can have turned a request down.
+                tell_summaries(line, ready)
+            }
         }
     }
 
@@ -211,6 +221,8 @@ fn run_turn(
     let history = messages
     let mode = current_mode(controls)
     ready.brief(session, mode)
+    tell_summaries(line, ready)
+    tell(line, Msg.Recording { is_on: ready.agent.traces })
     board.note_model(ready.agent.model, ready.agent.model_host)
     gambit.guardian.begin_turn(desk.review)
     publish_side(desk, ready)
@@ -672,8 +684,7 @@ pub fn work(
             .ListSessions => {
                 let items: Vec<Choice> = []
                 for summary in gambit.session.list(ready.data_dir, root, true) {
-                    let imported = if summary.imported.is_empty() { "" } else { " · imported from ${summary.imported}" }
-                    items.push(Choice { id: summary.id.clone(), label: summary.title.clone(), detail: "${summary.id[0..8]} · updated ${local_text(summary.updated)} · ${summary.messages} msgs${imported}" })
+                    items.push(session_choice(summary))
                 }
                 tell(line, Msg.Sessions { items })
             }

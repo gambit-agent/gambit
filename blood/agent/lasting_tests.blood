@@ -1,0 +1,206 @@
+namespace gambit.agent
+
+/// Reads a file of about 2,000 tokens in each step. Requests for a note fail with `trouble`, if there is one.
+/// Notes of what it was sent only how long it was, and the summary in it.
+layer Model.Steady(sizes: view std.sync.Mutex<Vec<u64>>, summaries: view std.sync.Mutex<Vec<str>>, notes: view std.sync.Atomic<u64>, files: u64, trouble: Option<gambit.providers.ChatError>): Model {
+    fn step(request: gambit.providers.ChatRequest, shown: bool) -> gambit.providers.Turn fails { gambit.providers.ChatError } {
+        if !shown {
+            let count = bump(notes) + 1
+            if trouble is .Some(why) {
+                fail why.clone()
+            }
+            return gambit.providers.Turn { message: gambit.providers.assistant_message(.Some("note ${count}"), []), usage: gambit.providers.Usage {}, finish_reason: .None, model: .None, reasoning: "" }
+        }
+        let size = gambit.compaction.count_tokens(request.messages) + (request.system.len() + std.json.encode(request.tools).len()) / 4
+        let step = sizes.with { mut all =>
+            all.push(size)
+            all.len()
+        }
+        let first = (request.messages[0].content ?? "").clone()
+        summaries.with { mut all => if gambit.compaction.is_summary(request.messages[0]) && !all.contains(first) { all.push(first) } }
+        let calls: Vec<gambit.providers.ToolCall> = if step > files { [] } else { [gambit.providers.ToolCall { id: "c${step}", kind: "function", function: gambit.providers.FunctionCall { name: "read", arguments: "{\"path\":\"a.txt\"}" } }] }
+        gambit.providers.Turn { message: gambit.providers.assistant_message(.Some(if calls.is_empty() { "done" } else { "reading" }), calls), usage: gambit.providers.Usage {}, finish_reason: .None, model: .None, reasoning: "" }
+    }
+    fn window(id: str) -> u64 { 1_000_000 }
+}
+
+/// What a long turn came to.
+priv struct Long {
+    sizes: Vec<u64>,
+    summaries: Vec<str>,
+    notes: u64,
+    warnings: Vec<str>,
+    done: RunOutcome,
+}
+
+priv fn long_turn(cfg: AgentConfig, history: Vec<gambit.providers.Message>, files: u64, trouble: Option<gambit.providers.ChatError> = .None) -> Long needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    gambit.files.save("/w/a.txt", "${"word ".repeat(19)}word\n".repeat(80)) ?? ()
+    let (sizes, summaries, warnings): (std.sync.Mutex<Vec<u64>>, std.sync.Mutex<Vec<str>>, std.sync.Mutex<Vec<str>>) = (std.sync.Mutex.new([]), std.sync.Mutex.new([]), std.sync.Mutex.new([]))
+    let notes = std.sync.Atomic.new(0u64)
+    let done = provide { Outside.Nothing, Frontend.Warned(warnings), Model.Steady(sizes, summaries, notes, files, trouble) } { run_prompt(cfg, .None, history.clone(), "Read all. CONSTRAINT: change nothing\n\n<turn_context>\nMode: Plan\n</turn_context>") }
+    Long { sizes: std.sync.Mutex.into_inner(move sizes), summaries: std.sync.Mutex.into_inner(move summaries), notes: notes.load(.Relaxed), warnings: std.sync.Mutex.into_inner(move warnings), done }
+}
+
+priv fn steady(system: u64) -> AgentConfig { AgentConfig { keys: gambit.accounts.Keys { data_dir: "/g" }, session: "s", max_steps: 150, system_prompt: "x".repeat(system * 4), ..config("custom:m") } }
+
+test "a limit too small for the instructions gives way to that of the window, and never to none" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live } {
+        let long = long_turn(AgentConfig { window: 120_000, compact: from_tokens(50_000), ..steady(46_000) }, [], 90)
+        assert long.done.error.is_none() && long.done.steps == 91
+        for size in long.sizes {
+            assert size < 102_000
+        }
+        assert long.sizes.any { size => size > 90_000 }
+        // A few tries at the small limit, and then one for each time the window is full.
+        assert long.notes <= MAX_RAPID + 4
+        assert long.warnings.len() == 1 && long.warnings[0].contains("`compactAt`") && long.warnings[0].contains("102000")
+    }
+}
+
+test "a summary that cannot be had is not tried with every step" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live } {
+        let broke = gambit.providers.ChatError.Status { status: 402, detail: "no credits", wait_ms: .None }
+        let far = long_turn(AgentConfig { compact: from_tokens(50_000), ..steady(1_000) }, [], 60, .Some(broke.clone()))
+        assert far.done.error.is_none() && far.done.steps == 61 && far.notes >= 2 && far.notes <= 5
+        // There is much room, so it is not "almost too long".
+        assert far.warnings.len() == 1 && far.warnings[0].starts_with("Older messages could not be summarized") && far.warnings[0].contains("no credits")
+        // Near the end of the window it is, and it is tried again as that fills.
+        let near = long_turn(AgentConfig { window: 60_000, ..steady(1_000) }, [], 60, .Some(broke))
+        assert (near.done.error ?? "").contains("kept as it was") && near.notes >= 3 && near.notes <= 5
+        assert near.warnings[0].starts_with("The conversation is almost too long for the model and could not be summarized")
+    }
+}
+
+test "when it is tried again depends on the steps, or near the end of the window on its growth" {
+    let room = Room { window: 100_000, overhead: 0, failed: .Some((5, 40_000)) }
+    for (at, size, waits) in [(6u64, 50_000u64, true), (14u64, 80_000u64, true), (15u64, 50_000u64, false), (6u64, 85_000u64, false)] {
+        assert room.waits(100_000, 85_000, size, at) == waits
+    }
+    room.failed = .Some((5, 86_000))
+    for (at, size, waits) in [(30u64, 90_000u64, true), (6u64, 91_000u64, false), (6u64, 100_000u64, false)] {
+        assert room.waits(100_000, 85_000, size, at) == waits
+    }
+}
+
+test "a hook that says no is asked again later, not with every step" {
+    let warnings: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new([])
+    let (notes, steps) = (std.sync.Atomic.new(0u64), std.sync.Atomic.new(0u64))
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, Frontend.Warned(warnings), Model.Small(notes, steps) } {
+        let .Ok(plugin) = gambit.plugins.read("p", "p.lua", "plugin.on('PreCompact', function(event) return { block = 'Not now.' } end)") else { assert false; return }
+        let cfg = AgentConfig { hooks: gambit.hooks.Hooks { plugins: [plugin], data_dir: "/d" }, compact: from_tokens(50_000), ..steady(0) }
+        let room = Room { window: 1_000_000, overhead: 0 }
+        let usage = gambit.providers.Usage {}
+        let kept = room.fit(cfg, .None, "custom:m", 1_000_000, talk(50), 52_000, 7, 0, mut usage)
+        assert kept.len() == 100 && room.failed == .Some((7, 52_000)) && room.waits(1_000_000, 850_000, 54_000, 8)
+    }
+    assert std.sync.Mutex.into_inner(move warnings) == ["A hook keeps the conversation from being compacted: Not now."]
+}
+
+test "plan, todos, skills, mode and the user's words are still there after several summaries in a row" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live } {
+        let plan = "/g/plans/s.md"
+        gambit.files.save(plan, "# PLAN-ALPHA\n\nFirst this.")?
+        let skill = "<skill_content name=\"tidy\">\nSKILL-ALPHA\n</skill_content>"
+        let todos = gambit.providers.ToolCall { id: "t", kind: "function", function: gambit.providers.FunctionCall { name: "updateTodos", arguments: "{\"todos\":[{\"content\":\"TODO-ALPHA\",\"status\":\"in_progress\"},{\"content\":\"TODO-BETA\",\"status\":\"pending\"}]}" } }
+        let history: Vec<gambit.providers.Message> = [
+            gambit.providers.user_message("KEEP-A: port 99."), gambit.providers.assistant_message(.Some("ok"), [todos]), gambit.providers.tool_message("t", "Updated."),
+            gambit.providers.user_message(skill), gambit.providers.assistant_message(.Some("ok"), []),
+        ]
+        let base = steady(1_000)
+        let long = long_turn(AgentConfig { compact: from_tokens(50_000), workspace: gambit.tools.Workspace { plan, ..base.workspace.clone() }, ..base }, history, 110)
+        assert long.done.error.is_none() && long.summaries.len() >= 4
+        for summary in long.summaries {
+            for part in ["PLAN-ALPHA", "First this.", "[~] TODO-ALPHA\n[ ] TODO-BETA", "SKILL-ALPHA", "KEEP-A: port 99."] {
+                if !summary.contains(part) {
+                    assert summary == part
+                }
+            }
+        }
+        // The request that is being worked on stays whole, with the mode it was sent in.
+        assert (long.done.messages[1].content ?? "").contains("CONSTRAINT: change nothing") && (long.done.messages[1].content ?? "").contains("Mode: Plan")
+    }
+}
+
+test "a todo list that was emptied is not taken from an older summary" {
+    let old = gambit.providers.user_message("[Context compaction] The following is a summary of the earlier conversation:\n\n<session_state>\n${TODOS}[ ] old\n\nPlan for this conversation (p):\nx\n</session_state>\n\n--- End of summary. The recent messages follow verbatim. ---")
+    assert todo_lines([old.clone()]) == ["[ ] old"] && todo_lines([]).is_empty()
+    let clear = gambit.providers.ToolCall { id: "t", kind: "function", function: gambit.providers.FunctionCall { name: "updateTodos", arguments: "{\"todos\":[]}" } }
+    assert todo_lines([old, gambit.providers.assistant_message(.None, [clear])]).is_empty()
+}
+
+test "a todo that has the words of another section cuts nothing" {
+    let plan = "${PLAN}/g/p.md):\n# Plan\n\n${TODOS}[ ] not a todo"
+    let (first, second) = ("[ ] Document ${PLAN}path): its format", "[~] Say \"${TODOS.trim()}\" in the guide")
+    for (state, lines) in [("${TODOS}${first}\n${second}\n[ ] last\n\n${plan}", 3u64), ("${TODOS}${first}\n${second}\n[ ] last", 3u64), ("Background tasks still running:\n- \"${TODOS.trim()}\" (command task 1)\n\n${TODOS}${first}\n\n${plan}", 1u64), (plan.clone(), 0u64)] {
+        let found = todo_lines([gambit.providers.user_message("[Context compaction] The following is a summary of the earlier conversation:\n\n<session_state>\n${state}\n</session_state>\n\n--- End of summary. The recent messages follow verbatim. ---")])
+        assert found.len() == lines && (lines == 0 || found[0] == first)
+    }
+}
+
+/// Writes `settings` into `config.json` when it has been asked `at` times.
+layer Model.Changing(sizes: view std.sync.Mutex<Vec<u64>>, at: u64, settings: str, files: u64): Model needs { std.sys.Fs } {
+    fn step(request: gambit.providers.ChatRequest, shown: bool) -> gambit.providers.Turn fails { gambit.providers.ChatError } {
+        if !shown {
+            return gambit.providers.Turn { message: gambit.providers.assistant_message(.Some("note"), []), usage: gambit.providers.Usage {}, finish_reason: .None, model: .None, reasoning: "" }
+        }
+        let size = gambit.compaction.count_tokens(request.messages)
+        let step = sizes.with { mut all =>
+            all.push(size)
+            all.len()
+        }
+        if step == at {
+            gambit.files.save("/data/config.json", settings) ?? ()
+        }
+        let calls: Vec<gambit.providers.ToolCall> = if step > files { [] } else { [gambit.providers.ToolCall { id: "c${step}", kind: "function", function: gambit.providers.FunctionCall { name: "read", arguments: "{\"path\":\"a.txt\"}" } }] }
+        gambit.providers.Turn { message: gambit.providers.assistant_message(.Some("x"), calls), usage: gambit.providers.Usage {}, finish_reason: .None, model: .None, reasoning: "" }
+    }
+    fn window(id: str) -> u64 { 200_000 }
+}
+
+test "a limit that is changed while a turn runs counts from its next step on, also for an agent" {
+    for (me, settings) in [("", "{\"compactAt\":\"30%\"}"), ("a1", "{\"compactAt\":60000}"), ("", "{\"models\":{\"custom:m\":{\"compactAt\":\"60k\"}}}")] {
+        let sizes: std.sync.Mutex<Vec<u64>> = std.sync.Mutex.new([])
+        provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live, Outside.Nothing, Frontend.Thrifty, Model.Changing(sizes, 50, settings.clone(), 55) } {
+            gambit.files.save("/w/a.txt", "${"word ".repeat(19)}word\n".repeat(80)) ?? ()
+            assert run_prompt(AgentConfig { data_dir: "/data", me: me.clone(), ..steady(0) }, .None, [], "Read all.").error.is_none()
+        }
+        let all = std.sync.Mutex.into_inner(move sizes)
+        // Nothing was summarized until then, and at once after it.
+        assert all[49] > 90_000 && all[50] < 60_000
+    }
+}
+
+test "a long todo list and a long plan in a small window are cut each by itself, and stay apart" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live } {
+        let plan = "/g/plans/s.md"
+        gambit.files.save(plan, "# PLAN-ALPHA\n\n[ ] a box in the plan\n\n${TODOS}[ ] not a todo\n\n${"word ".repeat(3_000)}")?
+        let items: Vec<str> = []
+        for i in 0..35u64 {
+            items.push("{\"content\":\"T${i}: ${"look at it ".repeat(20)}\",\"status\":\"${if i < 5 { "completed" } else { "pending" }}\"}")
+        }
+        let todos = gambit.providers.ToolCall { id: "t", kind: "function", function: gambit.providers.FunctionCall { name: "updateTodos", arguments: "{\"todos\":[${std.text.join(items, ",")}]}" } }
+        let history: Vec<gambit.providers.Message> = [gambit.providers.user_message("Go."), gambit.providers.assistant_message(.Some("ok"), [todos]), gambit.providers.tool_message("t", "Updated.")]
+        let cfg = AgentConfig { window: 32_768, workspace: gambit.tools.Workspace { plan, ..steady(0).workspace.clone() }, ..steady(1_000) }
+        let long = long_turn(cfg, history, 60)
+        assert long.done.error.is_none() && long.summaries.len() >= 3
+        for summary in long.summaries {
+            let message = gambit.providers.user_message(summary.clone())
+            let lines = todo_lines([message])
+            // All that are open, and how many are done.
+            assert lines.len() == 31 && lines[0].starts_with("[ ] T5: ") && lines[29].starts_with("[ ] T34: ") && lines[30] == "[x] 5 done"
+            assert summary.contains("PLAN-ALPHA") && !lines.any { line => line.contains("plan") || line.contains("not a todo") }
+        }
+        // Without a list, what the plan says is none.
+        let state = session_state(cfg, .None, [], 4_000)
+        assert state.len() <= 4_000 && todo_lines([gambit.providers.user_message("[Context compaction] The following is a summary of the earlier conversation:\n\n<session_state>\n${state}\n</session_state>\n\n--- End of summary. The recent messages follow verbatim. ---")]).is_empty()
+    }
+}
+
+test "a window that was learned counts wherever the limit is asked for" {
+    provide { std.sys.MemFs } {
+        let cfg = steady(0)
+        assert cfg.reach("custom:m", 128_000) == CompactReach { rules: gambit.config.CompactRules {}, window: 128_000, limit: 108_800 }
+        cfg.keys.narrow_window("custom:m", 60_000, 70_000)
+        assert cfg.reach("custom:m", 128_000) == CompactReach { rules: gambit.config.CompactRules {}, window: 60_000, limit: 51_000 } && cfg.reach("custom:m", 0).window == 60_000 && cfg.reach("other", 128_000).window == 128_000
+    }
+}

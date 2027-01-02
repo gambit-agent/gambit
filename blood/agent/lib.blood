@@ -36,8 +36,10 @@ pub enum Event {
     Said { text: str }
     /// A tool call is about to run. `preamble` is the model's one-line reason, when it gave one.
     ToolStart { call: gambit.providers.ToolCall, preamble: Option<str> }
-    /// The tool returned; `output` is what the model sees, and `pictures` go with it.
-    ToolEnd { call: gambit.providers.ToolCall, preamble: Option<str>, output: str, status: ToolStatus, pictures: Vec<gambit.providers.Picture> = [] }
+    /// The tool returned; `output` is what the model sees, and `pictures` go with it. `step` is the one the
+    /// model called it in, or 0, and `made` the call to the letter as it wrote it: a conversation that is
+    /// opened again has to be sent as it was, or the provider has cached it for nothing.
+    ToolEnd { call: gambit.providers.ToolCall, preamble: Option<str>, output: str, status: ToolStatus, pictures: Vec<gambit.providers.Picture> = [], step: u64 = 0, made: Option<gambit.providers.FunctionCall> = .None }
     /// Older messages are being summarized.
     Compacting,
     /// `summary` now stands for all messages but the last `kept` and the request being worked on.
@@ -106,6 +108,7 @@ pub layer Model.Live(keys: view gambit.accounts.Keys, board: view Board): Model 
                 match event {
                     .Text(text) => Frontend.show(Event.Text { text: text.clone() }),
                     .Reasoning(text) => Frontend.show(Event.Reasoning { text: text.clone() }),
+                    .Full => Frontend.show(Event.Warning { text: "The server has no room for more requests at the moment. Gambit waits and tries again for up to half a minute." }),
                     .Again => (),
                 }
             }
@@ -196,6 +199,8 @@ pub struct AgentConfig {
     pub agent_models: Vec<gambit.roles.ModelChoice> = [],
     /// Whether the cache of the conversation is kept by asking again.
     pub keep_cache: gambit.providers.Keep = .Not,
+    /// From when on a conversation is summarized. What `config.json` says by now counts more.
+    pub compact: gambit.config.CompactRules = gambit.config.CompactRules {},
     /// What came with the prompt. Nobody that this run starts gets it.
     pub given: Given = Given {},
     /// The conversation all this is about.
@@ -232,8 +237,16 @@ pub struct AgentConfig {
     pub hooks: gambit.hooks.Hooks = gambit.hooks.Hooks {},
     /// Nobody goes on after this turn, so results have to be waited for.
     pub ends_with_turn: bool = false,
+    /// Nobody is there to follow the run or to answer, so neither it nor its agents are told how to work
+    /// with someone at the screen.
+    pub unattended: Option<gambit.prompt.Unattended> = .None,
     /// The git of Gambit's own calls.
     pub git: gambit.sandbox.Git = gambit.sandbox.Git {},
+    /// Every request to a model is recorded.
+    pub traces: bool = false,
+    /// Which agent started the one that runs, and what its work is called. Empty for the conversation.
+    pub starter: str = "",
+    pub title: str = "",
 }
 
 /// A copy without the user's environment, which is long. See `stow`.
@@ -291,6 +304,8 @@ pub struct RunOutcome {
     pub usage: gambit.providers.Usage,
     /// Tokens of the last request and its answer: how full the model's window is.
     pub context_tokens: u64,
+    /// Steps in which the model was asked. One that is asked again after an error is still one, and one
+    /// that a hook or a limit ended before that is none.
     pub steps: u64,
     pub error: Option<str>,
     /// Set when `error` is a limit of the provider.
@@ -585,10 +600,8 @@ fn restore_tool_pictures(mut messages: Vec<gambit.providers.Message>, move held:
 fn is_about_pictures(answer: Result<gambit.providers.Turn, gambit.providers.ChatError>) -> bool {
     let .Err(error) = answer else { return false }
     let (status, _) = error.status() ?? return false
-    let text = error.text().lower()
     // A request without pictures is shorter too, which says nothing about the model.
-    let is_too_long = text.contains("too long") || text.contains("context length") || text.contains("context window") || text.contains("too many tokens")
-    (status == 400 || status == 404 || status == 415 || status == 422) && !is_too_long
+    (status == 400 || status == 404 || status == 415 || status == 422) && !error.is_too_long()
 }
 
 fn do_call(cfg: AgentConfig, board: Option<Board>, active: Vec<gambit.tools.Active>, call: gambit.providers.ToolCall, picture: str, model: str, messages: Vec<gambit.providers.Message>, upto: u64) -> gambit.tools.ToolResult needs {
@@ -772,6 +785,20 @@ pub fn offered_tools(cfg: AgentConfig, outside: Vec<gambit.providers.ToolDef>, w
     (direct, waiting)
 }
 
+/// What is sent of the system prompt `text` to someone with the tools `offered`, those included that are
+/// only named. It is the same for every step, or the provider would cache nothing.
+pub fn sent_prompt(cfg: AgentConfig, text: str, offered: Vec<str>) -> str {
+    // Agents always have a list of tools, and so has a conversation that is limited. One without a list
+    // that somebody watches keeps every word, and so does a side conversation of it: both have to begin
+    // alike for the cache.
+    let alone = cfg.unattended.clone()
+    if alone is .Some(run) && !cfg.me.is_empty() {
+        // Whoever started an agent reads in the list of tasks what it is doing: the line before its last call.
+        alone = .Some(gambit.prompt.Unattended { shows_reasons: true, ..run.clone() })
+    }
+    if cfg.tools.is_none() && alone.is_none() { text.clone() } else { gambit.prompt.fit(text, offered, alone) }
+}
+
 /// Whatever files the run changes belong to work that begins now.
 pub fn AgentConfig.begin_changes(mut cfg: AgentConfig) needs { std.sys.Clock } {
     if cfg.workspace.changes is .Some(log) {
@@ -852,6 +879,8 @@ pub fn run_prompt(
     let usage = gambit.providers.Usage {}
     let context_tokens: u64 = 0
     let steps: u64 = 0
+    // Those of them in which the model was asked.
+    let asked_steps: u64 = 0
     let first_step: u64 = 0
     let answers: Vec<str> = []
     let error: Option<str> = .None
@@ -889,10 +918,11 @@ pub fn run_prompt(
     if cfg.given.active is .Some(active) {
         limits.add(active)
     }
-    // Agents always have a list of tools, and so has a conversation that is limited. One without a list
-    // keeps every word, and so does a side conversation of it: both have to begin alike for the cache.
-    let system = if cfg.tools.is_none() { cfg.system_prompt.clone() } else { gambit.prompt.fit(cfg.system_prompt, offered) }
+    let system = sent_prompt(cfg, cfg.system_prompt, offered)
     let room = Room { window: cfg.window, overhead: overhead_of(system, tools) }
+    if board is .Some(shared) {
+        room.beginning = shared.beginning(cfg)
+    }
     // Settled once for each model this run really asks.
     let checked_model = ""
     let model_checked = false
@@ -900,6 +930,7 @@ pub fn run_prompt(
     let tools_have_view = tools.any { tool => tool.function.name == "viewImage" }
     let view_tool: Option<gambit.providers.ToolDef> = .None
     let view_checked = false
+    let is_again = false
     while !Frontend.stopped() {
         if steps - first_step >= cfg.max_steps {
             cut_off = true
@@ -918,6 +949,9 @@ pub fn run_prompt(
             break
         }
         steps += 1
+        // The same step once more, after its request was turned down as too long. What belongs to a step
+        // is there already.
+        let is_retry = std.mem.replace(mut is_again, false)
         let has_mail = read_mail(cfg, board, mut messages)
         // The model has answered, and is only asked whether it needs work it would lose. Something new
         // to read makes it a step like any other.
@@ -930,7 +964,7 @@ pub fn run_prompt(
             failure = .Blocked
             break
         }
-        if !plan.note.is_empty() && plan.refused.is_none() {
+        if !plan.note.is_empty() && plan.refused.is_none() && !is_retry {
             if is_told {
                 told_note = letter_text(Letter.Hook { text: plan.note.clone() })
                 messages.push(gambit.providers.user_message(told_note.clone()))
@@ -949,9 +983,18 @@ pub fn run_prompt(
         // Not for the question about running commands: a summary could use up the money or the time, and
         // cost the run the answer it has. If the request is too long, that answer stays.
         if is_made && !is_aside {
-            messages = room.fit(cfg, board, plan.model, step_window, std.mem.take(mut messages), estimated, steps, context_tokens, mut usage)
+            // Lent: a summary may begin like the last request.
+            room.system = std.mem.take(mut system)
+            messages = room.fit(cfg, board, plan.model, room.held_window(cfg, plan.model, step_window), std.mem.take(mut messages), estimated, steps, context_tokens, mut usage)
+            system = std.mem.take(mut room.system)
         }
         if Frontend.stopped() {
+            break
+        }
+        // There is no room left either. Some servers would cut off the beginning without a word.
+        if room.trouble is .Some(why) && is_made && !is_aside && size >= room.held_window(cfg, plan.model, step_window) {
+            error = .Some(no_summary(why))
+            failure = .Other
             break
         }
         // A summary, including one the provider declined, can have used up the budget.
@@ -1012,14 +1055,18 @@ pub fn run_prompt(
             }
         }
         if cfg.answer is .Some(wanted) && hurried.is_some() {
-            hurried_steps += 1
+            // It can also fall due with a request that is made again, and then it was not told yet.
+            let is_told_now = !is_retry || hurried_steps == 0
+            if is_told_now {
+                hurried_steps += 1
+            }
             if hurried_steps > STEPS_TO_ANSWER {
                 // What it would use up from here on is meant for others.
                 error = .Some("it gave no answer when it had to")
                 failure = .Other
                 break
             }
-            if hurried_steps == 1 {
+            if hurried_steps == 1 && is_told_now {
                 messages.push(gambit.providers.user_message(HURRY.clone()))
             }
             // Not at once: with other tools, all that the provider has cached would cost again. Unless
@@ -1038,14 +1085,16 @@ pub fn run_prompt(
             tools: step_tools,
             effort: plan.effort.clone(),
             host: plan.host.clone(),
-            conversation: if cfg.me.is_empty() || cfg.side { cfg.session.clone() } else { "${cfg.session}-${cfg.me}" },
+            conversation: cfg.conversation_key(),
             crowd: if cfg.batch.is_empty() { "" } else { "${cfg.batch} ${plan.model} ${plan.effort ?? ""}" },
             window: step_window,
             snapshot_source: !cfg.side && cfg.me.is_empty(),
             // A hook that decides about requests would not hear of these.
             keep: if cfg.me.is_empty() && !cfg.side && !cfg.hooks.has("PreModel") { cfg.keep_cache } else { .Not },
+            trace: cfg.trace_for(if cfg.side { .Side } else if cfg.me.is_empty() { .Conversation } else { .Agent }, steps),
         }
         let asked = std.perf.now_ns()
+        asked_steps += if is_made && !is_retry { 1 } else { 0 }
         // What it says to the question is not part of the answer when it has nothing to add, so it is
         // shown only when that is known.
         let is_open = delivered.is_none() && !is_told
@@ -1094,6 +1143,21 @@ pub fn run_prompt(
                     usage = gambit.providers.usage_add(usage, paid)
                     spend(cfg, board, purpose, plan.model, paid, 0, host)
                 }
+                if problem.is_too_long() && !is_told && !Frontend.stopped() && has_money(cfg, board, usage.cost) {
+                    let is_shorter = room.retreat(cfg, board, plan.model, problem, step_window, mut messages, steps, context_tokens, mut usage)
+                    if is_shorter || Frontend.stopped() {
+                        // The same step again. What was counted is of the longer conversation.
+                        steps -= 1
+                        context_tokens = 0
+                        is_again = true
+                        continue
+                    }
+                    if room.trouble is .Some(why) {
+                        error = .Some(no_summary(why))
+                        failure = .Provider(problem.clone())
+                        break
+                    }
+                }
                 error = .Some(problem.text())
                 failure = .Provider(problem.clone())
                 break
@@ -1101,6 +1165,13 @@ pub fn run_prompt(
         }
         if board is .Some(shared) {
             shared.note_cache(cfg, true)
+        }
+        // A request that was stopped may not have been read, and one that failed was not taken, even when
+        // the turn goes on without it.
+        if is_made && stand_in.is_none() && !Frontend.stopped() {
+            let sent = if room.last == .Some(steps) { room.overhead + gambit.compaction.count_tokens(messages) } else { estimated }
+            room.accepted(cfg, plan.model, turn.usage.prompt_tokens, sent)
+            room.beginning = .Some(Beginning.of(mut request, blind, turn.usage, std.sys.Clock.wall().ns))
         }
         let paid = turn.counted()
         usage = gambit.providers.usage_add(usage, paid)
@@ -1139,8 +1210,14 @@ pub fn run_prompt(
                 // The question goes, and what the user got is what was said last.
                 messages.truncate(messages.len() - 1)
                 said = list.clone()
-            } else if !said.is_empty() {
-                Frontend.show(Event.Text { text: said.clone() })
+            } else {
+                if was_asked {
+                    // It stays in the conversation, so it is saved with it.
+                    Frontend.show(Event.Heard { letter: Letter.Hook { text: MORE.clone() } })
+                }
+                if !said.is_empty() {
+                    Frontend.show(Event.Text { text: said.clone() })
+                }
             }
         }
         if !is_over && !Frontend.stopped() && (!turn.reasoning.trim().is_empty() || turn.message.original.is_some()) {
@@ -1186,7 +1263,7 @@ pub fn run_prompt(
                 gambit.tools.ToolError { message } => {
                     messages.push(gambit.providers.tool_message(call.id.clone(), message.clone()))
                     Frontend.show(Event.ToolStart { call: call.clone(), preamble: preamble.clone() })
-                    Frontend.show(Event.ToolEnd { call: call.clone(), preamble: preamble.clone(), output: message.clone(), status: .Failed })
+                    Frontend.show(Event.ToolEnd { call: call.clone(), preamble: preamble.clone(), output: message.clone(), status: .Failed, step: steps, made: .Some(call.function.clone()) })
                     preamble = .None
                     continue
                 }
@@ -1245,7 +1322,7 @@ pub fn run_prompt(
             let pictures = std.mem.take(mut result.pictures)
             let shown = pictures.clone()
             messages.push(gambit.providers.Message { pictures, ..gambit.providers.tool_message(call.id.clone(), output.clone()) })
-            Frontend.show(Event.ToolEnd { call: real.clone(), preamble: preamble.clone(), output, status, pictures: shown })
+            Frontend.show(Event.ToolEnd { call: real.clone(), preamble: preamble.clone(), output, status, pictures: shown, step: steps, made: .Some(call.function.clone()) })
             // Only the first call of a step has the step's text as its reason.
             preamble = .None
         }
@@ -1347,7 +1424,11 @@ pub fn run_prompt(
     // The end of a step is a complete point too.
     offer_snapshot(cfg, board, messages)
     let used_up: Option<UsedUp> = if error.is_some() { failure.used_up() } else { .None }
-    RunOutcome { text: given ?? changed ?? std.text.join(answers, "\n\n"), usage, context_tokens, steps, error, used_up, hurried, cut_off, interrupted: Frontend.stopped(), messages }
+    // What was there before this turn is kept as it is, with its own system prompt.
+    if board is .Some(shared) && room.beginning is .Some(last) && last.request.system.is_empty() {
+        shared.keep_beginning(cfg, Beginning { request: gambit.providers.ChatRequest { system: std.mem.take(mut system), ..last.request.clone() }, ..last })
+    }
+    RunOutcome { text: given ?? changed ?? std.text.join(answers, "\n\n"), usage, context_tokens, steps: asked_steps, error, used_up, hurried, cut_off, interrupted: Frontend.stopped(), messages }
 }
 
 /// Whether a member of a team is done with a task by this call.

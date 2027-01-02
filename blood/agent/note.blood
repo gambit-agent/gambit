@@ -1,0 +1,120 @@
+/// Having a model write the note of a compaction.
+namespace gambit.agent
+
+/// Why there is no note, or what it says.
+struct Note {
+    text: Option<str> = .None,
+    /// Why a hook did not want it.
+    held_back: Option<str> = .None,
+    /// What kept the model from answering, when that can pass or be mended.
+    trouble: Option<str> = .None,
+}
+
+/// Whether the same request may go well later, or once the user has seen to the account.
+fn is_for_now(problem: gambit.providers.ChatError) -> bool {
+    let status: u16 = if problem.status() is .Some(told) { told.0 } else { 0 }
+    gambit.teams.can_pass(problem.text()) || status == 401 || status == 402 || status == 403
+}
+
+/// The request for a note that the provider can read from its cache, when there is one.
+fn cheap_note(cfg: AgentConfig, room: Room, window: u64, messages: Vec<gambit.providers.Message>, wanted: gambit.compaction.NoteRequest, spent: f64) -> Option<gambit.providers.ChatRequest> needs { Frontend, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let .Some(last) = room.beginning else { return .None }
+    // One that was just turned down would be turned down again, and a full server has no room for it.
+    if room.is_too_long || room.is_crowded || (cfg.compaction_model ?? cfg.model) != last.request.model {
+        return .None
+    }
+    // It thinks as hard as in the conversation: another effort can be another cache.
+    let plan = plan_request(AgentConfig { model: last.request.model.clone(), model_host: last.request.host.clone(), ..cfg.clone() }, "summary", 0, spent, { => gambit.compaction.count_tokens(messages) })
+    if plan.refused.is_some() {
+        return .None
+    }
+    let size = cfg.keys.counted_like(plan.model, room.overhead + gambit.compaction.count_tokens(messages))
+    let begins = if last.request.system.is_empty() { Beginning { request: gambit.providers.ChatRequest { system: room.system.clone(), ..last.request.clone() }, ..last.clone() } } else { last.clone() }
+    let .Some(request) = begins.ask(plan, window, size, messages, gambit.compaction.note_instruction(wanted), std.sys.Clock.wall().ns) else { return .None }
+    .Some(gambit.providers.ChatRequest { trace: cfg.trace_for(.Summary), ..request })
+}
+
+/// Asks for the note. First with the conversation as it is, when that comes from the provider's cache,
+/// and otherwise, or when that brings none, with an excerpt. `window` is that of the conversation's own
+/// model. When a model turns the request down as too long, it is asked once more with less to read: without
+/// a note, little is left of a conversation. `once`: whoever asks has waited for the server already.
+fn ask_note(
+    cfg: AgentConfig,
+    board: Option<Board>,
+    room: Room,
+    window: u64,
+    messages: Vec<gambit.providers.Message>,
+    wanted: gambit.compaction.NoteRequest,
+    once: bool,
+    mut spent: gambit.providers.Usage,
+) -> Note needs { Frontend, Model, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let model = (cfg.compaction_model ?? cfg.model).clone()
+    let about = AgentConfig { model, model_host: if cfg.compaction_model.is_none() { cfg.model_host.clone() } else { .None }, reasoning_effort: .None, ..cfg.clone() }
+    let less: Option<u64> = .None
+    if cheap_note(cfg, room, window, messages, wanted, spent.cost) is .Some(request) {
+        let asked = std.perf.now_ns()
+        let answer = try Model.step(request, false)
+        tell_answer(cfg, "summary", request.model, answer, std.perf.now_ns() - asked)
+        match answer {
+            .Ok(turn) => {
+                spent = gambit.providers.usage_add(spent, turn.counted())
+                spend(cfg, board, .Summary, request.model, turn.counted(), 0, turn.host)
+                // Whoever calls a tool was going on with the work, and half a note is none.
+                if turn.message.tool_calls.is_empty() && !turn.is_cut_off() && gambit.compaction.is_note(turn.message.content ?? "") {
+                    return Note { text: turn.message.content.clone() }
+                }
+            }
+            .Err(problem) => {
+                if problem is .Billed { usage: paid, host, .. } {
+                    spent = gambit.providers.usage_add(spent, paid)
+                    spend(cfg, board, .Summary, request.model, paid, 0, host)
+                }
+                if is_for_now(problem) && !problem.is_too_long() {
+                    return Note { trouble: .Some("${request.model}: ${problem.text()}") }
+                }
+            }
+        }
+        if Frontend.stopped() || !has_money(cfg, board, spent.cost) {
+            return Note {}
+        }
+    }
+    loop {
+        let plan = plan_request(about, "summary", 0, spent.cost, { => gambit.compaction.count_tokens(messages) })
+        // Whoever does not want the request does not want a poorer summary either.
+        if plan.refused is .Some(why) {
+            return Note { held_back: .Some(why.clone()) }
+        }
+        // Another model may take in less than the one of the conversation.
+        let known = if plan.model == cfg.model { window } else { cfg.window_for(plan.model) }
+        let size = if less is .Some(most) { std.num.min(most, known) } else { known }
+        let request = gambit.providers.ChatRequest { effort: plan.effort.clone(), once, trace: cfg.trace_for(.Summary), ..gambit.compaction.note_request(wanted, plan.model, size) }
+        let sent = (request.system.len() + 3) / 4 + gambit.compaction.count_tokens(request.messages)
+        let asked = std.perf.now_ns()
+        let answer = try Model.step(request, false)
+        tell_answer(cfg, "summary", plan.model, answer, std.perf.now_ns() - asked)
+        match answer {
+            .Ok(turn) => {
+                spent = gambit.providers.usage_add(spent, turn.counted())
+                spend(cfg, board, .Summary, plan.model, turn.counted(), 0, turn.host)
+                cfg.keys.took(plan.model, turn.usage.prompt_tokens, sent)
+                return Note { text: turn.message.content.clone() }
+            }
+            .Err(problem) => {
+                if problem is .Billed { usage: paid, host, .. } {
+                    spent = gambit.providers.usage_add(spent, paid)
+                    spend(cfg, board, .Summary, plan.model, paid, 0, host)
+                }
+                if !problem.is_too_long() || problem.may_be_of_others() {
+                    return Note { trouble: if is_for_now(problem) { .Some("${plan.model}: ${problem.text()}") } else { .None } }
+                }
+                let refused = cfg.keys.counted_like(plan.model, sent)
+                let guess = refused * 3 / 4
+                cfg.keys.narrow_window(plan.model, guess, refused)
+                if less.is_some() || Frontend.stopped() || !has_money(cfg, board, spent.cost) {
+                    return Note {}
+                }
+                less = .Some(guess)
+            }
+        }
+    }
+}
