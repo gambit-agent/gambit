@@ -131,8 +131,8 @@ struct Weaver {
     epoch: u64 = 0,
     /// The messages of each epoch.
     shown: Vec<Vec<str>> = [[]],
-    /// The thinking of an answer and its tokens, by what the provider gets back of it.
-    thoughts: std.Map<str, (str, u64)> = std.Map.new(),
+    /// The thinking in each of `messages` that is shown with it, and its tokens.
+    thoughts: Vec<(str, u64)> = [],
     /// The request whose answer is being read.
     is_open: bool = false,
     last: i64 = 0,
@@ -155,13 +155,9 @@ fn Weaver.close(mut w: Weaver, mut pages: gambit.trace.Pages) {
         if w.found[w.found.len() - 1].entry is .Some(entry) && w.found[w.found.len() - 1].is_sure {
             thought = thought_tokens(entry.output, made)
         }
-        for message in made {
-            if message.original is .Some(original) {
-                let _ = w.thoughts.insert(original.items.clone(), (thinking.clone(), thought))
-            }
-        }
     }
     for i in 0..made.len() {
+        w.thoughts.push(if i == 0 { (thinking.clone(), thought) } else { ("", 0) })
         w.shown[w.epoch].push(pages.message(if i == 0 { message_json(made[i], thinking, thought) } else { message_json(made[i]) }))
     }
     w.messages.append_move(made)
@@ -205,6 +201,9 @@ fn Weaver.take(mut w: Weaver, mut pages: gambit.trace.Pages, record: gambit.sess
             w.open(mut pages, .None, at)
         }
         let own = w.found.len() - 1
+        if w.found[own].records.is_empty() {
+            w.found[own].before = w.shown[w.epoch].len()
+        }
         if !is_tool {
             if w.found[own].entry.is_some() && at - w.found[own].ended > AT_ONCE_NS {
                 w.found[own].is_sure = false
@@ -222,12 +221,16 @@ fn Weaver.take(mut w: Weaver, mut pages: gambit.trace.Pages, record: gambit.sess
         w.close(mut pages)
         w.messages = gambit.compaction.restore(w.messages, record.content, kept)
         w.epoch += 1
+        // Answers are only among the last ones, which are kept as they were. They go back with their thinking.
         let shown: Vec<str> = []
-        for message in w.messages {
-            // What is kept goes back with its thinking.
-            let (thinking, thought): (str, u64) = if message.original is .Some(original) { (w.thoughts.lookup(original.items) ?? ("", 0)).clone() } else { ("", 0) }
-            shown.push(pages.message(message_json(message, thinking, thought)))
+        let thoughts: Vec<(str, u64)> = []
+        for i in 0..w.messages.len() {
+            let from_end = w.messages.len() - i
+            let (thinking, thought): (str, u64) = if w.messages[i].role == "assistant" && from_end <= w.thoughts.len() { w.thoughts[w.thoughts.len() - from_end].clone() } else { ("", 0) }
+            shown.push(pages.message(message_json(w.messages[i], thinking, thought)))
+            thoughts.push((thinking, thought))
         }
+        w.thoughts = thoughts
         w.shown.push(shown)
         w.last = std.num.max(w.last, at)
         return
@@ -236,19 +239,17 @@ fn Weaver.take(mut w: Weaver, mut pages: gambit.trace.Pages, record: gambit.sess
     if made.is_empty() {
         return
     }
-    // Some notes to the model are saved only with its answer, after the usage. They were in the request.
+    // Some notes to the model are saved only with its answer, after the usage. Whether they were in the request
+    // is known when that answer comes: after an empty one they are news.
     let is_part = w.is_open && (record.hidden ?? false) && w.found[w.found.len() - 1].entry.is_some() && w.found[w.found.len() - 1].records.is_empty() && at - w.found[w.found.len() - 1].ended <= AT_ONCE_NS
     if !is_part {
         w.close(mut pages)
     }
     for message in made {
+        w.thoughts.push(("", 0))
         w.shown[w.epoch].push(pages.message(message_json(message)))
     }
     w.messages.append_move(made)
-    if is_part {
-        let own = w.found.len() - 1
-        w.found[own].before = w.shown[w.epoch].len()
-    }
     w.last = std.num.max(w.last, at)
     if record.role == "user" && !(record.hidden ?? false) {
         w.step = 0
