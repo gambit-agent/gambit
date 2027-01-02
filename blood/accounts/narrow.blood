@@ -1,0 +1,130 @@
+/// How much models really take in, as their answers show while the program runs. All agents share it.
+namespace gambit.accounts
+
+/// What is known about one model. Sizes are as the provider counts them, once it has counted one.
+@derive(std.Eq, std.Show)
+struct Proven {
+    id: str,
+    /// What it is held to take after it turned down a request as too long, or 0.
+    most: u64 = 0,
+    /// Whether `most` is only Gambit's own estimate, because the provider had counted nothing yet.
+    is_estimate: bool = false,
+    /// The largest request it took.
+    taken: u64 = 0,
+    /// The last request as the provider counted it, and as Gambit estimates it.
+    counted: u64 = 0,
+    estimated: u64 = 0,
+}
+
+fn place_of(mut cache: SeenCache, id: str) -> u64 {
+    for i in 0..cache.proven.len() {
+        if cache.proven[i].id == id {
+            return i
+        }
+    }
+    cache.proven.push(Proven { id: id.clone() })
+    cache.proven.len() - 1
+}
+
+/// Another agent may be at it, which takes no time.
+const TRIES: u64 = 8
+
+/// Notes that a model took a request. `counted` is what the provider says it was, or 0, and `estimated`
+/// what Gambit thinks. A model that takes more than it was held to take is held to take that.
+pub fn Keys.took(keys: Keys, id: str, counted: u64, estimated: u64) {
+    if keys.cache == 0 {
+        return
+    }
+    // Some servers say any number.
+    let is_counted = counted > 0 && counted <= estimated * 4 && estimated <= counted * 4
+    for _ in 0..TRIES {
+        if std.hot.try_with_box_mut(keys.cache, { mut cache: SeenCache =>
+            let at = place_of(mut cache, id)
+            if is_counted {
+                if cache.proven[at].counted == 0 {
+                    cache.proven[at].taken = 0
+                }
+                if cache.proven[at].is_estimate {
+                    cache.proven[at].most = cache.proven[at].most * counted / std.num.max(estimated, 1)
+                    cache.proven[at].is_estimate = false
+                }
+                cache.proven[at].counted = counted
+                cache.proven[at].estimated = estimated
+                cache.proven[at].taken = std.num.max(cache.proven[at].taken, counted)
+            } else if cache.proven[at].counted == 0 {
+                cache.proven[at].taken = std.num.max(cache.proven[at].taken, estimated)
+            }
+            if cache.proven[at].most > 0 {
+                cache.proven[at].most = std.num.max(cache.proven[at].most, cache.proven[at].taken)
+            }
+        }) is .Some(_) {
+            return
+        }
+    }
+}
+
+/// What the provider is likely to count for a request that Gambit takes for `estimated` tokens.
+pub fn Keys.counted_like(keys: Keys, id: str, estimated: u64) -> u64 {
+    let known = keys.proven(id)
+    if known.counted == 0 { estimated } else { estimated * known.counted / std.num.max(known.estimated, 1) }
+}
+
+/// Notes that a model turned down a request of `refused` tokens and is now held to take no more than
+/// about `size`, both in the measure of `counted_like`. Never less than it has already taken, unless
+/// what it turned down was clearly smaller than that: then the server was started anew with less.
+pub fn Keys.narrow_window(keys: Keys, id: str, size: u64, refused: u64) {
+    if keys.cache == 0 || size == 0 {
+        return
+    }
+    for _ in 0..TRIES {
+        if std.hot.try_with_box_mut(keys.cache, { mut cache: SeenCache =>
+            let at = place_of(mut cache, id)
+            if refused < cache.proven[at].taken * 4 / 5 {
+                cache.proven[at].taken = 0
+            }
+            let least = std.num.max(size, cache.proven[at].taken)
+            if cache.proven[at].most == 0 || least < cache.proven[at].most {
+                cache.proven[at].most = least
+                cache.proven[at].is_estimate = cache.proven[at].counted == 0
+            }
+        }) is .Some(_) {
+            return
+        }
+    }
+}
+
+fn Keys.proven(keys: Keys, id: str) -> Proven {
+    for _ in 0..(if keys.cache == 0 { 0 } else { TRIES }) {
+        let found: Option<Proven> = std.hot.try_with_box_mut(keys.cache, { mut cache: SeenCache =>
+            for one in cache.proven {
+                if one.id == id {
+                    return one.clone()
+                }
+            }
+            Proven { id: id.clone() }
+        })
+        if found is .Some(one) {
+            return one.clone()
+        }
+    }
+    Proven { id: id.clone() }
+}
+
+/// `window`, or less when the model has turned down a request that should have fit. 0 stands for a
+/// window that nobody knows.
+pub fn Keys.proven_window(keys: Keys, id: str, window: u64) -> u64 {
+    let most = keys.proven(id).most
+    if most == 0 || (window > 0 && window < most) { window } else { most }
+}
+
+/// Drops what was learned about the models of a provider: another server can be behind it now.
+fn Keys.forget_proven(keys: Keys, provider: gambit.providers.Provider) {
+    if keys.cache == 0 {
+        return
+    }
+    for _ in 0..TRIES {
+        if std.hot.try_with_box_mut(keys.cache, { mut cache: SeenCache => cache.proven.retain { one => gambit.providers.model_name(one.id).provider != provider } }) is .Some(_) {
+            return
+        }
+    }
+}
