@@ -80,6 +80,24 @@ pub fn draw_trust(s: TrustState, mut v: tui.View<TrustAnswer>) {
     }
 }
 
+/// Shows the question, and tells the terminal that it waits for an answer.
+fn show_trust(mut s: TrustState, mut v: tui.View<TrustAnswer>) needs { std.sys.Stdio, std.os.Libc } {
+    draw_trust(s, mut v)
+    s.signal.tell(.AsksPermission)
+}
+
+fn hear_trust(mut s: TrustState, ev: terminal.Event, bytes: [u8]) -> tui.Action needs { std.sys.Stdio } {
+    let action = match ev {
+        .Key { code, mods, kind, .. } => trust_key(mut s, tui.KeyEvent { code, mods, kind }),
+        .Unknown(span) => if s.signal.hear(span, bytes) { tui.Action.Redraw } else { tui.Action.None },
+        _ => tui.Action.None,
+    }
+    if action == tui.Action.Quit {
+        s.signal.end()
+    }
+    action
+}
+
 /// Asks on a screen of its own.
 fn ask_trust(theme: Look, root: str, files: Vec<str>) -> TrustAnswer needs {
     std.sys.Env,
@@ -97,22 +115,13 @@ fn ask_trust(theme: Look, root: str, files: Vec<str>) -> TrustAnswer needs {
     defer terminal.WakeChannel.close(move wake)
     let inbox = std.sync.Channel.new<TrustAnswer>(0)
     let _ = tui.run(mut rt, mut state, config, wake, inbox,
-        { mut s, mut v => {
-            draw_trust(s, mut v)
-            s.signal.tell(.AsksPermission)
-        } },
+        { mut s, mut v => show_trust(mut s, mut v) },
         { mut s, move answer => {
             s.answer = answer
             s.signal.end()
             tui.Action.Quit
         } },
-        { mut s, ev, _ => {
-            let action = if ev is .Key { code, mods, kind, .. } { trust_key(mut s, tui.KeyEvent { code, mods, kind }) } else { tui.Action.None }
-            if action == tui.Action.Quit {
-                s.signal.end()
-            }
-            action
-        } },
+        { mut s, ev, bytes => hear_trust(mut s, ev, bytes) },
     )
     std.sync.Channel.close(inbox)
     let _ = std.sync.Channel.into_vec<TrustAnswer>(move inbox)

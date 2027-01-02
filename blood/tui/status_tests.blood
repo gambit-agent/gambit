@@ -162,3 +162,64 @@ test "the terminal is told only what is new, and nothing else than a terminal is
         assert told == if is_tty { "${status_text(.Idle)}${status_text(.Working)}${status_clear_text()}" } else { "" }
     }
 }
+
+test "a side conversation that fails at once is not missed, and no success hides a failure" {
+    let s = at_rest()
+    s.side = "side-1"
+    s.side_count = 1
+    s.tasks = [work_of(.Side, .Failed)]
+    follow_side(mut s)
+    assert moment_of(s) == .Failed
+    // The same in both orders: the turn failed first, or the side conversation did.
+    for (side, error) in [(gambit.agent.TaskStatus.Completed, Option.Some("no")), (gambit.agent.TaskStatus.Failed, .None)] {
+        let s = at_rest()
+        s.side = "side-1"
+        begin_turn(mut s, .Continue)
+        s.tasks = [work_of(.Side, .Running)]
+        follow_side(mut s)
+        if error.is_some() {
+            ended(mut s, error, false)
+        }
+        s.tasks = [work_of(.Side, side)]
+        follow_side(mut s)
+        if error.is_none() {
+            ended(mut s, error, false)
+        }
+        assert moment_of(s) == .Failed
+    }
+}
+
+test "every frame tells the terminal how things stand, and leaving takes it back" {
+    let s = at_rest()
+    let app = tui.TestApp.new<Msg>(80, 24)
+    let told = provide { std.sys.Stdio.Capture, std.os.Libc } {
+        std.sys.Stdio.Capture.set_tty(true)
+        let _ = app.draw({ mut v => draw_and_tell(mut s, mut v) })
+        begin_turn(mut s, .Continue)
+        let _ = app.draw({ mut v => draw_and_tell(mut s, mut v) })
+        assert !is_leaving(mut s, tui.Action.Redraw)
+        assert is_leaving(mut s, tui.Action.Quit)
+        // Opened for a sign-in alone, and that is closed.
+        s.signal.told = .Some(.Idle)
+        s.only_connects = true
+        assert is_leaving(mut s, tui.Action.None)
+        std.sys.Stdio.Capture.stdout_text() ?? "?"
+    }
+    assert told == "${status_text(.Idle)}${status_text(.Working)}${status_clear_text()}${status_clear_text()}"
+}
+
+test "the question of trust waits for the user, also after a stop" {
+    let s = TrustState { theme: THEMES[0].look(), root: "~/x", files: [] }
+    let app = tui.TestApp.new<TrustAnswer>(80, 24)
+    let told = provide { std.sys.Stdio.Capture, std.os.Libc } {
+        std.sys.Stdio.Capture.set_tty(true)
+        let _ = app.draw({ mut v => show_trust(mut s, mut v) })
+        let reply = std.bytes.of_str("\u{1b}]7501;?\u{1b}\\")
+        assert hear_trust(mut s, .Unknown(std.bytes.Span { off: 0, len: reply.len().to_u32() }), reply) == tui.Action.Redraw
+        let _ = app.draw({ mut v => show_trust(mut s, mut v) })
+        assert hear_trust(mut s, .Key { code: 'x', mods: 0, kind: terminal.KEY_PRESS }, []) == tui.Action.None
+        assert hear_trust(mut s, .Key { code: 'n', mods: 0, kind: terminal.KEY_PRESS }, []) == tui.Action.Quit
+        std.sys.Stdio.Capture.stdout_text() ?? "?"
+    }
+    assert told == "${status_text(.AsksPermission)}${status_text(.AsksPermission)}${status_clear_text()}"
+}

@@ -25,6 +25,8 @@ pub struct Signal {
     pub counts: bool = true,
     /// The side conversation was at work when the board was looked at last.
     pub side_works: bool = false,
+    /// The number of the side conversation whose end was taken in.
+    pub side_ended: Option<u64> = .None,
     /// What the terminal was told last.
     pub told: Option<Moment> = .None,
     /// Blood takes the status back whenever it gives the terminal back.
@@ -90,9 +92,16 @@ pub fn status_clear_text() -> str {
     std.text.from_utf8_lossy(out.view_of())
 }
 
-/// Whether the terminal answers that it knows the status. The question is asked again when Gambit goes on
-/// after a stop, so the answer also means that the terminal has to be told again.
-fn asks_for_status(reply: [u8]) -> bool { std.bytes.starts_with(reply, std.bytes.of_str("\u{1b}]7501;?")) }
+/// Takes in an answer of the terminal. True when it says that it knows the status: the question is asked again
+/// when Gambit goes on after a stop, so the terminal has to be told again.
+pub fn Signal.hear(mut signal: Signal, reply: std.bytes.Span, bytes: [u8]) -> bool {
+    let off = reply.off.to_u64()
+    let is_answer = std.bytes.starts_with(bytes[off..off + reply.len.to_u64()], std.bytes.of_str("\u{1b}]7501;?"))
+    if is_answer {
+        signal.told = .None
+    }
+    is_answer
+}
 
 /// The user is there and has seen how the last work ended. True when that changes what the terminal shows.
 pub fn note_seen(mut s: AppState) -> bool { std.mem.replace(mut s.signal.outcome, .Idle) != .Idle }
@@ -100,10 +109,34 @@ pub fn note_seen(mut s: AppState) -> bool { std.mem.replace(mut s.signal.outcome
 /// A side conversation has no turn whose end would tell how it went, so its task does.
 pub fn follow_side(mut s: AppState) {
     let status: gambit.agent.TaskStatus = if task_of(s, s.side) is .Some(task) { task.status } else { .Cancelled }
-    let has_worked = std.mem.replace(mut s.signal.side_works, !status.is_over())
-    if has_worked && status is .Completed | .Failed {
-        s.signal.outcome = if status is .Completed { .Done } else { .Failed }
+    s.signal.side_works = !status.is_over()
+    if s.signal.side_works {
+        s.signal.side_ended = .None
+    } else if status is .Completed | .Failed && s.signal.side_ended != .Some(s.side_count) {
+        // By its number, because one that fails at once is never seen at work.
+        s.signal.side_ended = .Some(s.side_count)
+        // A turn that failed meanwhile is still news.
+        if status is .Failed || s.signal.outcome != .Failed {
+            s.signal.outcome = if status is .Failed { .Failed } else { .Done }
+        }
     }
+}
+
+/// Draws the screen, and tells the terminal how things stand. Call it after the board was read: the end of an
+/// agent and its report come together there, so "done" does not flash up between them.
+fn draw_and_tell(mut s: AppState, mut v: tui.View<Msg>) needs { std.sys.Stdio, std.os.Libc } {
+    draw(mut s, mut v)
+    follow_side(mut s)
+    s.signal.tell(moment_of(s))
+}
+
+/// Whether Gambit ends after an event. Then the terminal is told, too.
+fn is_leaving(mut s: AppState, action: tui.Action) -> bool needs { std.sys.Stdio } {
+    if action != tui.Action.Quit && !is_done_connecting(s) {
+        return false
+    }
+    s.signal.end()
+    true
 }
 
 /// Tells the terminal how things stand, when that is news. Call it where frames are written, or it ends up
