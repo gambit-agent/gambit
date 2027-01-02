@@ -61,6 +61,49 @@ test "a conversation that is opened again is sent to the letter as it was" {
     let _ = std.sync.Mutex.into_inner(move step)
 }
 
+/// Three calls in one step, of which the second is stopped by the user.
+layer Model.Calls: gambit.agent.Model {
+    fn step(request: gambit.providers.ChatRequest, shown: bool) -> gambit.providers.Turn fails { gambit.providers.ChatError } {
+        let calls = ["first", "second", "third"].map { name => gambit.providers.ToolCall { id: name.clone(), kind: "function", function: gambit.providers.FunctionCall { name: "mcp__docs__${name}", arguments: "{}" } } }
+        gambit.providers.Turn { message: gambit.providers.assistant_message(.None, calls), usage: gambit.providers.Usage {}, finish_reason: .None, model: .None, reasoning: "" }
+    }
+    fn window(id: str) -> u64 { 0 }
+}
+
+layer Outside.Stops(is_stopped: view std.sync.Mutex<bool>): gambit.agent.Outside {
+    fn tools() -> Vec<gambit.providers.ToolDef> { ["first", "second", "third"].map { name => gambit.providers.tool_def("mcp__docs__${name}", "", "{\"type\":\"object\"}") } }
+    fn run(call: gambit.providers.ToolCall) -> Option<gambit.tools.ToolResult> {
+        if !call.function.name.ends_with("second") {
+            return .Some(gambit.tools.ToolResult { text: "done", ok: true })
+        }
+        is_stopped.with { mut now => now = true }
+        .Some(gambit.tools.ToolResult { text: "Stopped by the user.\npart", ok: false })
+    }
+    fn changed(path: str) {}
+    fn errors(is_last: bool) -> Option<str> { .None }
+}
+
+layer Frontend.SavesAndStops(session: view Session, is_stopped: view std.sync.Mutex<bool>): gambit.agent.Frontend needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    fn show(event: gambit.agent.Event) { session.add_event(event) ?? () }
+    fn authorize(call: gambit.providers.ToolCall, limits: Vec<Vec<gambit.tools.Active>>, advice: gambit.permissions.Advice) -> gambit.agent.Verdict { .Allow }
+    fn consult(call: gambit.providers.ToolCall) -> gambit.tools.ToolResult { gambit.tools.ToolResult { text: "", ok: false } }
+    fn read_guard(tool: str) -> gambit.permissions.ReadGuard { gambit.permissions.ReadGuard.open() }
+    fn stopped() -> bool { is_stopped.with { mut now => now } }
+}
+
+test "what a stopped call had printed is sent again, too" {
+    let is_stopped = std.sync.Mutex.new(false)
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live, Outside.Stops(is_stopped), Model.Calls } {
+        let session = Session { id: "s", data_dir: "/data", project: "/w" }
+        let _ = session.add_prompt("go", "Time: now", []) ?? ""
+        let outcome = provide { Frontend.SavesAndStops(session, is_stopped) } { gambit.agent.run_prompt(gambit.agent.AgentConfig { workspace: gambit.tools.Workspace { root: "/w" }, model: "m", max_steps: 20 }, .None, [], with_context("go", "Time: now")) }
+        let results = outcome.messages.filter({ message => message.role == "tool" }).map { message => message.content.clone() ?? "" }
+        assert results == ["done", "Stopped by the user.\npart", gambit.agent.CANCELLED_RESULT.clone()]
+        assert to_messages(session.records() ?? []) == outcome.messages
+    }
+    let _ = std.sync.Mutex.into_inner(move is_stopped)
+}
+
 /// How many calls each message of the model has.
 priv fn sizes(messages: Vec<gambit.providers.Message>) -> Vec<u64> { messages.filter({ message => message.role == "assistant" }).map { message => message.tool_calls.len() } }
 
