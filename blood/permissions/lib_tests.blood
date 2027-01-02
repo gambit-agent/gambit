@@ -118,10 +118,10 @@ test "searches leave out what may not be read, by either name" {
     provide { std.sys.MemFs } {
         std.sys.Fs.make_dir_all("/w")?
         let guard = ReadGuard.new(here(), [Rule { action: .Deny, text: "Read(.env)", source: .Here }, Rule { action: .Deny, text: "Edit(a.ts)", source: .Here }, Rule { action: .Ask, text: "Read(b.ts)", source: .Here }, Rule { action: .Deny, text: "Read(/secret/**)", source: .Here }], "grep")
-        assert guard.denied.len() == 2
         assert !guard.allows(".env", "/w/.env") && !guard.allows("web/.env", "/w/web/.env")
         assert !guard.allows("linked/x", "/secret/x") && !guard.allows("innocent.txt", "/w/.env")
-        assert guard.allows("a.ts", "/w/a.ts") && guard.allows("b.ts", "/w/b.ts")
+        // A rule about changes says nothing here, and one that asks keeps a file back until it has asked.
+        assert guard.allows("a.ts", "/w/a.ts") && !guard.allows("b.ts", "/w/b.ts") && guard.asked_about("b.ts", "/w/b.ts").allows("b.ts", "/w/b.ts")
         assert ReadGuard.open().allows(".env", "/w/.env") && !ReadGuard.shut().allows("a.ts", "/w/a.ts")
     }
 }
@@ -318,6 +318,8 @@ test "hooks advise, and the user's rules come first" {
         assert said.action == Action.Ask && said.rule == "${first}; ${far}" && !told_to_model(said.rule).contains("private") && told_to_model(said.rule).starts_with(first)
     }
     assert heed(.None, Advice { asks: true, reason: far.clone(), leaves: far.clone() }) == .Some(Ruling { action: .Ask, rule: far.clone() })
+    // A name can have the words of the other label.
+    assert told_to_model(reading_at("/home/u/private/${LOOKING}/a.md")) == READING && told_to_model(looking_at("/home/u/private/${READING}/a.png")) == LOOKING
     assert told_to_model(LEAVING) == LEAVING && told_to_model("Read(/tmp/**)") == "Read(/tmp/**)"
 }
 
@@ -526,6 +528,29 @@ test "when the sandbox is on but unavailable, commands are refused with the reas
     assert decide(Mode.AutoAccept, .None, gambit.tools.CallFacts { tool: "read", paths: ["a"], sandbox: gambit.sandbox.State.Unavailable { reason: "no sandbox on this system: test" } }) == Outcome.Allow
 }
 
+test "a search leaves out what is forbidden and what a rule asks about" {
+    provide { std.sys.MemFs } {
+        for folder in ["/w", "/disk/keys", "/home/me"] {
+            std.sys.Fs.make_dir_all(folder)?
+        }
+        std.sys.Fs.symlink("/disk/keys", "/home/me/keys")?
+        let rules: Vec<Rule> = [
+            Rule { action: .Deny, text: "Read(~/private/**)", source: .Here }, Rule { action: .Deny, text: "Read(~/keys/**)", source: .Here }, Rule { action: .Deny, text: "Read(**/hidden/**)", source: .Here },
+            Rule { action: .Ask, text: "Read(~/mail/**)", source: .Here }, Rule { action: .Ask, text: "Read(drafts/**)", source: .Here },
+        ]
+        let guard = ReadGuard.new(Place { root: "/w", home: .Some("/home/me") }, rules, "grep")
+        for (path, is_free, asks) in [("/home/me/a", true, false), ("/home/me/private/a", false, false), ("/disk/keys/a", false, false), ("/home/me/x/hidden/a", false, false), ("/home/me/mail/a", false, true), ("/w/drafts/a", false, true), ("/w/a", true, false)] {
+            assert guard.allows(path, path) == is_free && guard.asks(path, path) == asks
+        }
+        // The question was about this folder.
+        let asked = guard.asked_about("/home/me/mail/2026", "/home/me/mail/2026")
+        assert asked.allows("/home/me/mail/2026/a", "/home/me/mail/2026/a") && !asked.allows("/home/me/private/a", "/home/me/private/a") && asked.asks("drafts/a", "/w/drafts/a")
+        // About one file it says nothing of the others.
+        let one = guard.asked_about("drafts/a", "/w/drafts/a")
+        assert one.allows("drafts/a", "/w/drafts/a") && one.asks("drafts/b", "/w/drafts/b") && one.asks("/home/me/mail/a", "/home/me/mail/a")
+    }
+}
+
 test "a rule about one name of a file holds for the other" {
     provide { std.sys.MemFs } {
         for folder in ["/w/src", "/w/real", "/home/u/dev/skill", "/home/u/.agents/skills", "/disk/keys[1]"] {
@@ -555,9 +580,11 @@ test "a rule about one name of a file holds for the other" {
 
 test "what stops something does not go by capitals, on any system" {
     provide { std.sys.MemFs } {
-        for (pattern, path) in [(".env", ".ENV"), ("secrets/**", "Secrets/a.md"), ("~/.ssh/**", "/home/u/.SSH/id"), ("/home/u/keys", "/HOME/u/Keys/a")] {
+        for (pattern, path) in [(".env", ".ENV"), ("secrets/**", "Secrets/a.md"), ("~/.ssh/**", "/home/u/.SSH/id"), ("/home/u/keys", "/HOME/u/Keys/a"), ("über/**", "ÜBER/a.txt"), ("Über/É*.md", "über/été.md"), ("ΟΔΟΣ", "οδος/a"), ("οδος", "ΟΔΟΣ/a"), ("**/ж*/**", "x/Жук/a"), ("~/日本É", "/home/u/日本é")] {
             assert is_named(here(), pattern, names_of(here(), path), true)
+            assert !ReadGuard.new(here(), [Rule { action: .Deny, text: "Read(${pattern})", source: .Here }], "grep").allows(path, path)
         }
+        assert !is_named(here(), "über/**", names_of(here(), "uber/a.txt"), true)
         assert is_named(here(), "Docs/**", names_of(here(), "docs/a.md"), false) == !(std.os.target() is .Linux)
         assert evaluate(here(), [], gambit.tools.CallFacts { tool: "write", paths: [".GAMBIT/Permissions.json"] }) is .Some(said) && said.action == Action.Ask
     }

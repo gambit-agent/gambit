@@ -127,15 +127,20 @@ pub struct Place {
 }
 
 /// Linux tells `.ENV` from `.env`, but not on every disk: those of Windows do not. So a rule that `stops` something
-/// does not go by that.
+/// does not go by that, for any letter; see `same_letters`.
 fn parse_glob(text: str, stops: bool) -> walk.Glob {
-    if std.os.target() is .Linux && !stops { walk.Glob.parse(text) } else { walk.Glob.parse_case_insensitive(text) }
+    if stops { walk.Glob.parse(same_letters(text)) } else if std.os.target() is .Linux { walk.Glob.parse(text) } else { walk.Glob.parse_case_insensitive(text) }
 }
+
+/// A text in which large and small letters are the same. By way of the large ones, because several small letters
+/// can have one, such as the two forms of a Greek `σ`.
+fn same_letters(text: str) -> str { std.text.lower(text.upper()) }
 
 /// A path rule, ready to compare many files with it.
 struct PathRule {
     itself: walk.Glob,
     inside_it: walk.Glob,
+    stops: bool,
     is_absolute: bool,
     is_anchored: bool,
 }
@@ -169,7 +174,7 @@ fn PathRule.new(home: Option<str>, pattern: str, stops: bool = false) -> Option<
     let is_anchored = is_absolute || has_folder(written)
     // A leading slash ties a glob to where the path starts.
     let glob = if is_anchored { if base.starts_with("/") { base.clone() } else { "/${base}" } } else { "**/${base}" }
-    .Some(PathRule { itself: parse_glob(glob, stops), inside_it: parse_glob("${glob}/**", stops), is_absolute, is_anchored: is_anchored && !(stops && written.starts_with("**/")) })
+    .Some(PathRule { itself: parse_glob(glob, stops), inside_it: parse_glob("${glob}/**", stops), stops, is_absolute, is_anchored: is_anchored && !(stops && written.starts_with("**/")) })
 }
 
 /// All that a pattern can mean. One that allows means what a call would mean by it. One that denies or asks
@@ -251,10 +256,14 @@ fn as_pattern(path: str) -> str {
 struct FileName {
     full: str,
     from_root: Option<str>,
+    /// The same as the rules that stop something compare it.
+    alike: (str, str),
 }
 
 fn FileName.new(root: str, path: str) -> FileName {
-    FileName { full: gambit.paths.to_slash(path), from_root: if gambit.paths.contains(root, path) { .Some(gambit.paths.display(root, path)) } else { .None } }
+    let full = gambit.paths.to_slash(path)
+    let from_root: Option<str> = if gambit.paths.contains(root, path) { .Some(gambit.paths.display(root, path)) } else { .None }
+    FileName { alike: (same_letters(full), same_letters(from_root ?? full.clone())), full, from_root }
 }
 
 fn PathRule.matches(rule: PathRule, file: FileName) -> bool {
@@ -262,7 +271,12 @@ fn PathRule.matches(rule: PathRule, file: FileName) -> bool {
     if !rule.is_absolute && rule.is_anchored && file.from_root.is_none() {
         return false
     }
-    let name = if rule.is_absolute { file.full.clone() } else { file.from_root ?? file.full.clone() }
+    let name = match (rule.stops, rule.is_absolute) {
+        (true, true) => file.alike.0.clone(),
+        (true, false) => file.alike.1.clone(),
+        (false, true) => file.full.clone(),
+        (false, false) => file.from_root ?? file.full.clone(),
+    }
     let from_start = if name.starts_with("/") { name[1..].clone() } else { name }
     rule.itself.matches(from_start, .File) || rule.inside_it.matches(from_start, .File)
 }
@@ -478,6 +492,11 @@ pub struct ReadGuard {
     /// Folders that rules are measured from, as written and after following links.
     roots: Vec<(str, str)> = [],
     denied: Vec<PathRule> = [],
+    /// Files the user wants to be asked about; see `ReadGuard.asked_about`.
+    asking: Vec<PathRule> = [],
+    /// Those of them that have asked already about `approved`. They still hold for every other file.
+    answered: Vec<PathRule> = [],
+    approved: str = "",
     /// Skills that are links, and where each really is.
     linked: Vec<(str, str)> = [],
     is_shut: bool = false,
@@ -492,14 +511,17 @@ pub fn ReadGuard.shut() -> ReadGuard { ReadGuard { is_shut: true } }
 /// `tool` is the one that asks: a rule for another says nothing about what it may show.
 fn ReadGuard.new(place: Place, rules: Vec<Rule>, tool: str) -> ReadGuard needs { std.sys.Fs } {
     let denied: Vec<PathRule> = []
+    let asking: Vec<PathRule> = []
     for rule in rules {
         let (name, limit) = split_rule(rule.text)
-        if rule.action == Action.Deny && limit is .Some(pattern) && one_of(tool, rule_tools(name)) {
-            denied.append_move(PathRule.all(place, pattern, true))
+        if rule.action != Action.Allow && limit is .Some(pattern) && one_of(tool, rule_tools(name)) {
+            let covered = PathRule.all(place, pattern, true)
+            if rule.action == Action.Deny { denied.append_move(covered) } else { asking.append_move(covered) }
         }
     }
-    let guard = ReadGuard { start: if place.start.is_empty() { place.root.clone() } else { place.start.clone() }, denied, linked: if denied.is_empty() { [] } else { gambit.skills.linked_folders(place.shelves) } }
-    if !guard.denied.is_empty() {
+    let is_empty = denied.is_empty() && asking.is_empty()
+    let guard = ReadGuard { start: if place.start.is_empty() { place.root.clone() } else { place.start.clone() }, denied, asking, linked: if is_empty { [] } else { gambit.skills.linked_folders(place.shelves) } }
+    if !is_empty {
         let folders = place.beyond.clone()
         folders.push(place.root.clone())
         for folder in folders {
@@ -509,11 +531,27 @@ fn ReadGuard.new(place: Place, rules: Vec<Rule>, tool: str) -> ReadGuard needs {
     guard
 }
 
-/// Whether no rule keeps a file from being read. `name` is its path from the workspace, `real` where
-/// it is after following links.
-pub fn ReadGuard.allows(guard: ReadGuard, name: str, real: str) -> bool {
-    if guard.is_shut || guard.denied.is_empty() {
-        return !guard.is_shut
+/// Whether no rule keeps a file from being shown without a question. `name` is its path from the workspace,
+/// `real` where it is after following links.
+pub fn ReadGuard.allows(guard: ReadGuard, name: str, real: str) -> bool { !guard.is_shut && !guard.names_one(guard.denied, name, real) && !guard.wants_to_ask(name, real) }
+
+/// Whether only a question is missing for a file that `allows` keeps back.
+pub fn ReadGuard.asks(guard: ReadGuard, name: str, real: str) -> bool { !guard.is_shut && !guard.names_one(guard.denied, name, real) && guard.wants_to_ask(name, real) }
+
+fn ReadGuard.wants_to_ask(guard: ReadGuard, name: str, real: str) -> bool {
+    guard.names_one(guard.asking, name, real) || (!guard.answered.is_empty() && !gambit.paths.contains(guard.approved, real) && guard.names_one(guard.answered, name, real))
+}
+
+/// The guard for a call that names a file or folder itself: a rule that asks about that has asked already, about
+/// what is in it.
+pub fn ReadGuard.asked_about(guard: ReadGuard, name: str, real: str) -> ReadGuard {
+    let (answered, asking) = (guard.asking.filter { rule => guard.names_one([rule.clone()], name, real) }, guard.asking.filter { rule => !guard.names_one([rule.clone()], name, real) })
+    ReadGuard { asking, answered, approved: real.clone(), start: guard.start.clone(), roots: guard.roots.clone(), denied: guard.denied.clone(), linked: guard.linked.clone(), is_shut: guard.is_shut }
+}
+
+fn ReadGuard.names_one(guard: ReadGuard, rules: Vec<PathRule>, name: str, real: str) -> bool {
+    if rules.is_empty() {
+        return false
     }
     let full = gambit.paths.resolve(guard.start, name)
     let names: Vec<FileName> = []
@@ -524,7 +562,7 @@ pub fn ReadGuard.allows(guard: ReadGuard, name: str, real: str) -> bool {
     for other in names_on_shelf(guard.linked, real) {
         names.push(FileName.new(guard.start, other))
     }
-    !guard.denied.any { rule => names.any { file => rule.matches(file) } }
+    rules.any { rule => names.any { file => rule.matches(file) } }
 }
 
 /// The rule "always allow" would add for a call, or `.None` when none is safe to offer.
