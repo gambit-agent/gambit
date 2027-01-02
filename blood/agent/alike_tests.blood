@@ -30,6 +30,24 @@ layer Model.Cached(sent: view std.sync.Mutex<Sent>, files: u64, cached: u64, not
 
 const INSIDE_NOTE: str = "1. Task: from the inside\n5. State: half done\n6. Next step: go on"
 
+/// Answers every request for a note with one that looks whole, and with `reason` for why it ended.
+layer Model.Ended(sent: view std.sync.Mutex<Sent>, files: u64, reason: str): Model {
+    fn step(request: gambit.providers.ChatRequest, shown: bool) -> gambit.providers.Turn fails { gambit.providers.ChatError } {
+        let size = gambit.compaction.count_tokens(request.messages) + (request.system.len() + std.json.encode(request.tools).len()) / 4
+        let usage = gambit.providers.Usage { prompt_tokens: size, total_tokens: size, cache_read: size * 9 / 10 }
+        let count = sent.with { mut all =>
+            if shown { all.steps.push(request.clone()) } else { all.notes.push(request.clone()) }
+            all.steps.len()
+        }
+        if !shown {
+            return gambit.providers.Turn { message: written(if request.tools.is_empty() { "from an excerpt" } else { INSIDE_NOTE }), usage, finish_reason: .Some(reason.clone()), model: .None, reasoning: "" }
+        }
+        let calls: Vec<gambit.providers.ToolCall> = if count > files { [] } else { [gambit.providers.ToolCall { id: "c${count}", kind: "function", function: gambit.providers.FunctionCall { name: "read", arguments: "{\"path\":\"a.txt\"}" } }] }
+        gambit.providers.Turn { message: gambit.providers.assistant_message(.Some("done"), calls), usage, finish_reason: .None, model: .None, reasoning: "" }
+    }
+    fn window(id: str) -> u64 { 1_000_000 }
+}
+
 priv fn written(text: str) -> gambit.providers.Message { gambit.providers.assistant_message(.Some(text.clone()), []) }
 
 /// A limit for all models.
@@ -157,5 +175,17 @@ test "/compact after a turn reads the conversation from the cache, and only that
             assert all.notes.len() == 2 && begins_like(all.notes[0], all.steps[all.steps.len() - 1]) && !all.notes[0].system.is_empty()
         })
         assert ran
+    }
+}
+
+test "a note that was cut off is none, whatever the provider calls that" {
+    for (reason, is_whole) in [("stop", true), ("end_turn", true), ("length", false), ("max_tokens", false), ("model_context_window_exceeded", false), ("max_output_tokens", false), ("incomplete", false), ("MAX_TOKENS", false)] {
+        let sent = std.sync.Mutex.new(Sent {})
+        provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Capture, Outside.Nothing, Frontend.Thrifty, Model.Ended(sent, 8, reason) } {
+            assert run_prompt(early("s"), .None, [], "Read it.").error.is_none()
+        }
+        let all = std.sync.Mutex.into_inner(move sent)
+        assert all.notes.len() == (if is_whole { 1 } else { 2 })
+        assert (all.steps[all.steps.len() - 1].messages[0].content ?? "").contains(if is_whole { "from the inside" } else { "from an excerpt" })
     }
 }
