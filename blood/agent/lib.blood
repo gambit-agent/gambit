@@ -1012,7 +1012,8 @@ pub fn run_prompt(
 ) -> RunOutcome needs { Frontend, Model, Outside, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
     // What a run begins with, and how long its results are, depends on the window.
     let (fits, asked) = window_at_hand(cfg)
-    if asked > 0 && fits < LARGE && !has_room(fits, begin(AgentConfig { fits, ..cfg.clone() }, Outside.tools(), board.is_some(), cfg.system_prompt).size()) {
+    let more = (if cfg.answer is .Some(tool) { weight(tool) } else { 0 }) + (if cfg.team.is_empty() { 0 } else { weigh(member_defs()) })
+    if asked > 0 && fits < LARGE && !has_room(fits, more + begin(AgentConfig { fits, ..cfg.clone() }, Outside.tools(), board.is_some(), cfg.system_prompt).size()) {
         // What the server said some minutes ago would be refused, and the user may have started it anew since.
         asked = Model.served(cfg.model, true)
         fits = if asked > 0 { cfg.keys.proven_window(cfg.model, asked) } else { fits }
@@ -1504,21 +1505,23 @@ fn run_fitted(
                 run_call(cfg, board, offered, real, mut limits, plan.model, messages, last_request_len, std.num.min(room, longest), longest)
             }
             let output = result.text.clone()
-            // Otherwise a few long results would push out everything else. What is loaded was found to fit.
-            if longest < gambit.tools.MAX_RESULT_CHARS && output.len() > longest + std.num.clamp(longest / 4, LEAST_TEXT, FRAME_BYTES) && real.function.name != FIND_TOOLS {
-                output = fit_result(cfg, std.mem.take(mut output), longest)
-            }
-            step_left -= std.num.min(output.len(), step_left)
-            // Each piece of work may take as many steps as an agent of its own.
-            if result.ok && !cfg.team.is_empty() && !cfg.me.is_empty() && completes_task(real) {
-                first_step = steps
-            }
             if result.answer is .Some(list) {
                 if calls.len() == 1 && cfg.answer.is_none() && !Frontend.stopped() {
                     delivered = .Some(list.clone())
                 } else {
                     output = "${list}\n\n${output}"
                 }
+            }
+            // Otherwise a few long results would push out everything else. What is loaded was found to fit, and a read
+            // has one line at least, however long.
+            let most = if gambit.tools.canonical_id(real.function.name) == "read" { std.num.max(longest, gambit.tools.MAX_LINE_CHARS) + FRAME_BYTES } else { longest + std.num.clamp(longest / 4, LEAST_TEXT, FRAME_BYTES) }
+            if longest < gambit.tools.MAX_RESULT_CHARS && output.len() > most && real.function.name != FIND_TOOLS {
+                output = fit_result(cfg, std.mem.take(mut output), longest)
+            }
+            step_left -= std.num.min(output.len(), step_left)
+            // Each piece of work may take as many steps as an agent of its own.
+            if result.ok && !cfg.team.is_empty() && !cfg.me.is_empty() && completes_task(real) {
+                first_step = steps
             }
             if result.cost > 0.0 {
                 let extra = gambit.providers.Usage { cost: result.cost }
@@ -1548,7 +1551,9 @@ fn run_fitted(
             // As if the model had said it.
             Frontend.show(Event.Text { text: list.clone() })
             Frontend.show(Event.Said { text: list.clone() })
-            messages.push(gambit.providers.assistant_message(.Some(list.clone()), []))
+            // The user has all of it, and the model what the window has room for.
+            let most = cfg.workspace.result_chars
+            messages.push(gambit.providers.assistant_message(.Some(if most < gambit.tools.MAX_RESULT_CHARS { fit_result(cfg, list.clone(), most) } else { list.clone() }), []))
             messages.push(gambit.providers.user_message(MORE.clone()))
             answers.push(list.clone())
             continue
