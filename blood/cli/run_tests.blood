@@ -6,6 +6,13 @@ priv fn chunk(delta: str, reason: str, tokens: u64, cost: str) -> str {
     "data: {\"id\":\"1\",\"choices\":[{\"index\":0,\"delta\":${delta},\"finish_reason\":\"${reason}\"}],\"usage\":${usage}}\n\ndata: [DONE]\n\n"
 }
 
+/// The plan file that a question names, with `/`.
+priv fn plan_in(heard: str) -> str {
+    let at = heard.find("Plan file: ") ?? return ""
+    let rest = heard[at + 11..].clone().replace("\\\\", "/")
+    "${rest[0..rest.find(".md") ?? 0]}.md"
+}
+
 /// Gives its answers to one question after the other, until there are none left. Returns what it was asked.
 priv fn be_provider(listener: std.os.Fd, answers: Vec<str>) -> Vec<str> needs { std.sys.Net } {
     let next: u64 = 0
@@ -30,7 +37,7 @@ priv fn be_provider(listener: std.os.Fd, answers: Vec<str>) -> Vec<str> needs { 
         if is_question {
             questions.push(heard[(heard.find("\r\n\r\n") ?? 0) + 4..].clone())
         }
-        let body = if is_question { answers[next].clone() } else { "{\"data\":[]}" }
+        let body = if is_question { answers[next].replace("PLAN_FILE", plan_in(heard)) } else { "{\"data\":[]}" }
         next += if is_question { 1 } else { 0 }
         std.sys.Net.send(fd, std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Type: ${if is_question { "text/event-stream" } else { "application/json" }}\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n${body}")) ?? ()
         std.sys.Net.close_quiet(move fd)
@@ -346,6 +353,18 @@ priv fn read_and_answer() -> Vec<str> {
     let used = "\"usage\":{\"prompt_tokens\":1000,\"completion_tokens\":20,\"total_tokens\":1020,\"prompt_tokens_details\":{\"cached_tokens\":900}}"
     ["${called(1, "read", "{\"path\":\"no-such-file\"}")},\"finish_reason\":\"tool_calls\"", "{\"content\":\"done\"},\"finish_reason\":\"stop\""].map { said =>
         "data: {\"id\":\"1\",\"choices\":[{\"index\":0,\"delta\":${said}}],${used}}\n\ndata: [DONE]\n\n"
+    }
+}
+
+test "in Plan mode a run without a user writes the plan file it was told of, and no other" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, std.sys.ProcSys, std.tasks.PoolTasks, http.DnsLookup, crypto.Unaudited, tls.Unaudited, http.tls.Live, http.Client.Reactor(gambit.providers.client_config()), gambit.session.AgentFiles } {
+        let answers: Vec<str> = [
+            chunk(called(1, "write", "{\"path\":\"PLAN_FILE\",\"content\":\"the plan\"}"), "tool_calls", 100, "0"), chunk(called(2, "write", "{\"path\":\"other.md\",\"content\":\"x\"}"), "tool_calls", 100, "0"),
+            chunk("{\"content\":\"done\"}", "stop", 100, "0"),
+        ]
+        let seen = record([["-p", "look", "--model", "m", "--permission-mode", "Plan"]], answers)?
+        let asked = seen.questions[2].encode()
+        assert seen.questions.len() == 3 && asked.contains("Wrote 8 bytes to new file ") && asked.contains("Plan mode only allows looking around") && seen.output.contains("done")
     }
 }
 
