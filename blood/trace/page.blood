@@ -90,15 +90,46 @@ const MOST_TEXT: u64 = 1_000_000
 /// Stands where a text was cut, with how many bytes are gone. The page counts them all the same.
 const CUT: str = "\u{1}cut:"
 
+/// What was cut so far.
+struct Gone {
+    bytes: u64 = 0,
+    /// The texts, by their hashes.
+    texts: Set<str> = Set.new(),
+    /// Count a text only when it was not cut before: an answer is in the next request, too.
+    only_new: bool = false,
+}
+
+/// How long the texts are that could be cut, and how many bytes each takes in its line: what is escaped takes
+/// more, in a part twice.
+fn long_texts(value: std.json.Value, is_part: bool, mut out: Vec<(u64, u64)>) {
+    match value {
+        .Str { value: text } => if text.len() > LEAST_TEXT + 100 {
+            let coded = std.json.encode(text)
+            out.push((text.len(), if is_part { std.json.encode(coded).len() } else { coded.len() }))
+        },
+        .List { .. } => for i in 0..value.len() {
+            if value.at_view(i) is .Some(one) {
+                long_texts(one.to_owned(), is_part, mut out)
+            }
+        },
+        .Object { values, .. } => for i in 0..values.len() {
+            long_texts(values.get(i), is_part, mut out)
+        },
+        _ => (),
+    }
+}
+
 /// Cuts long texts anywhere in a value.
-fn cut_texts(value: std.json.Value, most: u64, mut gone: u64) -> std.json.Value {
+fn cut_texts(value: std.json.Value, most: u64, mut gone: Gone) -> std.json.Value {
     match value {
         .Str { value: text } => {
             if text.len() <= most + 100 {
                 return value.clone()
             }
             let end = text.floor_char_boundary(most)
-            gone += text.len() - end
+            if gone.texts.insert(hash_of(text)) || !gone.only_new {
+                gone.bytes += text.len() - end
+            }
             .Str("${text[0..end]}${CUT}${text.len() - end}")
         }
         .List { .. } => {
@@ -121,7 +152,7 @@ fn cut_texts(value: std.json.Value, most: u64, mut gone: u64) -> std.json.Value 
     }
 }
 
-fn cut_part(line: str, most: u64, mut gone: u64) -> str {
+fn cut_part(line: str, most: u64, mut gone: Gone) -> str {
     let value = std.json.Value.parse(line) ?? return line.clone()
     let (hash, text) = match (value.get_view("part"), value.get_view("text")) {
         (.Some(a), .Some(b)) => (a.as_str() ?? "", b.as_str() ?? ""),
@@ -131,45 +162,90 @@ fn cut_part(line: str, most: u64, mut gone: u64) -> str {
     part_line(hash, cut_texts(inner, most, mut gone).encode()).trim_end().clone()
 }
 
+/// A line with texts that could be cut.
+struct Sized {
+    len: u64,
+    texts: Vec<(u64, u64)>,
+}
+
+fn sized(line: str, is_part: bool) -> Sized {
+    let out = Sized { len: line.len(), texts: [] }
+    if line.len() <= LEAST_TEXT + 100 {
+        return out
+    }
+    let value = std.json.Value.parse(line) ?? return out
+    if is_part && value.get_view("text") is .Some(text) {
+        // The part is JSON in a text.
+        value = std.json.Value.parse(text.as_str() ?? "") ?? return out
+    }
+    long_texts(value, is_part, mut out.texts)
+    out
+}
+
+/// About how long a line gets when no text is longer than `most`.
+fn Sized.cut_to(line: Sized, most: u64) -> u64 {
+    let less: u64 = 0
+    for (long, coded) in line.texts {
+        less += if long > most + 100 { coded * (long - most) / long } else { 0 }
+    }
+    line.len - std.num.min(less, line.len)
+}
+
+fn total_of(lines: Vec<str>) -> u64 {
+    let sum: u64 = 0
+    for line in lines {
+        sum += line.len()
+    }
+    sum
+}
+
 /// A recording that fits into a page: of the longest texts only the beginning stays. Answers with how many
 /// bytes were left out.
 pub fn Recorded.fitted(recorded: Recorded, limit: u64) -> (Recorded, u64) {
-    let sizes: Vec<u64> = recorded.parts.map { line => line.len() }
-    sizes.append_move(recorded.requests.map { line => line.len() })
-    let whole: u64 = 0
-    for size in sizes {
-        whole += size
-    }
-    if whole <= limit {
+    if total_of(recorded.parts) + total_of(recorded.requests) <= limit {
         return (recorded.clone(), 0)
     }
-    // As much as fits.
-    let (most, over) = (LEAST_TEXT, MOST_TEXT)
-    while over - most > 100 {
-        let middle = (most + over) / 2
-        let sum: u64 = 0
-        for size in sizes {
-            sum += std.num.min(size, middle + 300)
+    let sizes: Vec<Sized> = recorded.parts.map { line => sized(line, true) }
+    sizes.append_move(recorded.requests.map { line => sized(line, false) })
+    // What has to be escaped is not spread evenly, so the first try can be a little too long.
+    let wanted = limit
+    loop {
+        let (most, over) = (LEAST_TEXT, MOST_TEXT)
+        while over - most > 100 {
+            let middle = (most + over) / 2
+            let sum: u64 = 0
+            for line in sizes {
+                sum += line.cut_to(middle)
+            }
+            if sum <= wanted {
+                most = middle
+            } else {
+                over = middle
+            }
         }
-        if sum <= limit {
-            most = middle
-        } else {
-            over = middle
+        let (cut, gone) = recorded.cut_to(most)
+        let size = total_of(cut.parts) + total_of(cut.requests)
+        if size <= limit || most <= LEAST_TEXT + 100 {
+            return (cut, gone)
         }
+        wanted -= std.num.min(wanted, (size - limit) * 2)
     }
-    let gone: u64 = 0
+}
+
+/// A recording without what is behind the first `most` bytes of each text, and how many bytes that is.
+fn Recorded.cut_to(recorded: Recorded, most: u64) -> (Recorded, u64) {
+    let gone = Gone {}
     let parts: Vec<str> = []
     for line in recorded.parts {
-        parts.push(if line.len() > most + 300 { cut_part(line, most, mut gone) } else { line.clone() })
+        parts.push(if line.len() > most + 100 { cut_part(line, most, mut gone) } else { line.clone() })
     }
+    gone.only_new = true
     let requests: Vec<str> = []
-    // An answer is in the next request, too, so what is cut of it is not counted twice.
-    let again: u64 = 0
     for line in recorded.requests {
-        let value: Option<std.json.Value> = if line.len() > most + 300 { try { .Some(std.json.Value.parse(line)?) } catch { std.json.Bad { .. } => .None } } else { .None }
-        requests.push(if value is .Some(found) { cut_texts(found, most, mut again).encode() } else { line.clone() })
+        let value: Option<std.json.Value> = if line.len() > most + 100 { try { .Some(std.json.Value.parse(line)?) } catch { std.json.Bad { .. } => .None } } else { .None }
+        requests.push(if value is .Some(found) { cut_texts(found, most, mut gone).encode() } else { line.clone() })
     }
-    (Recorded { requests, parts, damaged: recorded.damaged }, gone)
+    (Recorded { requests, parts, damaged: recorded.damaged }, gone.bytes)
 }
 
 fn policy_hash(text: str) -> str { "'sha256-${std.enc.base64_str(std.crypto.sha256(std.bytes.of_str(text)), .Standard)}'" }

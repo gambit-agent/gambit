@@ -24,6 +24,8 @@ struct Found {
     step: u64 = 0,
     is_sure: bool = true,
     has_said: bool = false,
+    /// The step that its calls were made in, as it was saved, or 0.
+    tool_step: u64 = 0,
 }
 
 /// Nanoseconds since 1970, or 0.
@@ -129,6 +131,8 @@ struct Weaver {
     epoch: u64 = 0,
     /// The messages of each epoch.
     shown: Vec<Vec<str>> = [[]],
+    /// The thinking of an answer and its tokens, by what the provider gets back of it.
+    thoughts: std.Map<str, (str, u64)> = std.Map.new(),
     /// The request whose answer is being read.
     is_open: bool = false,
     last: i64 = 0,
@@ -150,6 +154,11 @@ fn Weaver.close(mut w: Weaver, mut pages: gambit.trace.Pages) {
         thinking = thinking_in(records)
         if w.found[w.found.len() - 1].entry is .Some(entry) && w.found[w.found.len() - 1].is_sure {
             thought = thought_tokens(entry.output, made)
+        }
+        for message in made {
+            if message.original is .Some(original) {
+                let _ = w.thoughts.insert(original.items.clone(), (thinking.clone(), thought))
+            }
         }
     }
     for i in 0..made.len() {
@@ -183,10 +192,12 @@ fn Weaver.take(mut w: Weaver, mut pages: gambit.trace.Pages, record: gambit.sess
     let at = moment_of(record.timestamp)
     if is_answer(record) {
         let is_tool = record.role == "tool"
+        let tool_step = if record.metadata is .Some(data) { data.toolStep ?? 0 } else { 0 }
         let is_new = if !w.is_open { true } else {
             let now = w.found[w.found.len() - 1]
             // Another text or thought is another answer. So is anything more once the numbers are known, where those come last.
-            (!is_tool && (now.tools_end > 0 || (now.has_said && !record.content.trim().is_empty()))) || (w.is_late && now.entry.is_some())
+            // Calls of two steps are of two answers, also where the usage of the second could not be saved.
+            (!is_tool && (now.tools_end > 0 || (now.has_said && !record.content.trim().is_empty()))) || (w.is_late && now.entry.is_some()) || (is_tool && tool_step > 0 && now.tool_step > 0 && tool_step != now.tool_step)
         }
         if is_new {
             // The first answer of a turn, and no usage yet.
@@ -201,6 +212,7 @@ fn Weaver.take(mut w: Weaver, mut pages: gambit.trace.Pages, record: gambit.sess
             w.found[own].has_said = w.found[own].has_said || !record.content.trim().is_empty()
         } else {
             w.found[own].tools_end = std.num.max(at, w.found[own].tools_end)
+            w.found[own].tool_step = tool_step
         }
         w.found[own].records.push(record.clone())
         w.last = std.num.max(w.last, at)
@@ -210,7 +222,13 @@ fn Weaver.take(mut w: Weaver, mut pages: gambit.trace.Pages, record: gambit.sess
         w.close(mut pages)
         w.messages = gambit.compaction.restore(w.messages, record.content, kept)
         w.epoch += 1
-        w.shown.push(w.messages.map { message => pages.message(message_json(message)) })
+        let shown: Vec<str> = []
+        for message in w.messages {
+            // What is kept goes back with its thinking.
+            let (thinking, thought): (str, u64) = if message.original is .Some(original) { (w.thoughts.lookup(original.items) ?? ("", 0)).clone() } else { ("", 0) }
+            shown.push(pages.message(message_json(message, thinking, thought)))
+        }
+        w.shown.push(shown)
         w.last = std.num.max(w.last, at)
         return
     }
@@ -218,11 +236,19 @@ fn Weaver.take(mut w: Weaver, mut pages: gambit.trace.Pages, record: gambit.sess
     if made.is_empty() {
         return
     }
-    w.close(mut pages)
+    // Some notes to the model are saved only with its answer, after the usage. They were in the request.
+    let is_part = w.is_open && (record.hidden ?? false) && w.found[w.found.len() - 1].entry.is_some() && w.found[w.found.len() - 1].records.is_empty() && at - w.found[w.found.len() - 1].ended <= AT_ONCE_NS
+    if !is_part {
+        w.close(mut pages)
+    }
     for message in made {
         w.shown[w.epoch].push(pages.message(message_json(message)))
     }
     w.messages.append_move(made)
+    if is_part {
+        let own = w.found.len() - 1
+        w.found[own].before = w.shown[w.epoch].len()
+    }
     w.last = std.num.max(w.last, at)
     if record.role == "user" && !(record.hidden ?? false) {
         w.step = 0
