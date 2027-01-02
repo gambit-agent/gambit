@@ -99,6 +99,38 @@ test "a page that is hardly too large is not cut again and again" {
     assert has_retried && most_tries <= 3
 }
 
+test "the last try cuts to the least, and what never fits comes back all the same" {
+    // What has to be escaped stands at both ends, so that it is misjudged each time.
+    let text = "${"\u{1}".repeat(200)}${"a".repeat(4_000)}${"\u{1}".repeat(1_100)}"
+    let uneven = Recorded { requests: ["{\"kind\":\"end\",\"answer\":{\"text\":${std.json.encode(text)}}}"] }
+    let most_tries: u64 = 0
+    for limit in 1_350..1_700u64 {
+        let (small, gone, tries) = uneven.fit(limit)
+        most_tries = std.num.max(most_tries, tries)
+        assert gone > 0 && (small.size() <= limit || gone == text.len() - LEAST_TEXT)
+    }
+    assert most_tries > 3 && most_tries < 12
+    // A hundredth of a conversation that was just over what a page holds, full of quotes.
+    let quotes: Vec<str> = []
+    for i in 0..97u64 {
+        quotes.push(part_line("${i}", "{\"role\":\"user\",\"content\":${std.json.encode("${"\"".repeat(500)}${"w".repeat(300)}")}}").trim_end().clone())
+    }
+    let quoted = Recorded { parts: quotes }
+    for more in 0..40u64 {
+        let limit = 195_000 + more * 250
+        let (small, _, tries) = quoted.fit(limit)
+        assert small.size() <= limit && tries < 12
+    }
+    // Many short requests have nothing to cut.
+    let lines: Vec<str> = []
+    for i in 0..100u64 {
+        lines.push("{\"kind\":\"start\",\"span_id\":\"${i}\"}")
+    }
+    lines.push("{\"kind\":\"end\",\"answer\":{\"text\":\"${"b".repeat(5_000)}\"}}")
+    let (small, gone, tries) = Recorded { requests: lines }.fit(1_000)
+    assert small.size() > 1_000 && small.requests.len() == 101 && gone == 5_000 - LEAST_TEXT && tries < 12
+}
+
 test "keys stay out of a page, also those that Gambit has no more" {
     let hidden = Hidden { secrets: ["mine-made-up"] }
     let old = "ghp_Made0Up0Key0For0A0Test0Only"
