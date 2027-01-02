@@ -67,6 +67,8 @@ Opening a repository for the first time asks. `Y` trusts it and remembers that, 
 
 Without trust, Gambit starts in Normal mode and ignores the project's hooks, plugins and `allow` rules, and an `AGENTS.md` or `system.prompt.md` that links to a file outside of the project. `deny` and `ask` rules still count. The file tools then change files only in the folder Gambit was started in, also when it is part of a repository. Reading beyond it goes by the mode, as above. `gambit -p --trust` trusts the folder for one run. Editors follow the stored answer.
 
+On Windows, links in a project that lead to another computer or a device are not followed, trusted or not: following one can give away the user's login. `AGENTS.md`, `system.prompt.md`, hooks and plugins behind one are not used, with a warning. Skills, agents, commands, templates, `.env` and files named with `@` are left out without one. With `.gambit/permissions.json` behind one, Gambit asks about every call. To use such a file, copy it into the project. A project that is itself on another computer works.
+
 ## Hooks
 
 Hooks are commands that run at certain moments. They are in `~/.gambit/hooks.json` for all projects and in `.gambit/hooks.json` of a trusted repository. The format is that of Claude Code's settings. `/hooks` shows which are active and what is wrong with others. Changes apply after a restart.

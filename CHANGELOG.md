@@ -47,6 +47,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **The files of installed skills are found however their path is written**: as `~/x`, and on Windows as `/c/x`. All file tools and the `workdir` of `bash` take such paths, except in the header of a patch, and hooks get the full path. A skill in your home folder that is a link can be read, too. See [docs/skills.md](docs/skills.md#where-they-are-found).
 - A rule whose path ends in a letter such as `ü`, as in `Read(notes/menü)`, no longer ends Gambit.
 - A `.env` that is a pipe no longer keeps Gambit from starting.
+- **On Windows, opening a project no longer connects to another computer through a link in it**: an `AGENTS.md`, a `.env`, a file in `.gambit` or one named with `@` that is such a link is not read. Before, opening the folder was enough to connect there, even when you did not trust it, and that can give away your login. See [docs/permissions.md](docs/permissions.md#paths-on-windows).
 - Files attached to the first message are no longer part of the title of a conversation.
 
 ## [0.34.2] — 2027-01-01

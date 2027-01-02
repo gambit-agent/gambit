@@ -66,6 +66,13 @@ Rules and file tools take `/c/Users/me/x`, as Git Bash writes it, for `C:/Users/
 - a name that ends in a dot or a space or has a `:` in it: to Windows, `.env.` is the file `.env`;
 - a link that leads to one of these.
 
+The files of a project that Gambit reads by itself are not read through such a link either, also when you trust the folder. Opening it would connect to the other computer, which can give away your Windows login. A project that is itself on another computer can be used as usual. What happens with such a link:
+
+- `AGENTS.md`, `system.prompt.md`, hooks and plugins behind such a link are not used, and a warning says why.
+- Skills, agents, commands, prompt templates and the settings in `.env` are left out without a warning. A file named with `@` is not attached.
+- When `.gambit/permissions.json` is behind one, its rules cannot be read, so Gambit [asks about everything](#where-rules-are).
+- Keys in such a `.env` are [hidden](#hidden-keys) only once a tool or a command names the file.
+
 ### Text typed into a program
 
 Gambit can start [a program in a terminal](guide.md#programs-that-ask-for-something) and type into it. The modes treat what it types like a command. Only reading what the program says never asks.
@@ -134,7 +141,7 @@ The first time you open a repository, Gambit asks whether you trust it. Until yo
 
 - Gambit starts in Normal mode, which asks before edits and commands.
 - Its hooks, plugins and allow rules do not count, and [language servers](lsp.md) do not start.
-- An `AGENTS.md` or `system.prompt.md` that is a link to a file outside of the project is not read.
+- An `AGENTS.md` or `system.prompt.md` that is a link to a file outside of the project is not read. On Windows, [some links](#paths-on-windows) are not followed in a trusted folder either.
 
 The answer covers the whole repository and is stored in `~/.gambit/trusted-folders.json`; remove an entry there to be asked again. With `-p`, pass `--trust` to trust the folder for that run. Editors using `gambit acp` follow the stored answer.
 

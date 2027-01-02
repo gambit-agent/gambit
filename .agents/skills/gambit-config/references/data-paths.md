@@ -54,4 +54,6 @@ system.prompt.md                  adds to the built-in instructions
 - **Project:** the nearest folder upwards with `.git`, or the workspace when there is none. Counts for `.gambit/permissions.json`, `.gambit/hooks.json`, `.gambit/plugins/`, trust, rules for one project, and memories of a project.
 - `AGENTS.md` is read in every folder from the project down to the workspace.
 
+On Windows, none of these may be a link to another computer or a device: it is not followed, also in a trusted folder. Put a copy there instead.
+
 Check which one you need before you write a file from a subfolder.
