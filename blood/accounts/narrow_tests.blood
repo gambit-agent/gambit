@@ -3,33 +3,33 @@ namespace gambit.accounts
 test "a window that proved too large counts for its model alone" {
     let keys = Keys {}
     assert keys.proven_window("custom:a", 0) == 0 && keys.proven_window("custom:a", 128_000) == 128_000
-    keys.narrow_window("custom:a", 30_000)
-    keys.narrow_window("custom:a", 40_000)
+    keys.narrow_window("custom:a", 30_000, 999_999)
+    keys.narrow_window("custom:a", 40_000, 999_999)
     assert keys.proven_window("custom:a", 128_000) == 30_000 && keys.proven_window("custom:a", 0) == 30_000
     // What is known can be less.
     assert keys.proven_window("custom:a", 20_000) == 20_000 && keys.proven_window("custom:b", 128_000) == 128_000
     // Copies share it, as agents have them.
     let copy = keys.clone()
-    copy.narrow_window("custom:a", 25_000)
+    copy.narrow_window("custom:a", 25_000, 999_999)
     assert keys.proven_window("custom:a", 128_000) == 25_000
 }
 
 test "a window that was held too small grows with what the model takes" {
     let keys = Keys {}
     // 139,000 by Gambit's estimate are 208,500 for the provider, which is not known yet.
-    keys.narrow_window("m", 104_000)
+    keys.narrow_window("m", 104_000, 999_999)
     keys.took("m", 30_000, 20_000)
     assert keys.proven_window("m", 200_000) == 156_000 && keys.counted_like("m", 100_000) == 150_000
     keys.took("m", 170_000, 113_000)
     assert keys.proven_window("m", 200_000) == 170_000
     // Nothing below what it has taken.
-    keys.narrow_window("m", 90_000)
+    keys.narrow_window("m", 90_000, 999_999)
     assert keys.proven_window("m", 200_000) == 170_000
     // The same for a provider that counts nothing, or nonsense.
     for counted in [0u64, 1u64] {
         let id = "n${counted}"
         keys.took(id, counted, 50_000)
-        keys.narrow_window(id, 40_000)
+        keys.narrow_window(id, 40_000, 999_999)
         assert keys.proven_window(id, 200_000) == 50_000 && keys.counted_like(id, 7) == 7
         keys.took(id, counted, 60_000)
         assert keys.proven_window(id, 200_000) == 60_000
@@ -39,9 +39,21 @@ test "a window that was held too small grows with what the model takes" {
 test "what was learned about a server is gone when another is connected" {
     provide { std.sys.MemFs } {
         let keys = Keys { data_dir: "/g" }
-        keys.narrow_window("custom:a", 30_000)
-        keys.narrow_window("openai:b", 30_000)
+        keys.narrow_window("custom:a", 30_000, 999_999)
+        keys.narrow_window("openai:b", 30_000, 999_999)
         let _ = keys.connect(.Custom, typed_credential(.Custom, "http://127.0.0.1:2/v1"))
         assert keys.proven_window("custom:a", 128_000) == 128_000 && keys.proven_window("openai:b", 128_000) == 30_000
     }
+}
+
+test "a server that was started again with less is believed" {
+    let keys = Keys {}
+    keys.took("m", 98_000, 90_000)
+    // A little less than it has taken can be a matter of counting.
+    keys.narrow_window("m", 70_000, 90_000)
+    assert keys.proven_window("m", 0) == 98_000
+    keys.narrow_window("m", 27_000, 36_000)
+    assert keys.proven_window("m", 0) == 27_000
+    keys.took("m", 30_000, 27_000)
+    assert keys.proven_window("m", 0) == 30_000
 }

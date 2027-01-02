@@ -202,6 +202,8 @@ pub struct ChatRequest {
     pub snapshot_source: bool = false,
     /// Whether what the provider has cached of it is worth keeping for the next request.
     pub keep: Keep = .Not,
+    /// Asked once only, for someone who has waited for the provider already.
+    pub once: bool = false,
 }
 
 /// How long what a provider has cached of a conversation is kept by asking again.
@@ -254,8 +256,9 @@ pub enum ChatError {
     Refused { detail: str },
     /// The model declined, or broke off, after the provider had counted `usage` for the request, and
     /// `beside` for another copy of it. Apart until they have a price: that can depend on the length.
-    /// `status` and `wait_ms` are those of `Status`, if that is how it ended.
-    Billed { detail: str, usage: Usage, host: Option<str>, refused: bool, beside: Usage, status: Option<u16>, wait_ms: Option<u64> },
+    /// `status` and `wait_ms` are those of `Status`, if that is how it ended. `was_shown`: a part of the
+    /// answer was passed on before it broke off, and cannot be taken back.
+    Billed { detail: str, usage: Usage, host: Option<str>, refused: bool, beside: Usage, status: Option<u16>, wait_ms: Option<u64>, was_shown: bool = false },
 }
 
 /// The status a provider answered with, and how long it wants to be left alone. Also when something
@@ -270,7 +273,7 @@ pub fn ChatError.status(error: ChatError) -> Option<(u16, Option<u64>)> {
 /// The error with what was billed for the request, `usage` for it and `beside` for another copy.
 pub fn ChatError.billed(error: ChatError, usage: Usage, beside: Usage, host: Option<str>) -> ChatError {
     let (status, wait_ms): (Option<u16>, Option<u64>) = if error.status() is .Some(told) { (.Some(told.0), told.1) } else { (.None, .None) }
-    .Billed { detail: error.text(), usage, host: host.clone(), refused: error is .Refused(_) || error is .Billed { refused: true, .. }, beside, status, wait_ms }
+    .Billed { detail: error.text(), usage, host: host.clone(), refused: error is .Refused(_) || error is .Billed { refused: true, .. }, beside, status, wait_ms, was_shown: error is .Billed { was_shown: true, .. } }
 }
 
 pub fn ChatError.text(error: ChatError) -> str {
@@ -314,7 +317,13 @@ pub enum Event {
     Reasoning { text: str },
     /// It failed, and is tried again after a pause.
     Again,
+    /// The server has no room for more requests, so it takes a while until it is tried again. Told once
+    /// for a request, after `Again`.
+    Full,
 }
+
+/// Whether it is a piece of an answer.
+pub fn Event.is_piece(event: Event) -> bool { event is .Text(_) | .Reasoning(_) }
 
 /// The finished assistant turn after all chunks have streamed.
 @derive(std.Eq, std.Show)

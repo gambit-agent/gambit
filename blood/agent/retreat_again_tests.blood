@@ -51,15 +51,18 @@ priv fn talk(pairs: u64) -> Vec<gambit.providers.Message> {
 
 priv fn speaker(session: str) -> AgentConfig { AgentConfig { keys: gambit.accounts.Keys { data_dir: "/g" }, session: session.clone(), max_steps: 9, ..config("custom:m") } }
 
-/// Runs a conversation of about 19,000 tokens, whose first request fails.
+/// Runs a conversation of about 19,000 tokens, whose first request fails, and goes on with it.
 priv fn goes_on(heard: std.sync.Mutex<Script>, keys: gambit.accounts.Keys, session: str) -> bool needs { std.sys.Random } {
     provide { Outside.Nothing, std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, Frontend.Thrifty, Model.First(heard, FULL_SERVER, 1, 65_536, 999_999) } {
-        let done = run_prompt(AgentConfig { keys: keys.clone(), ..speaker(session) }, .None, talk(19), "go")
-        done.error.is_none() && done.text == "done" && done.steps == 1 && done.messages.len() == 40
+        // The provider has tried it a few times by now.
+        let cfg = AgentConfig { keys: keys.clone(), ..speaker(session) }
+        let first = run_prompt(cfg, .None, talk(19), "go")
+        let again = run_prompt(cfg, .None, first.messages.clone(), "")
+        (first.error ?? "").contains(FULL_SERVER) && first.messages.len() == 39 && again.error.is_none() && again.text == "done" && again.messages.len() == 40
     }
 }
 
-test "several agents on a server that is full for all of them go on, and learn nothing from it" {
+test "several agents on a server that is full for all of them learn nothing from it, and can go on" {
     let heard = std.sync.Mutex.new(Script {})
     let keys = gambit.accounts.Keys { data_dir: "/g" }
     provide { std.tasks.PoolTasks, std.sys.Random.Live } {
@@ -79,14 +82,15 @@ test "a server that stays full ends the turn of a short conversation, and makes 
     for (known, pairs, helps) in [(65_536u64, 19u64, false), (65_536u64, 48u64, true), (0u64, 9u64, false), (0u64, 30u64, true)] {
         let heard = std.sync.Mutex.new(Script {})
         let cfg = speaker("s")
-        provide { Outside.Nothing, std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Capture, Frontend.Room, Model.First(heard, FULL_SERVER, if helps { 2 } else { 99 }, known, 999_999) } {
+        provide { Outside.Nothing, std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Capture, Frontend.Room, Model.First(heard, FULL_SERVER, if helps { 1 } else { 99 }, known, 999_999) } {
             let done = run_prompt(cfg, .None, talk(pairs), "go")
             assert done.error.is_none() == helps && (done.messages.len() < pairs * 2) == helps
         }
         let all = std.sync.Mutex.into_inner(move heard)
-        // The same request first, and only then a shorter one.
-        assert all.steps.len() == (if helps { 3 } else { 2 }) && all.steps[0].messages == all.steps[1].messages
+        assert all.steps.len() == (if helps { 2 } else { 1 })
         assert all.notes.len() == (if helps { 1 } else { 0 })
+        // It was waited for long enough, and the short request after that may wait again.
+        assert !all.notes.any({ note => !note.once }) && !all.steps.any { step => step.once }
         // Others are told nothing.
         assert cfg.keys.proven_window("custom:m", 0) == 0
     }
@@ -196,11 +200,108 @@ priv fn times_said(request: gambit.providers.ChatRequest, text: str) -> u64 { re
 
 test "a request that is made again counts once: for what hooks add, and for an answer that is due" {
     let heard = std.sync.Mutex.new(Script {})
-    provide { Outside.Nothing, std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Capture, Frontend.Room, Model.First(heard, FULL_SERVER, 1, 65_536, 999_999) } {
+    provide { Outside.Nothing, std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Capture, Frontend.Room, Model.First(heard, TAKEN_IN, 1, 65_536, 999_999) } {
         let .Ok(plugin) = gambit.plugins.read("p", "p.lua", "plugin.on('PreModel', function(event) return 'Be brief.' end)") else { assert false; return }
         let cfg = AgentConfig { hooks: gambit.hooks.Hooks { plugins: [plugin], data_dir: "/d" }, answer: .Some(answer_def<gambit.review.ReviewerArgs>()), answer_by: 1, ..speaker("s") }
-        let _ = run_prompt(cfg, .None, talk(3), "go")
+        let _ = run_prompt(cfg, .None, talk(30), "go")
     }
     let steps = std.sync.Mutex.into_inner(move heard).steps
     assert steps.len() >= 2 && times_said(steps[1], "Be brief.") == 1 && times_said(steps[1], "There is nothing left for more") == 1
+}
+
+/// Answers the requests of the turn with what `said` has for them in order, where nothing stands for the
+/// call of a tool, and then with "done".
+/// Every request for a note ends with `trouble`, unless that is empty.
+layer Model.Troubled(heard: view std.sync.Mutex<Script>, said: Vec<Option<gambit.providers.ChatError>>, trouble: Option<gambit.providers.ChatError>, known: u64): Model {
+    fn step(request: gambit.providers.ChatRequest, shown: bool) -> gambit.providers.Turn fails { gambit.providers.ChatError } {
+        let at = heard.with { mut all =>
+            if shown { all.steps.push(request.clone()) } else { all.notes.push(request.clone()) }
+            if shown { all.steps.len() - 1 } else { 0 }
+        }
+        if !shown && trouble is .Some(why) {
+            fail why.clone()
+        }
+        if shown && at < said.len() && said[at] is .Some(why) {
+            fail why.clone()
+        }
+        let calls: Vec<gambit.providers.ToolCall> = if shown && at < said.len() { [gambit.providers.ToolCall { id: "c", kind: "function", function: gambit.providers.FunctionCall { name: "updateTodos", arguments: "{\"todos\":[]}" } }] } else { [] }
+        let cost: f64 = if calls.is_empty() { 0.0 } else { 0.25 }
+        gambit.providers.Turn { message: gambit.providers.assistant_message(.Some(if shown { "done" } else { "note" }), calls), usage: gambit.providers.Usage { cost }, finish_reason: .None, model: .None, reasoning: "" }
+    }
+    fn window(id: str) -> u64 { known }
+}
+
+test "a conversation is not given up for a summary that cannot be had just now" {
+    let passing: Vec<gambit.providers.ChatError> = [
+        refusal_of(FULL_SERVER), gambit.providers.ChatError.Http { detail: "the connection is gone" }, gambit.providers.ChatError.BadStream { detail: "the answer ended before it was complete" },
+        gambit.providers.ChatError.Status { status: 429, detail: "slow down", wait_ms: .None }, gambit.providers.ChatError.Status { status: 500, detail: "oops", wait_ms: .None },
+        gambit.providers.ChatError.Status { status: 402, detail: "no credits", wait_ms: .None }, gambit.providers.ChatError.Refused { detail: "ChatGPT usage limit reached." },
+        gambit.providers.ChatError.Status { status: 503, detail: "busy", wait_ms: .None }.billed(gambit.providers.Usage { prompt_tokens: 5 }, gambit.providers.Usage {}, .None),
+    ]
+    for why in passing {
+        for (known, goes_on) in [(0u64, false), (36_000u64, true), (30_000u64, false)] {
+            let heard = std.sync.Mutex.new(Script {})
+            let warnings: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new([])
+            // Turned down; nearly full, so that it still fits; and longer than the window.
+            let said: Vec<Option<gambit.providers.ChatError>> = if known == 0 { [.Some(refusal_of(TAKEN_IN))] } else { [] }
+            provide { Outside.Nothing, std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live, Frontend.Warned(warnings), Model.Troubled(heard, said, .Some(why.clone()), known) } {
+                let done = run_prompt(speaker("s"), .None, talk(32), "go")
+                assert done.messages.slice(0, 64) == talk(32) && done.messages[64].content == .Some("go")
+                assert done.error.is_none() == goes_on
+                assert goes_on || ((done.error ?? "").contains("kept as it was") && (done.error ?? "").contains(why.text()))
+                // The same when the user asks for it.
+                let asked = compact_now(speaker("s"), .None, talk(32), "")
+                assert !asked.done && asked.messages == talk(32) && (asked.trouble ?? "").contains(why.text())
+            }
+            let told = std.sync.Mutex.into_inner(move warnings)
+            assert told.any { text => text.contains("could not be summarized") }
+            let _ = std.sync.Mutex.into_inner(move heard)
+        }
+    }
+}
+
+test "a model that declines to summarize still leaves a plain note" {
+    let heard = std.sync.Mutex.new(Script {})
+    let no = gambit.providers.ChatError.Refused { detail: "I cannot help with that." }
+    provide { Outside.Nothing, std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Capture, Frontend.Room, Model.Troubled(heard, [], .Some(no), 36_000) } {
+        let done = run_prompt(speaker("s"), .None, talk(32), "go")
+        assert done.error.is_none() && done.messages.len() < 64
+    }
+    let _ = std.sync.Mutex.into_inner(move heard)
+}
+
+test "an answer of which some was shown is not asked for again" {
+    let heard = std.sync.Mutex.new(Script {})
+    let broken = gambit.providers.ChatError.Billed { detail: "bad stream: ${FULL_SERVER}", usage: gambit.providers.Usage {}, host: .None, refused: false, beside: gambit.providers.Usage {}, status: .None, wait_ms: .None, was_shown: true }
+    provide { Outside.Nothing, std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Capture, Frontend.Room, Model.Troubled(heard, [.Some(broken)], .None, 0) } {
+        let done = run_prompt(speaker("s"), .None, talk(32), "go")
+        assert done.error == .Some("bad stream: ${FULL_SERVER}") && done.messages.len() == 65
+    }
+    let all = std.sync.Mutex.into_inner(move heard)
+    assert all.steps.len() == 1 && all.notes.is_empty()
+}
+
+test "an answer that falls due with a request made again is told of before the other tools go" {
+    let heard = std.sync.Mutex.new(Script {})
+    let tool = answer_def<gambit.review.ReviewerArgs>()
+    let costly = refusal_of(TAKEN_IN).billed(gambit.providers.Usage { cost: 1.0 }, gambit.providers.Usage {}, .None)
+    provide { Outside.Nothing, std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Capture, Frontend.Room, Model.Troubled(heard, [.None, .Some(costly)], .None, 0) } {
+        // The request that is turned down costs so much that the next one is the last.
+        let _ = run_prompt(AgentConfig { answer: .Some(tool.clone()), answer_at_cost: 1.0, max_cost: .Some(1.5), ..speaker("s") }, .None, talk(32), "go")
+    }
+    let steps = std.sync.Mutex.into_inner(move heard).steps
+    assert steps.len() >= 3 && times_said(steps[1], "There is nothing left for more") == 0 && steps[1].tools.len() > 1
+    assert steps[2].tools == [tool] && times_said(steps[2], "There is nothing left for more") == 1
+}
+
+test "a server that was started again with a smaller window is believed in one turn" {
+    let heard = std.sync.Mutex.new(Script {})
+    let cfg = speaker("s")
+    cfg.keys.took("custom:m", 98_000, 98_000)
+    provide { Outside.Nothing, std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Capture, Frontend.Room, Model.Troubled(heard, [.Some(refusal_of(TAKEN_IN))], .None, 0) } {
+        assert run_prompt(cfg, .None, talk(32), "go").error.is_none()
+    }
+    let learned = cfg.keys.proven_window("custom:m", 0)
+    assert learned > 20_000 && learned < 33_000
+    let _ = std.sync.Mutex.into_inner(move heard)
 }

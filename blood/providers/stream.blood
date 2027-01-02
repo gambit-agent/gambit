@@ -428,9 +428,16 @@ fn charged(error: ChatError, draft: Draft) -> ChatError {
     error.billed(draft.usage, Usage {}, draft.host)
 }
 
-/// One to three times as long, another length for each conversation. Agents whose requests filled a
+/// One to two times as long, another length for each conversation. Agents whose requests filled a
 /// server together would fill it again if they came back together.
-fn spread(delay_ns: u64, conversation: str) -> u64 { delay_ns + delay_ns / 50 * (std.hash.fnv1a(conversation) % 101) }
+fn spread(delay_ns: u64, conversation: str) -> u64 { delay_ns + delay_ns / 100 * (std.hash.fnv1a(conversation) % 101) }
+
+/// An error that would be worth a shorter request, if nothing of the answer had been passed on. What it
+/// says stays the same.
+fn shown(error: ChatError) -> ChatError {
+    let .Billed { detail, usage, host, refused, beside, status, wait_ms, .. } = (if error is .Billed { .. } { error.clone() } else { error.billed(Usage {}, Usage {}, .None) }) else { return error.clone() }
+    .Billed { detail, usage, host, refused, beside, status, wait_ms, was_shown: true }
+}
 
 /// Waits, unless the user stops it.
 fn wait(delay_ns: u64, stopped: || -> bool) needs { std.sys.Clock } {
@@ -454,6 +461,7 @@ pub fn stream_chat(access: Access, request: ChatRequest, on_event: |Event| -> bo
     let plan = schedule.exponential(FIRST_WAIT_NS)
     plan = plan.with_recurs(RETRIES) catch { schedule.Error { .. } => schedule.recurs(RETRIES) }
     let driver = plan.start_at(std.sys.Clock.now())
+    let has_told = false
     loop {
         let draft = Draft {}
         let error = match (if bare is .Some(less) { try attempt(access, less, model, mut draft, on_event, stopped) } else { try attempt(access, request, model, mut draft, on_event, stopped) }) {
@@ -462,13 +470,14 @@ pub fn stream_chat(access: Access, request: ChatRequest, on_event: |Event| -> bo
         }
         // What was said cannot be taken back.
         if draft.is_begun() || stopped() {
-            fail charged(error, draft)
+            let was_shown = !draft.text.is_empty() || !draft.reasoning.is_empty()
+            fail if was_shown && error.is_too_long() { shown(charged(error, draft)) } else { charged(error, draft) }
         }
         if bare.is_none() && is_about_original(error) {
             bare = .Some(ChatRequest { messages: request.messages.map { message => Message { original: .None, ..message.clone() } }, ..request.clone() })
             continue
         }
-        if !is_passing(error) {
+        if !is_passing(error) || request.once {
             fail charged(error, draft)
         }
         // Claude names what it has read before it says whether it has room for the request. An answer
@@ -477,6 +486,9 @@ pub fn stream_chat(access: Access, request: ChatRequest, on_event: |Event| -> bo
         match driver.step(std.sys.Clock.now(), 0, hint) {
             .Continue { delay_ns, .. } => {
                 let _ = on_event(Event.Again)
+                if error.may_be_of_others() && !std.mem.replace(mut has_told, true) {
+                    let _ = on_event(Event.Full)
+                }
                 wait(if error.may_be_of_others() { spread(delay_ns, request.conversation) } else { delay_ns }, stopped)
             }
             .Done => fail error,

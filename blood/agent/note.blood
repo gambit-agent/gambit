@@ -6,17 +6,26 @@ struct Note {
     text: Option<str> = .None,
     /// Why a hook did not want it.
     held_back: Option<str> = .None,
+    /// What kept the model from answering, when that can pass or be mended.
+    trouble: Option<str> = .None,
+}
+
+/// Whether the same request may go well later, or once the user has seen to the account.
+fn is_for_now(problem: gambit.providers.ChatError) -> bool {
+    let status: u16 = if problem.status() is .Some(told) { told.0 } else { 0 }
+    gambit.teams.can_pass(problem.text()) || status == 401 || status == 402 || status == 403
 }
 
 /// Asks for the note. `window` is that of the conversation's own model. When a model turns the request
 /// down as too long, it is asked once more with less to read: without a note, little is left of a
-/// conversation.
+/// conversation. `once`: whoever asks has waited for the server already.
 fn ask_note(
     cfg: AgentConfig,
     board: Option<Board>,
     window: u64,
     messages: Vec<gambit.providers.Message>,
     wanted: gambit.compaction.NoteRequest,
+    once: bool,
     mut spent: gambit.providers.Usage,
 ) -> Note needs { Frontend, Model, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let model = (cfg.compaction_model ?? cfg.model).clone()
@@ -31,7 +40,7 @@ fn ask_note(
         // Another model may take in less than the one of the conversation.
         let known = if plan.model == cfg.model { window } else { cfg.window_for(plan.model) }
         let size = if less is .Some(most) { std.num.min(most, known) } else { known }
-        let request = gambit.providers.ChatRequest { effort: plan.effort.clone(), ..gambit.compaction.note_request(wanted, plan.model, size) }
+        let request = gambit.providers.ChatRequest { effort: plan.effort.clone(), once, ..gambit.compaction.note_request(wanted, plan.model, size) }
         let sent = (request.system.len() + 3) / 4 + gambit.compaction.count_tokens(request.messages)
         let asked = std.perf.now_ns()
         let answer = try Model.step(request, false)
@@ -49,10 +58,11 @@ fn ask_note(
                     spend(cfg, board, .Summary, plan.model, paid, 0, host)
                 }
                 if !problem.is_too_long() || problem.may_be_of_others() {
-                    return Note {}
+                    return Note { trouble: if is_for_now(problem) { .Some("${plan.model}: ${problem.text()}") } else { .None } }
                 }
-                let guess = cfg.keys.counted_like(plan.model, sent) * 3 / 4
-                cfg.keys.narrow_window(plan.model, guess)
+                let refused = cfg.keys.counted_like(plan.model, sent)
+                let guess = refused * 3 / 4
+                cfg.keys.narrow_window(plan.model, guess, refused)
                 if less.is_some() || Frontend.stopped() || !has_money(cfg, board, spent.cost) {
                     return Note {}
                 }

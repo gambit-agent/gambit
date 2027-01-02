@@ -89,9 +89,61 @@ test "what only sounds like a request that is too long is none" {
 test "agents that filled a server together come back at different times" {
     let waits: Vec<u64> = ["s", "s-a1", "s-a2", "s-a3", "s-a4"].map { id => spread(2_000_000_000, id) }
     for i in 0..waits.len() {
-        assert waits[i] >= 2_000_000_000 && waits[i] <= 6_000_000_000
+        assert waits[i] >= 2_000_000_000 && waits[i] <= 4_000_000_000
         for j in 0..i {
             assert waits[i] != waits[j]
         }
+    }
+}
+
+/// What a request came to: the text that was passed on, how often someone was told that the server is
+/// full, the error, and how long it took on a clock that is not waited for.
+priv fn asked_of(answers: Vec<str>, once: bool) -> (str, u64, Option<ChatError>, u64) needs { std.sys.Net, std.tasks.Tasks, http.Client } {
+    let (text, full): (str, u64) = ("", 0)
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {}) ?? return ("", 0, .None, 0)
+    let port = std.sys.Net.local_port(listener) ?? 0
+    let (result, took) = provide { crypto.Unaudited, std.sys.Clock.Test } {
+        scope {
+            let server = fork { answer_all(listener, answers) }
+            let begun = std.sys.Clock.now()
+            let result = try stream_chat(Access { base_url: "http://127.0.0.1:${port}/v1", key: "k" }, ChatRequest { model: "custom:m", messages: [user_message("x")], conversation: "s", once }, { event =>
+                match event {
+                    .Text(more) => text.push(more),
+                    .Full => full += 1,
+                    .Reasoning(_) | .Again => (),
+                }
+                true
+            }, { => false })
+            let took = std.sys.Clock.now() - begun
+            let _ = std.tasks.Task.join_ok(move server)
+            (result, took)
+        }
+    }
+    std.sys.Net.close_quiet(move listener)
+    (text, full, if result is .Err(error) { .Some(error.clone()) } else { .None }, took)
+}
+
+test "a full server is waited for half a minute at most, and someone is told once" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Unaudited, http.tls.Live, crypto.Unaudited, http.Client.Reactor(client_config()) } {
+        let full = reply("500 Error", "", "{\"error\":{\"code\":500,\"message\":\"Context size has been exceeded.\"}}")
+        let (text, told, error, took) = asked_of([full.clone(), full.clone(), full.clone(), full.clone()], false)
+        let .Some(why) = error else { assert false; return }
+        assert text.is_empty() && told == 1 && why.may_be_of_others() && why.is_too_long()
+        assert took >= 14_000_000_000 && took <= 30_000_000_000
+        // Whoever has waited already does not wait again.
+        let (_, silent, at_once, quick) = asked_of([full], true)
+        assert silent == 0 && at_once.is_some() && quick < 1_000_000_000
+    }
+}
+
+test "what was shown before an answer broke off is not worth a shorter request" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Unaudited, http.tls.Live, crypto.Unaudited, http.Client.Reactor(client_config()) } {
+        let (kind, broken) = ("Content-Type: text/event-stream\r\n", "data: {\"error\":{\"code\":500,\"message\":\"Context size has been exceeded.\"}}\n\n")
+        let word = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Half\"}}]}\n\n"
+        let (text, told, error, _) = asked_of([reply("200 OK", kind, "${word}${broken}")], false)
+        let .Some(why) = error else { assert false; return }
+        assert text == "Half" && told == 0 && !why.is_too_long() && why.text() == "bad stream: Custom provider: Context size has been exceeded."
+        // It stays so when a price is put to it.
+        assert !why.billed(Usage { cost: 1.0 }, Usage {}, .None).is_too_long()
     }
 }

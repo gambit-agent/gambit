@@ -106,6 +106,7 @@ pub layer Model.Live(keys: view gambit.accounts.Keys, board: view Board): Model 
                 match event {
                     .Text(text) => Frontend.show(Event.Text { text: text.clone() }),
                     .Reasoning(text) => Frontend.show(Event.Reasoning { text: text.clone() }),
+                    .Full => Frontend.show(Event.Warning { text: "The server has no room for more requests at the moment. Gambit waits and tries again for up to half a minute." }),
                     .Again => (),
                 }
             }
@@ -956,6 +957,12 @@ pub fn run_prompt(
         if Frontend.stopped() {
             break
         }
+        // There is no room left either. Some servers would cut off the beginning without a word.
+        if room.trouble is .Some(why) && is_made && !is_aside && size >= room.held_window(cfg, plan.model, step_window) {
+            error = .Some(no_summary(why))
+            failure = .Other
+            break
+        }
         // A summary, including one the provider declined, can have used up the budget.
         if usage.cost > before_fit && out_of_money(cfg, board, usage.cost) is .Some(why) {
             error = .Some(why.clone())
@@ -1014,7 +1021,9 @@ pub fn run_prompt(
             }
         }
         if cfg.answer is .Some(wanted) && hurried.is_some() {
-            if !is_retry {
+            // It can also fall due with a request that is made again, and then it was not told yet.
+            let is_told_now = !is_retry || hurried_steps == 0
+            if is_told_now {
                 hurried_steps += 1
             }
             if hurried_steps > STEPS_TO_ANSWER {
@@ -1023,7 +1032,7 @@ pub fn run_prompt(
                 failure = .Other
                 break
             }
-            if hurried_steps == 1 && !is_retry {
+            if hurried_steps == 1 && is_told_now {
                 messages.push(gambit.providers.user_message(HURRY.clone()))
             }
             // Not at once: with other tools, all that the provider has cached would cost again. Unless
@@ -1099,15 +1108,18 @@ pub fn run_prompt(
                     spend(cfg, board, purpose, plan.model, paid, 0, host)
                 }
                 if problem.is_too_long() && !is_told && !Frontend.stopped() && has_money(cfg, board, usage.cost) {
-                    let next = room.retreat(cfg, board, plan.model, problem, step_window, mut messages, steps, context_tokens, mut usage)
-                    if next == Retreat.Shorter {
-                        // What was counted is of the longer conversation.
-                        context_tokens = 0
-                    }
-                    if next != Retreat.No || Frontend.stopped() {
+                    let is_shorter = room.retreat(cfg, board, plan.model, problem, step_window, mut messages, steps, context_tokens, mut usage)
+                    if is_shorter || Frontend.stopped() {
+                        // The same step again. What was counted is of the longer conversation.
                         steps -= 1
+                        context_tokens = 0
                         is_again = true
                         continue
+                    }
+                    if room.trouble is .Some(why) {
+                        error = .Some(no_summary(why))
+                        failure = .Provider(problem.clone())
+                        break
                     }
                 }
                 error = .Some(problem.text())
