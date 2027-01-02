@@ -3,8 +3,6 @@ namespace gambit.agent
 
 /// Assumed for a model whose window is not known.
 const DEFAULT_WINDOW: u64 = 128_000
-/// How full the window may get, in percent.
-pub const FULL_AT: u64 = 85
 /// The window is only looked up once a conversation could fill a small one.
 const ASK_ABOVE: u64 = 16_000
 /// A compaction that leaves less than this part of the limit free is hardly worth it. That many of them
@@ -13,6 +11,10 @@ const ASK_ABOVE: u64 = 16_000
 const FREE_PART: u64 = 8
 const RAPID_STEPS: u64 = 3
 const MAX_RAPID: u64 = 3
+/// Steps to wait after a summary that could not be had, while there is still much room. Near the end of
+/// the window it is tried again whenever the conversation has grown by this part of it.
+const RETRY_STEPS: u64 = 10
+const RETRY_PART: u64 = 20
 
 /// What was removed to make room.
 @derive(std.Eq, std.Show, Copy)
@@ -33,6 +35,11 @@ struct Room {
     last: Option<u64> = .None,
     rapid: u64 = 0,
     given_up: bool = false,
+    /// What the user wants to be summarized from is too little beside the instructions and tools, so that only
+    /// the window counts for the rest of the turn.
+    is_only_window: bool = false,
+    /// The step in which the conversation could not be summarized, and how long it was.
+    failed: Option<(u64, u64)> = .None,
     /// The user knows that a hook keeps the conversation from being shortened.
     is_held: bool = false,
     /// Whether the last compaction made room worth having.
@@ -42,11 +49,16 @@ struct Room {
     refused_in_all: u64 = 0,
     /// The server is full, and was waited for.
     is_crowded: bool = false,
+    /// The model has turned the conversation down as it is.
+    is_too_long: bool = false,
     /// Why the conversation could not be summarized when it was last tried.
     trouble: Option<str> = .None,
     /// What the model is held to take for the rest of this turn, or 0. For what is too unsure to be
     /// told to others.
     tight: u64 = 0,
+    /// How the last request began, and the system prompt of this turn, lent while room is made.
+    beginning: Option<Beginning> = .None,
+    system: str = "",
     /// The user knows that the conversation was made shorter for that.
     has_told: bool = false,
 }
@@ -71,43 +83,101 @@ pub fn Board.running_lines(board: Board, session: str) -> Vec<str> {
     board.tasks(session).filter({ task => !task.status.is_over() && task.background && task.started_by.is_empty() }).map { task => task.line(std.perf.now_ns()) }
 }
 
-/// The todo list as the last call set it.
-fn todo_lines(messages: Vec<gambit.providers.Message>) -> str {
+const TODOS: str = "Todo list, as last set with updateTodos:\n"
+const PLAN: str = "Plan for this conversation ("
+
+/// Where a section of the state begins. Others can have the same words in their text.
+fn section_at(state: str, head: str) -> Option<u64> {
+    if state.starts_with(head) {
+        return .Some(0)
+    }
+    let at = state.find("\n\n${head}") ?? return .None
+    .Some(at + 2)
+}
+
+/// The todo list as the last call set it, a line each. It can be in an earlier summary by now.
+fn todo_lines(messages: Vec<gambit.providers.Message>) -> Vec<str> {
     let list: Vec<gambit.tools.Todo> = []
+    let is_set = false
     for message in messages {
         for call in message.tool_calls {
             if call.function.name == "updateTodos" && (try gambit.tools.parse_args<gambit.tools.TodosArgs>(call.function.arguments)) is .Ok(args) {
                 list = args.todos
+                is_set = true
             }
         }
     }
-    let lines: Vec<str> = list.map { todo =>
+    if !is_set {
+        // Before the plan, which can say anything, and up to the empty line that ends it.
+        let state = gambit.compaction.last_state(messages)
+        state = state[0..section_at(state, PLAN) ?? state.len()].clone()
+        let at = section_at(state, TODOS) ?? return []
+        let rest = state[at + TODOS.len()..]
+        return rest[0..rest.find("\n\n") ?? rest.len()].lines().filter { line => line.starts_with("[") }
+    }
+    list.map { todo =>
         let mark = match todo.status {
             .completed => "[x]",
             .in_progress => "[~]",
             .pending => "[ ]",
         }
-        "${mark} ${todo.content}"
+        "${mark} ${gambit.files.one_line(todo.content)}"
     }
-    std.text.join(lines, "\n")
 }
 
-/// What a summary has to say that is not in the messages.
-fn session_state(cfg: AgentConfig, board: Option<Board>, messages: Vec<gambit.providers.Message>) -> str needs { std.sys.Fs } {
+/// A todo list in at most `most` letters. What is done goes first, and then each line gets shorter: what is open
+/// has to stay.
+fn fit_todos(lines: Vec<str>, most: u64) -> str {
+    let all = std.text.join(lines, "\n")
+    if all.len() <= most {
+        return all
+    }
+    let open = lines.filter { line => !line.starts_with("[x]") }
+    let done = lines.len() - open.len()
+    // One line can also be the count of an earlier summary.
+    let note = if done == 0 { "" } else if done == 1 { gambit.files.shorten(lines.find { line => line.starts_with("[x]") } ?? "", 60) } else { "[x] ${done} done" }
+    let room = most - std.num.min(note.len() + 1, most)
+    let count = std.num.max(open.len(), 1)
+    // Every line ends with a line feed, and an ellipsis takes three letters.
+    let share = std.num.max(room / count, 24) - 4
+    let kept: Vec<str> = []
+    let used: u64 = 0
+    for line in open {
+        let short = gambit.files.shorten(line, share)
+        if used + short.len() + 1 > room {
+            kept.push("[ ] ${open.len() - kept.len()} more")
+            break
+        }
+        used += short.len() + 1
+        kept.push(short)
+    }
+    if !note.is_empty() {
+        kept.push(note)
+    }
+    std.text.join(kept, "\n")
+}
+
+/// What a summary has to say that is not in the messages, in at most `most` letters. Each part is cut by
+/// itself, so that none takes the room of another.
+fn session_state(cfg: AgentConfig, board: Option<Board>, messages: Vec<gambit.providers.Message>, most: u64) -> str needs { std.sys.Fs } {
     let parts: Vec<str> = []
     if board is .Some(shared) && cfg.me.is_empty() {
         let running = shared.running_lines(cfg.session)
         if !running.is_empty() {
-            parts.push("Background tasks still running (do not start them again; agents report to you when they finish):\n${std.text.join(running, "\n")}")
+            parts.push(gambit.compaction.cut_middle("Background tasks still running (do not start them again; agents report to you when they finish):\n${std.text.join(running, "\n")}", most / 4))
         }
     }
     let todos = todo_lines(messages)
     if !todos.is_empty() {
-        parts.push("Todo list, as last set with updateTodos:\n${todos}")
+        parts.push("${TODOS}${fit_todos(todos, most * 2 / 5)}")
     }
     let plan = gambit.tools.read_plan(cfg.workspace)
     if !plan.is_empty() {
-        parts.push("Plan for this conversation (${cfg.workspace.plan}):\n${plan}")
+        let used: u64 = 0
+        for part in parts {
+            used += part.len() + 2
+        }
+        parts.push(gambit.compaction.cut_middle("${PLAN}${cfg.workspace.plan}):\n${plan}", most - std.num.min(used, most)))
     }
     std.text.join(parts, "\n\n")
 }
@@ -133,10 +203,31 @@ enum Cause {
     Crowded,
 }
 
+/// How far a conversation with a model goes before it is summarized.
+@derive(std.Eq, std.Show)
+pub struct CompactReach {
+    pub rules: gambit.config.CompactRules,
+    /// What the model takes in, or less once it has turned down a request.
+    pub window: u64,
+    pub limit: u64,
+}
+
+/// What counts for `model` now, whose window is said to be `window`. Whoever shows or uses the limit asks here.
+/// The file is read again each time, so that a change counts from the next step on. One that is being written
+/// just now changes nothing.
+pub fn AgentConfig.reach(cfg: AgentConfig, model: str, window: u64) -> CompactReach needs { std.sys.Fs } {
+    let now: Option<gambit.config.CompactRules> = if cfg.data_dir.is_empty() { .None } else { gambit.config.compact_rules(cfg.data_dir) }
+    let rules = now ?? cfg.compact.clone()
+    let real = cfg.keys.proven_window(model, window)
+    let limit = rules.of(model).limit(real)
+    CompactReach { rules, window: real, limit }
+}
+
 /// Replaces older messages with a summary and tells the front end.
 fn summarize(
     cfg: AgentConfig,
     board: Option<Board>,
+    room: Room,
     window: u64,
     messages: Vec<gambit.providers.Message>,
     limit: u64,
@@ -149,7 +240,7 @@ fn summarize(
     let trouble: Option<str> = .None
     let now = cause == Cause.Asked
     let trigger = if now { "manual" } else { "auto" }
-    let done = gambit.compaction.compact(messages, limit, now, focus, session_state(cfg, board, messages), { request =>
+    let done = gambit.compaction.compact(messages, limit, now, focus, session_state(cfg, board, messages, gambit.compaction.state_room(limit)), { request =>
         let before = run_hooks(cfg, gambit.hooks.Occasion {
             event: "PreCompact", subject: trigger.clone(),
             data: [("trigger", gambit.hooks.text_value(trigger)), ("custom_instructions", gambit.hooks.text_value(focus))],
@@ -159,12 +250,12 @@ fn summarize(
             Frontend.show(Event.Compacting)
             let wishes: Vec<str> = [request.focus.trim().clone()]
             wishes.append_move(before.context.clone())
-            let note = ask_note(cfg, board, window, messages, gambit.compaction.NoteRequest { focus: std.text.join(wishes, "\n\n").trim().clone(), ..request.clone() }, cause == Cause.Crowded, mut spent)
+            let note = ask_note(cfg, board, room, window, messages, gambit.compaction.NoteRequest { focus: std.text.join(wishes, "\n\n").trim().clone(), ..request.clone() }, cause == Cause.Crowded, mut spent)
             held_back = note.held_back.clone()
             trouble = note.trouble.clone()
             note.text.clone()
         }
-    })
+    }, window)
     usage = spent
     if held_back.is_some() {
         return Shortened { held_back }
@@ -243,28 +334,42 @@ fn Room.fit(
     if room.given_up || window == 0 {
         return messages
     }
-    let limit = window * FULL_AT / 100
-    if size < limit {
+    let wanted = cfg.reach(model, window).limit
+    // What is usual holds when what is wanted does not work, and says from when on room gets scarce.
+    let most = std.num.max(wanted, gambit.config.usual_compact_at().limit(window))
+    let limit = if room.is_only_window { most } else { wanted }
+    if size < limit || room.waits(window, most, size, step) {
         return messages
     }
     let is_rapid = if room.last is .Some(last) { step - last <= RAPID_STEPS && !room.has_helped } else { false }
     room.rapid = if is_rapid { room.rapid + 1 } else { 0 }
     if room.rapid >= MAX_RAPID {
-        room.given_up = true
-        return messages
+        room.rapid = 0
+        if limit == most {
+            room.given_up = true
+            return messages
+        }
+        room.is_only_window = true
+        Frontend.show(Event.Warning { text: "Summaries from ${limit} tokens on (`compactAt`) make hardly any room, because instructions and tools alone take ${room.overhead}. Gambit waits until ${most} for the rest of this turn." })
+        if size < most {
+            return messages
+        }
+        limit = most
     }
     let left = std.num.max(limit / 4, limit - std.num.min(room.overhead, limit))
     // Where the provider counts more than the estimate, allow less.
     let allowed = if counted > estimated { left * estimated / counted } else { left }
-    let done = summarize(cfg, board, window, messages, allowed, if room.is_crowded { .Crowded } else { .Full }, "", mut usage)
+    let done = summarize(cfg, board, room, window, messages, allowed, if room.is_crowded { .Crowded } else { .Full }, "", mut usage)
+    let is_close = size >= most
     if done.held_back is .Some(why) && !room.is_held {
         room.is_held = true
-        Frontend.show(Event.Warning { text: "The conversation is almost too long for the model, but a hook keeps it from being compacted: ${why}" })
+        Frontend.show(Event.Warning { text: if is_close { "The conversation is almost too long for the model, but a hook keeps it from being compacted: ${why}" } else { "A hook keeps the conversation from being compacted: ${why}" } })
     }
     if done.trouble is .Some(why) && room.trouble.is_none() && !room.is_crowded && size < window {
-        Frontend.show(Event.Warning { text: "The conversation is almost too long for the model and could not be summarized: ${why}\nGambit goes on while there is room, and tries again." })
+        Frontend.show(Event.Warning { text: "${if is_close { "The conversation is almost too long for the model and" } else { "Older messages" }} could not be summarized: ${why}\nGambit goes on while there is room, and tries again later." })
     }
     room.trouble = done.trouble.clone()
+    room.failed = if done.trouble.is_some() || done.held_back.is_some() { .Some((step, size)) } else { .None }
     match done.messages {
         .Some(shorter) => {
             room.last = .Some(step)
@@ -275,6 +380,16 @@ fn Room.fit(
         }
         .None => messages,
     }
+}
+
+/// Whether it is too soon to try again after a summary that could not be had. It costs a request or runs a
+/// hook each time. Without room in the window it is always tried.
+fn Room.waits(room: Room, window: u64, most: u64, size: u64, step: u64) -> bool {
+    let .Some((at, before)) = room.failed else { return false }
+    if size >= window || (size >= most && before < most) {
+        return false
+    }
+    if size >= most { size < before + window / RETRY_PART } else { step < at + RETRY_STEPS }
 }
 
 /// How a compaction the user asked for went.
@@ -303,9 +418,13 @@ pub fn compact_now(cfg: AgentConfig, board: Option<Board>, move messages: Vec<ga
 } {
     let usage = gambit.providers.Usage {}
     let window = cfg.window_for(cfg.model)
-    let limit = window * FULL_AT / 100
+    let limit = cfg.reach(cfg.model, window).limit
     let left = std.num.max(limit / 4, limit - std.num.min(request_overhead(cfg), limit))
-    let done = summarize(cfg, board, window, messages, left, .Asked, focus, mut usage)
+    let room = Room { window, overhead: request_overhead(cfg) }
+    if board is .Some(shared) {
+        room.beginning = shared.beginning(cfg)
+    }
+    let done = summarize(cfg, board, room, window, messages, left, .Asked, focus, mut usage)
     if done.messages.is_some() && board is .Some(shared) {
         // What was cached is not asked for again.
         shared.state.with { mut state => let_caches_go(mut state, { session => session == cfg.session }) }
