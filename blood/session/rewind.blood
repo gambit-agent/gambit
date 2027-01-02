@@ -152,13 +152,29 @@ pub fn Session.bring_back(mut session: Session, removed: Removed) needs { std.sy
     session.title = title_in(restored) ?? ""
 }
 
+/// The lines of a transcript without keys. Those without one stay as they are, also when they make no sense.
+fn lines_without_keys(vault: gambit.secrets.Vault, text: str) -> str needs { std.sys.Fs } {
+    vault.look(gambit.secrets.LATELY_NS)
+    let out: Vec<str> = []
+    for line in text.split("\n") {
+        if !vault.finds(line) {
+            out.push(line.clone())
+            continue
+        }
+        let record: Option<Record> = try { .Some(std.json.decode<Record>(line)?) } catch { std.json.Bad { .. } => .None }
+        // What cannot be read can have a key in it all the same.
+        out.push(if record is .Some(known) { std.json.encode(without_keys(vault, known)) } else { vault.hide_latest(line.clone()) })
+    }
+    std.text.join(out, "\n")
+}
+
 /// Copies the conversation into a new one. Answers with it and how many messages it has.
 pub fn Session.fork(session: Session) -> (Session, u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { SessionError } {
     let records = session.records()?
     if records.is_empty() {
         fail SessionError { message: "There is nothing to fork yet." }
     }
-    let copy = Session { goal: session.goal.clone(), ..start(session.data_dir, session.project)? }
+    let copy = Session { goal: session.goal.clone(), ..start(session.data_dir, session.project, session.vault)? }
     copy.project = session.project.clone()
     let meta = Meta {
         forkedFrom: .Some(session.id.clone()),
@@ -167,7 +183,8 @@ pub fn Session.fork(session: Session) -> (Session, u64) needs { std.sys.Fs, std.
         project: .Some(session.project.clone()),
     }
     try {
-        let text = std.sys.Fs.read_text(session.transcript_path())?
+        // The copy is a new file, so it gets no keys, even when they are in the old one.
+        let text = lines_without_keys(session.vault, std.sys.Fs.read_text(session.transcript_path())?)
         std.sys.Fs.make_dir_all(folder(copy))?
         std.sys.Fs.write_atomic(gambit.paths.join(folder(copy), "meta.json"), std.bytes.of_str("${std.json.encode(meta)}\n"))?
         std.sys.Fs.write_atomic(copy.transcript_path(), std.bytes.of_str(text))?
@@ -202,8 +219,8 @@ fn add_branch(all: Vec<Summary>, one: Summary, prefix: str, connector: str, mut 
 }
 
 /// All conversations of the project, with those that were forked below the ones they came from.
-pub fn tree(data_dir: str, root: str) -> str needs { std.sys.Fs } {
-    let all = list(data_dir, root, true)
+pub fn tree(data_dir: str, root: str, vault: gambit.secrets.Vault = gambit.secrets.Vault {}) -> str needs { std.sys.Fs } {
+    let all = list(data_dir, root, true, vault)
     if all.is_empty() {
         return "No conversations found."
     }

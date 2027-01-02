@@ -1,0 +1,71 @@
+/// Keys in saved conversations: none is written, and those of older versions are hidden when they are read.
+namespace gambit.session
+
+const KEY: str = "sk-FAKE-0123456789abcdef"
+const MARK: str = "[hidden: OPENAI_API_KEY]"
+
+priv fn knowing() -> gambit.secrets.Vault { gambit.secrets.Vault.open([("OPENAI_API_KEY", KEY.clone()), ("ODD_PASSWORD", "ab/\"cd\"/0123456789")], []) }
+
+priv fn say_all(session: Session, ending: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { SessionError } {
+    let _ = session.add_prompt("use ${KEY}", "context ${KEY}")?
+    session.add_hidden("skill ${KEY}")?
+    session.add_notice("notice ${KEY}")?
+    session.add_event(.Thought { text: "I see ${KEY}", original: .Some(gambit.providers.Original { model: "m", items: "[{\"thinking\":\"I see ${KEY}\",\"signature\":\"x\"}]" }), calls: 0 })?
+    session.add_event(.Said { text: "It is ${KEY}" })?
+    session.add_event(.Thought { text: "Nothing in this", original: .Some(gambit.providers.Original { model: "m", items: "[{\"signature\":\"good\"}]" }), calls: 1 })?
+    session.add_event(.ToolEnd { call: call("c1", "bash", "{\"command\":\"echo ${KEY}\"}"), preamble: .Some("with ${KEY}"), output: "${KEY} ab/\"cd\"/0123456789 {\"p\":\"ab\\/\\\"cd\\\"\\/0123456789\"}", status: .Completed })?
+    session.add_event(.Heard { letter: .Report { title: "a", text: "report ${KEY}", ok: true } })?
+    session.add_event(.Compacted { summary: "summary ${KEY}", kept: 2, saving: gambit.agent.Saving { summarized: 1, before: 2, after: 1 } })?
+    session.add_event(.Said { text: ending.clone() })?
+}
+
+test "no record of a conversation has a key in it, and what is signed stays whole or goes" {
+    provide { Machine } {
+        std.sys.Fs.make_dir_all("/repo/.git")?
+        let session = start("/data", "/repo", knowing())?
+        say_all(session, "bye")?
+        let text = std.sys.Fs.read_text(session.transcript_path())?
+        assert !text.contains("0123456789") && text.split(MARK).len() == 12 && text.contains("[hidden: ODD_PASSWORD]")
+        // Every line can still be read.
+        let records = session.records()?
+        assert records.len() == text.trim_end().lines().len()
+        let originals: Vec<bool> = records.filter({ one => if one.metadata is .Some(data) { data.reasoningText.is_some() } else { false } }).map { one => if one.metadata is .Some(data) { data.original.is_some() } else { false } }
+        assert originals == [false, true] && text.contains("{\\\"signature\\\":\\\"good\\\"}")
+    }
+}
+
+test "the keys in an old conversation are hidden when it is read, and its file stays as it is" {
+    provide { Machine } {
+        std.sys.Fs.make_dir_all("/repo/.git")?
+        // As an older version has saved it.
+        let old = start("/data", "/repo")?
+        say_all(old, "bye")?
+        let before = std.sys.Fs.read_text(old.transcript_path())?
+        assert before.contains(KEY)
+        let (session, records) = open("/data", "/repo", old.id, knowing())?
+        let messages = std.json.encode(to_messages(records))
+        assert !messages.contains("0123456789") && messages.contains(MARK)
+        assert !std.json.encode(session.records()?).contains("0123456789")
+        assert list("/data", "/repo", false, knowing())[0].title == "use ${MARK}"
+        assert !tree("/data", "/repo", knowing()).contains("0123456789")
+        assert std.sys.Fs.read_text(old.transcript_path())? == before
+        // A copy is a new file.
+        let (copy, _) = session.fork()?
+        let copied = std.sys.Fs.read_text(copy.transcript_path())?
+        assert !copied.contains("0123456789") && copied.contains(MARK) && copy.records()?.len() == session.records()?.len()
+    }
+}
+
+test "what agents say and what is typed is kept without keys" {
+    provide { Machine } {
+        let vault = knowing()
+        provide { AgentFiles } {
+            assert gambit.agent.Archive.told("/data/a", "look at ${KEY}", vault).is_none()
+            assert gambit.agent.Archive.note("/data/a", .Said { text: "it is ${KEY}" }, vault).is_none()
+            assert gambit.agent.Archive.recall("/data/a", vault) == [gambit.providers.user_message("look at ${MARK}"), gambit.providers.assistant_message(.Some("it is ${MARK}"), [])]
+        }
+        assert !std.sys.Fs.read_text("/data/a/transcript.jsonl")?.contains(KEY)
+        let log = InputLog.new("/data")
+        assert log.keep("use ${KEY}", vault) && log.earlier() == ["use ${MARK}"]
+    }
+}

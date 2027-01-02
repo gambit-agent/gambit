@@ -3,21 +3,22 @@
 /// did in `transcript.jsonl` beside it.
 namespace gambit.agent
 
-/// Whoever writes down what agents say and do. All of it goes into the agent's own folder.
+/// Whoever writes down what agents say and do. All of it goes into the agent's own folder, without the keys
+/// that `vault` knows.
 pub shareable service Archive {
     /// Saves what an agent was told. Answers with what went wrong.
-    fn told(folder: str, prompt: str) -> Option<str> from {};
+    fn told(folder: str, prompt: str, vault: gambit.secrets.Vault) -> Option<str> from {};
     /// Saves what an event adds.
-    fn note(folder: str, event: Event) -> Option<str> from {};
+    fn note(folder: str, event: Event, vault: gambit.secrets.Vault) -> Option<str> from {};
     /// What an agent knew when it was last at work.
-    fn recall(folder: str) -> Vec<gambit.providers.Message> from {};
+    fn recall(folder: str, vault: gambit.secrets.Vault) -> Vec<gambit.providers.Message> from {};
 }
 
 /// Keeps nothing, for tests.
 pub layer Archive.Nothing: Archive {
-    fn told(folder: str, prompt: str) -> Option<str> { .None }
-    fn note(folder: str, event: Event) -> Option<str> { .None }
-    fn recall(folder: str) -> Vec<gambit.providers.Message> { [] }
+    fn told(folder: str, prompt: str, vault: gambit.secrets.Vault) -> Option<str> { .None }
+    fn note(folder: str, event: Event, vault: gambit.secrets.Vault) -> Option<str> { .None }
+    fn recall(folder: str, vault: gambit.secrets.Vault) -> Vec<gambit.providers.Message> { [] }
 }
 
 /// An agent without what belongs to the running program, such as keys.
@@ -149,7 +150,8 @@ fn Board.save(board: Board, number: u64) needs { std.sys.Fs } {
     if folder.is_empty() {
         return
     }
-    let text = "${std.json.encode(saved)}\n"
+    let vault = board.vault()
+    let text = vault.hide("${std.json.encode(saved)}\n")
     let mark = std.hash.fnv1a(std.bytes.of_str(text))
     // An agent is saved before it waits for a place and again before it begins, mostly as the same.
     if mark == written {
@@ -169,20 +171,22 @@ fn Board.save(board: Board, number: u64) needs { std.sys.Fs } {
 }
 
 /// The task kept in a folder. A damaged one must not keep the conversation from being opened.
-fn saved_task(folder: str) -> Option<SavedTask> needs { std.sys.Fs } {
-    let text = gambit.files.read(gambit.paths.join(folder, "task.json")) ?? return .None
+fn saved_task(folder: str, vault: gambit.secrets.Vault) -> Option<SavedTask> needs { std.sys.Fs } {
+    // One of an older version can have keys in it.
+    let text = vault.hide_latest(gambit.files.read(gambit.paths.join(folder, "task.json")) ?? return .None)
     match try std.json.decode<SavedTask>(text) {
         .Ok(saved) => .Some(saved),
         .Err(_) => .None,
     }
 }
 
-/// The tasks of a conversation, oldest first.
-pub fn saved_tasks(data_dir: str, session: str) -> Vec<SavedTask> needs { std.sys.Fs } {
+/// The tasks of a conversation, oldest first, without the keys that `vault` knows.
+pub fn saved_tasks(data_dir: str, session: str, vault: gambit.secrets.Vault = gambit.secrets.Vault {}) -> Vec<SavedTask> needs { std.sys.Fs } {
+    vault.look()
     let folder = tasks_folder(data_dir, session)
     let out: Vec<SavedTask> = []
     for entry in std.sys.Fs.list(folder) ?? [] {
-        let .Some(saved) = saved_task(gambit.paths.join(folder, entry.name)) else { continue }
+        let .Some(saved) = saved_task(gambit.paths.join(folder, entry.name), vault) else { continue }
         if saved.task.id == entry.name && saved.task.session == session {
             out.push(saved)
         }
@@ -312,9 +316,9 @@ fn cut_off_lines(tasks: Vec<Task>, team: Option<(str, str)>) -> Vec<str> {
 }
 
 /// The same for a conversation that is not on a board yet.
-pub fn cut_off_in(data_dir: str, session: str) -> Vec<str> needs { std.sys.Fs } {
+pub fn cut_off_in(data_dir: str, session: str, vault: gambit.secrets.Vault = gambit.secrets.Vault {}) -> Vec<str> needs { std.sys.Fs } {
     let tasks: Vec<Task> = []
-    for one in saved_tasks(data_dir, session) {
+    for one in saved_tasks(data_dir, session, vault) {
         if !(one.task.kind is .Loop) && !one.task.status.is_over() && !is_held(task_folder(data_dir, session, one.task.id)) {
             tasks.push(one.task.clone())
         }

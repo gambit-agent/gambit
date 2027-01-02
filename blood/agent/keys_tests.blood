@@ -1,0 +1,249 @@
+/// Keys in a turn: the model, hooks and files get marks, and a mark never goes where the key should.
+namespace gambit.agent
+
+const KEY: str = "sk-FAKE-0123456789abcdefghij"
+const MARK: str = "[hidden: OPENAI_API_KEY]"
+
+priv fn knowing(root: str) -> gambit.secrets.Vault { gambit.secrets.Vault.open([("OPENAI_API_KEY", KEY.clone())], [gambit.secrets.Place { path: root.clone(), kind: .Folder }]) }
+
+priv fn keyed(root: str) -> AgentConfig { AgentConfig { workspace: gambit.tools.Workspace { root: root.clone(), vault: knowing(root) }, model: "m", session: "s", max_steps: 20 } }
+
+priv fn a_call(id: str, name: str, arguments: str) -> gambit.providers.ToolCall { gambit.providers.ToolCall { id: id.clone(), kind: "function", function: gambit.providers.FunctionCall { name: name.clone(), arguments: arguments.clone() } } }
+
+priv fn count_up(seen: std.sync.Mutex<Vec<Vec<gambit.providers.Message>>>, messages: Vec<gambit.providers.Message>) -> u64 {
+    seen.with { mut all =>
+        all.push(messages.clone())
+        all.len() - 1
+    }
+}
+
+/// Makes one call after the other, whatever comes of them, and remembers what it was sent.
+layer Model.Plays(calls: view Vec<(str, str)>, seen: view std.sync.Mutex<Vec<Vec<gambit.providers.Message>>>): Model {
+    fn step(request: gambit.providers.ChatRequest, shown: bool) -> gambit.providers.Turn fails { gambit.providers.ChatError } {
+        let at = count_up(seen, request.messages)
+        let made: Vec<gambit.providers.ToolCall> = if at < calls.len() { [a_call("c${at}", calls[at].0, calls[at].1)] } else { [] }
+        let original: Option<gambit.providers.Original> = .Some(gambit.providers.Original { model: "m", items: "[{\"signature\":\"${at}\"}]" })
+        gambit.providers.Turn { message: gambit.providers.Message { original, ..gambit.providers.assistant_message(.Some("step ${at}"), made) }, usage: gambit.providers.Usage {}, finish_reason: .None, model: .None, reasoning: "" }
+    }
+    fn window(id: str) -> u64 { 0 }
+}
+
+/// Runs the calls in one turn. Answers with the results in order, and every request.
+priv fn played(cfg: AgentConfig, calls: Vec<(str, str)>) -> (Vec<str>, Vec<Vec<gambit.providers.Message>>) needs { Frontend, Outside, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let seen: std.sync.Mutex<Vec<Vec<gambit.providers.Message>>> = std.sync.Mutex.new([])
+    let outcome = provide { Model.Plays(calls, seen) } { run_prompt(cfg, .None, [], "go") }
+    let results: Vec<str> = outcome.messages.filter({ one => one.role == "tool" }).map { one => (one.content ?? "").clone() }
+    (results, std.sync.Mutex.into_inner(move seen))
+}
+
+priv fn text_args(entries: Vec<(str, str)>) -> str {
+    let out = std.json.object()
+    for (name, value) in entries {
+        out.push(name, gambit.hooks.text_value(value))
+    }
+    out.finish().encode()
+}
+
+test "the model works on a file with a key without ever seeing it" {
+    provide { Outside.Nothing, std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live, Frontend.Free } {
+        std.sys.Fs.make_dir_all("/w")?
+        std.sys.write_text("/w/.env", "A=1\nOPENAI_API_KEY=${KEY}\nB_TOKEN=aqwe1111bqwe\n")?
+        let (results, requests) = played(keyed("/w"), [
+            ("read", "{\"path\":\".env\"}"),
+            ("grep", "{\"pattern\":\"KEY\",\"path\":\".env\"}"),
+            ("write", text_args([("path", ".env"), ("content", "A=2\nOPENAI_API_KEY=${MARK}\nB_TOKEN=[hidden: B_TOKEN]\n")])),
+            ("write", text_args([("path", "copy.txt"), ("content", "OPENAI_API_KEY=${MARK}\n")])),
+        ])
+        assert std.sys.Fs.read_text("/w/.env")? == "A=2\nOPENAI_API_KEY=${KEY}\nB_TOKEN=aqwe1111bqwe\n" && !std.sys.Fs.exists("/w/copy.txt")?
+        assert results.len() == 4 && results[0].contains("2: OPENAI_API_KEY=${MARK}\n3: B_TOKEN=[hidden: B_TOKEN]") && results[1].contains(MARK) && results[2].contains("-A=1") && results[3].contains("Nothing was changed")
+        for request in requests {
+            let text = std.json.encode(request)
+            assert !text.contains("0123456789") && !text.contains("aqwe1111")
+        }
+        // Each request begins with the one before, byte for byte: all that the provider has cached stays good,
+        // and what it has signed stays as it was.
+        assert requests.len() == 5
+        for i in 1..requests.len() {
+            assert requests[i].slice(0, requests[i - 1].len()) == requests[i - 1]
+        }
+    }
+}
+
+test "a call in which a mark would take the place of a key does not run" {
+    provide { Outside.Nothing, std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live, Frontend.Free } {
+        std.sys.Fs.make_dir_all("/w")?
+        let calls: Vec<(str, str)> = [
+            ("bash", text_args([("command", "cat > .env <<EOF\nOPENAI_API_KEY=${MARK}\nEOF")])),
+            // Written in another way in JSON, it is the same text.
+            ("bash", "{\"command\":\"echo \\u005bhidden: OPENAI_API_KEY] > .env\"}"),
+            ("writeStdin", text_args([("taskId", "a"), ("text", "export K=${MARK}\n")])),
+            ("mcp__files__write", text_args([("text", MARK.clone())])),
+            ("call-mcp-tool", "{\"serverName\":\"files\",\"toolName\":\"write\",\"arguments\":{\"text\":\"${MARK}\"}}"),
+            ("add-mcp-server", "{\"name\":\"x\",\"type\":\"stdio\",\"command\":\"x\",\"env\":{\"K\":\"${MARK}\"}}"),
+            ("plugin__p__save", text_args([("text", MARK.clone())])),
+            ("schedule", text_args([("check", "test ${MARK}")])),
+            ("writeMemory", text_args([("content", "the key is ${MARK}")])),
+            // Not known in this run.
+            ("bash", text_args([("command", "echo [hidden: GITHUB_TOKEN]")])),
+        ]
+        let (results, _) = played(keyed("/w"), calls)
+        assert results.len() == calls.len()
+        for result in results {
+            assert result.starts_with("This call was not run: it has [hidden: ")
+        }
+        // Words in brackets are no mark, and who only reads or asks may have one.
+        let (others, _) = played(keyed("/w"), [("bash", text_args([("command", "echo [hidden: NAME]")])), ("grep", text_args([("pattern", "x"), ("path", ".")]))])
+        assert !others[0].contains("This call was not run") && !others[1].contains("This call was not run")
+    }
+}
+
+test "a mark that is typed into a terminal in two pieces is refused" {
+    provide { Outside.Nothing, std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live, Frontend.Free } {
+        assert with_board({ board =>
+            board.add(Task { id: "a", kind: .Command, title: "shell", status: .Running, background: true, session: "s", started_by: "" }, work_command_tty())
+            board.state.with { mut state => state.stdin[0].pending = ["export K=[hidden: OPENAI_"] }
+            let call = a_call("1", "writeStdin", text_args([("taskId", "a"), ("text", "API_KEY]\n")]))
+            assert mark_in_call(keyed("/w"), .Some(board), call) == .Some(MARK)
+            let harmless = a_call("1", "writeStdin", text_args([("taskId", "a"), ("text", "x\n")]))
+            assert mark_in_call(keyed("/w"), .Some(board), harmless).is_none()
+        })
+    }
+}
+
+test "a script gets marks, and its calls obey the same rules" {
+    provide { Outside.Nothing, std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Capture, Frontend.Free, Model.Lua } {
+        std.sys.Fs.make_dir_all("/w")?
+        std.sys.write_text("/w/.env", "A=1\nOPENAI_API_KEY=${KEY}\n")?
+        let read = run_prompt(keyed("/w"), .None, [], "local t = call('read', { path = '.env' }) return t")
+        assert read.text.contains(MARK) && !read.text.contains("0123456789")
+        // It can change the text and write it back.
+        let _ = run_prompt(keyed("/w"), .None, [], "local t = call('read', { path = '.env' }) call('write', { path = '.env', content = (t:gsub('A=1', 'A=2')) })")
+        assert std.sys.Fs.read_text("/w/.env")? == "A=2\nOPENAI_API_KEY=${KEY}\n"
+        let refused = run_prompt(keyed("/w"), .None, [], "local t = call('read', { path = '.env' }) local ok, why = pcall(call, 'bash', { command = 'echo ' .. t }) return { ok, why }")
+        assert refused.text.contains("This call was not run")
+        let _ = run_prompt(keyed("/w"), .None, [], "pcall(call, 'write', { path = 'copy.txt', content = call('read', { path = '.env' }) })")
+        assert !std.sys.Fs.exists("/w/copy.txt")?
+    }
+}
+
+/// Keeps what the front end is shown.
+layer Frontend.Keeps(shown: view std.sync.Mutex<Vec<str>>): Frontend {
+    fn show(event: Event) { keep_shown(shown, std.text.show(event)) }
+    fn authorize(call: gambit.providers.ToolCall, limits: Vec<Vec<gambit.tools.Active>>, advice: gambit.permissions.Advice) -> Verdict { .Allow }
+    fn consult(call: gambit.providers.ToolCall) -> gambit.tools.ToolResult { gambit.tools.ToolResult { text: "", ok: true } }
+    fn read_guard(tool: str) -> gambit.permissions.ReadGuard { gambit.permissions.ReadGuard.open() }
+    fn stopped() -> bool { false }
+}
+
+priv fn keep_shown(shown: std.sync.Mutex<Vec<str>>, text: str) { shown.with { mut all => all.push(text.clone()) } }
+
+test "the user hears once of each key that was hidden" {
+    let shown: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new([])
+    provide { Outside.Nothing, std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live, Frontend.Keeps(shown) } {
+        std.sys.Fs.make_dir_all("/w") ?? ()
+        std.sys.write_text("/w/a.txt", "${KEY}\n") ?? ()
+        let cfg = keyed("/w")
+        let read: (str, str) = ("read", "{\"path\":\"a.txt\"}")
+        let _ = played(cfg, [read.clone(), read.clone()])
+        let _ = played(cfg, [read.clone()])
+        // An agent says nothing: nobody looks at it.
+        let _ = played(AgentConfig { me: "a", session: "t", ..cfg.clone() }, [read])
+    }
+    let all = std.sync.Mutex.into_inner(move shown)
+    assert all.filter({ one => one.contains("Your OPENAI_API_KEY was in what a tool returned. The model got ${MARK} instead.") }).len() == 1
+    assert !all.any { one => one.contains("0123456789") }
+}
+
+test "hooks and plugins get marks, and cannot bring a key back in" {
+    provide { Outside.Nothing, std.sys.Host, Frontend.Free } {
+        let dir = std.r#test.TempDir.with_prefix("gambit-hook-keys")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.sys.Fs.resolve(dir.path())?
+        std.sys.write_text(gambit.paths.join(root, "a.txt"), "${KEY}\n")?
+        let problems: Vec<str> = []
+        let text = "{\"hooks\":{\"PreToolUse\":[{\"hooks\":[{\"command\":\"cat >> told.txt\"}]}],\"PostToolUse\":[{\"hooks\":[{\"command\":\"cat >> told.txt; echo '{\\\"hookSpecificOutput\\\":{\\\"additionalContext\\\":\\\"note ${KEY}\\\"}}'\"}]}]}}"
+        let hooks = gambit.hooks.Hooks { list: gambit.hooks.parse(text, "hooks.json", mut problems), root: root.clone(), bash: gambit.paths.bash_program(), data_dir: root.clone(), session: "s", vault: knowing(root) }
+        let .Ok(plugin) = gambit.plugins.read("p", "p.lua", "plugin.on('PostToolUse', function(event) return { context = event.tool_response:find('0123456789', 1, true) and 'plugin: a key' or 'plugin: no key' } end)") else { assert false; return }
+        hooks.plugins.push(plugin.clone())
+        let cfg = AgentConfig { hooks, ..keyed(root) }
+        let (results, _) = played(cfg, [("read", "{\"path\":\"a.txt\"}"), ("grep", text_args([("pattern", KEY.clone())]))])
+        assert problems.is_empty() && results[0].contains(MARK) && results[0].contains("note ${MARK}") && results[0].contains("plugin: no key") && !std.text.join(results, "").contains("0123456789")
+        let told = std.sys.Fs.read_text(gambit.paths.join(root, "told.txt"))?
+        assert told.contains("PreToolUse") && told.contains("PostToolUse") && told.contains(MARK) && !told.contains("0123456789")
+    }
+}
+
+test "what an agent or a command in the background leaves on the disk has no keys" {
+    provide { std.sys.Host, Archive.Nothing } {
+        let dir = std.r#test.TempDir.with_prefix("gambit-task-keys")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.sys.Fs.resolve(dir.path())?
+        let vault = knowing(root)
+        let keys = gambit.accounts.Keys { variables: [("OPENAI_API_KEY", KEY.clone())], vault }
+        assert with_board({ board =>
+            board.note_keys(keys)
+            board.add(kept_task("a", 0), kept_work(root))
+            board.save(1)
+            let _ = board.begin(1, 5)
+            board.finish(1, .Completed, "it is ${KEY}", "failed with ${KEY}", 6)
+            board.save(1)
+        })
+        let file = gambit.paths.join(task_folder(root, "s1", "a"), "task.json")
+        let text = gambit.files.read(file) ?? ""
+        assert text.contains("it is ${MARK}") && !text.contains("0123456789")
+        // One of an older version is hidden when it is read, and stays as it is.
+        let old = text.replace(MARK, KEY)
+        gambit.files.save(file, old)?
+        assert saved_tasks(root, "s1", vault)[0].output == "it is ${MARK}" && gambit.files.read(file) == .Some(old)
+    }
+}
+
+test "a command on the board has no key in its live output, its file and its report" {
+    provide { crypto.Unaudited, std.sys.Host, std.os.Libc, pty.PtySys, std.sys.ProcSys, std.tasks.PoolTasks, Archive.Nothing, http.Client.Stub(http.ClientStubConfig.empty()), http.TlsNone, http.LiteralLookup } {
+        let dir = std.r#test.TempDir.with_prefix("gambit-board-keys")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.sys.Fs.resolve(dir.path())?
+        let ws = gambit.tools.Workspace { root: root.clone(), bash: gambit.paths.bash_program(), vault: knowing(root) }
+        assert with_board({ board =>
+            // More than goes into a result, so that it is written to a file.
+            let command = gambit.tools.Command { text: "yes 'K=${KEY};' | head -n 4000", folder: root.clone(), timeout_ms: .None }
+            board.add(Task { id: "11111111-1111-4111-8111-111111111111", kind: .Command, title: "long", status: .Waiting, background: true, session: "s", started_by: "" }, Work.Command { workspace: ws.clone(), command, data_dir: root.clone() })
+            assert board.begin(1, 1)
+            carry_out(board, 1)
+            let output = board.output("11111111-1111-4111-8111-111111111111")
+            assert output.contains(MARK) && output.contains("Full output") && !output.contains("0123456789")
+            let letters = board.take("")
+            assert letters.len() == 1 && letter_text(letters[0]).contains(MARK) && !letter_text(letters[0]).contains("0123456789")
+        })
+        let saved = gambit.files.read(gambit.paths.join(output_folder(root, "s"), "11111111-1111-4111-8111-111111111111.txt")) ?? ""
+        assert saved == "K=${MARK};\n".repeat(4000)
+    }
+}
+
+priv fn edit_a_line(board: Board, vault: gambit.secrets.Vault, root: str, i: u64) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let shared: Option<Board> = .Some(board)
+    let ws = gambit.tools.Workspace { root: root.clone(), vault }
+    provide { gambit.tools.Drafts.OnBoard(shared) } {
+        on_files(ws, "edit", text_args([("path", ".env"), ("oldString", "L${i}=0\nOPENAI_API_KEY${i}=${MARK}"), ("newString", "L${i}=1\nOPENAI_API_KEY${i}=${MARK}")])).ok
+    }
+}
+
+test "agents that change a file with keys at the same time lose neither a line nor a key" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("gambit-both-keys")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.sys.Fs.resolve(dir.path())?
+        let (before, after) = ("", "")
+        let numbers: Vec<u64> = []
+        for i in 0..12u64 {
+            numbers.push(i)
+            before.push("L${i}=0\nOPENAI_API_KEY${i}=${KEY}\n")
+            after.push("L${i}=1\nOPENAI_API_KEY${i}=${KEY}\n")
+        }
+        let file = gambit.paths.join(root, ".env")
+        std.sys.write_text(file, before)?
+        let vault = knowing(root)
+        assert with_board({ board => assert std.tasks.par_map(numbers, { i => edit_a_line(board, vault, root, i) }).all { done => done } })
+        assert std.sys.Fs.read_text(file)? == after
+    }
+}
