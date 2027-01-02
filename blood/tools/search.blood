@@ -28,7 +28,19 @@ fn is_folder_way(top: str, below: str) -> bool needs { std.sys.Fs } {
     true
 }
 
-/// Visits the files of `path`, in order, until `visit` answers false. Outside of the workspace it ends after
+/// After so many files of one folder a search looks whether the folder is still there.
+const FILES_AT_ONCE: u64 = 200
+
+/// What a search comes to.
+enum Found {
+    File { name: str, path: str, is_outside: bool },
+    /// The files since the last time were where the walk has found them, so what they gave can stay.
+    There,
+    /// They were not: somebody has put a link in the place of their folder. What they gave has to be dropped.
+    Gone,
+}
+
+/// Visits the files of `path`, in order, until `visit` answers false for one. Outside of the workspace it ends after
 /// `limit_ns`, and answers then with a note that not all were visited.
 fn each_file(
     ws: Workspace,
@@ -37,7 +49,7 @@ fn each_file(
     visible: |str, str| -> bool,
     stopped: || -> bool,
     limit_ns: u64,
-    visit: |str, str, bool| -> bool,
+    visit: |Found| -> bool,
 ) -> str needs { std.sys.Fs } fails { ToolError } {
     let start = readable(ws, path ?? ".")?
     if !gambit.files.exists(start.path) {
@@ -62,6 +74,9 @@ fn each_file(
     let looked: u64 = 0
     // The folder outside that the last file was in, and whether that is where it was found.
     let (folder, is_there) = ("", start.is_outside && is_folder_way(start.real, ""))
+    let unsettled: u64 = 0
+    let note = ""
+    let is_full = false
     while files.next() is .Some(entry) {
         let now = std.perf.now_ns()
         if now >= looked + LOOK_UP_NS {
@@ -70,7 +85,8 @@ fn each_file(
                 fail ToolError { message: "The search was stopped." }
             }
             if start.is_outside && now - began >= limit_ns {
-                return "(Stopped after ${limit_ns / 1_000_000_000} seconds, before all files were looked at. Use a narrower path.)"
+                note = "(Stopped after ${limit_ns / 1_000_000_000} seconds, before all files were looked at. Use a narrower path.)"
+                break
             }
         }
         // A link may lead out of the workspace, and what is inside is found without it.
@@ -92,6 +108,11 @@ fn each_file(
         let real = gambit.paths.join(start.real, rel)
         if start.is_outside && !rel.is_empty() {
             let up = std.path.parent_in(std.path.host_flavor(), rel) ?? ""
+            if unsettled > 0 && (up != folder || unsettled >= FILES_AT_ONCE) {
+                is_there = is_folder_way(start.real, folder)
+                let _ = visit(if is_there { .There } else { .Gone })
+                unsettled = 0
+            }
             if up != folder {
                 is_there = is_folder_way(start.real, up)
                 folder = up
@@ -99,15 +120,25 @@ fn each_file(
             if !is_there {
                 continue
             }
+            unsettled += 1
         }
         if keys.hold_found(real) {
             continue
         }
-        if visible(name, real) && !visit(name, full, start.is_outside) {
-            return ""
+        if visible(name, real) && !visit(.File { name, path: full, is_outside: start.is_outside }) {
+            is_full = true
+            break
         }
     }
-    ""
+    if unsettled > 0 {
+        is_there = is_folder_way(start.real, folder)
+        let _ = visit(if is_there { .There } else { .Gone })
+        // What had filled the result is dropped, so nothing else would say that there is more.
+        if is_full && !is_there {
+            note = "(Stopped after a folder had become a link. Search again to see the rest.)"
+        }
+    }
+    note
 }
 
 fn find_files(ws: Workspace, args: GlobArgs, visible: |str, str| -> bool, stopped: || -> bool) -> (str, str) needs { std.sys.Fs } fails { ToolError } {
@@ -116,8 +147,13 @@ fn find_files(ws: Workspace, args: GlobArgs, visible: |str, str| -> bool, stoppe
         fail ToolError { message: "Parameter \"pattern\" must be a non-empty string." }
     }
     let names: Vec<str> = []
-    let note = each_file(ws, args.path, .Some(walk.Glob.parse(gambit.paths.to_slash(pattern))), visible, stopped, OUTSIDE_LIMIT_NS, { name, _, _ =>
-        names.push(name.clone())
+    let settled: u64 = 0
+    let note = each_file(ws, args.path, .Some(walk.Glob.parse(gambit.paths.to_slash(pattern))), visible, stopped, OUTSIDE_LIMIT_NS, { found =>
+        match found {
+            .File { name, .. } => names.push(name.clone()),
+            .There => settled = names.len(),
+            .Gone => names.truncate(settled),
+        }
         names.len() < MAX_FILES
     })?
     if names.is_empty() {
@@ -132,8 +168,10 @@ fn find_files(ws: Workspace, args: GlobArgs, visible: |str, str| -> bool, stoppe
 /// The files that fit a pattern, by their names from the root. As many as a search looks at.
 pub fn matching_files(ws: Workspace, pattern: str, visible: |str, str| -> bool) -> Vec<str> needs { std.sys.Fs } fails { ToolError } {
     let names: Vec<str> = []
-    let _ = each_file(ws, .None, .Some(walk.Glob.parse(gambit.paths.to_slash(pattern))), visible, { => false }, OUTSIDE_LIMIT_NS, { name, _, _ =>
-        names.push(name.clone())
+    let _ = each_file(ws, .None, .Some(walk.Glob.parse(gambit.paths.to_slash(pattern))), visible, { => false }, OUTSIDE_LIMIT_NS, { found =>
+        if found is .File { name, .. } {
+            names.push(name.clone())
+        }
         names.len() < MAX_FILES
     })?
     names
@@ -202,15 +240,27 @@ fn search_files(ws: Workspace, args: GrepArgs, visible: |str, str| -> bool, stop
     let out = std.bytes.Bytes.new()
     let data = std.bytes.Bytes.new()
     let large: u64 = 0
-    let note = each_file(ws, args.path, filter, visible, stopped, OUTSIDE_LIMIT_NS, { name, path, is_outside =>
+    let settled: u64 = 0
+    let note = each_file(ws, args.path, filter, visible, stopped, OUTSIDE_LIMIT_NS, { found =>
+        let (name, path, is_outside) = match found {
+            .File { name, path, is_outside } => (name.clone(), path.clone(), is_outside),
+            .There => {
+                settled = out.len()
+                return true
+            }
+            .Gone => {
+                out.truncate(settled)
+                return true
+            }
+        }
         data.clear()
         let read = if is_outside {
             match try std.sys.Fs.stat(path) {
                 .Ok(stat) => if stat.len > OUTSIDE_FILE_BYTES {
                     large += 1
                     false
-                } else if (try std.sys.Fs.read_regular_bounded_nofollow(path, OUTSIDE_FILE_BYTES)) is .Ok(found) {
-                    data.push_bytes(found.view_of())
+                } else if (try std.sys.Fs.read_regular_bounded_nofollow(path, OUTSIDE_FILE_BYTES)) is .Ok(bytes) {
+                    data.push_bytes(bytes.view_of())
                     true
                 } else {
                     // It can have grown in between.
