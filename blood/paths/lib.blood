@@ -29,20 +29,27 @@ pub fn resolve(base: str, path: str) -> str { resolve_in(std.path.host_flavor(),
 fn ends_part(flavor: std.path.PathFlavor, path: str, at: u64) -> bool { at == path.len() || path.byte(at) == '/' || (flavor is .Windows && path.byte(at) == '\\') }
 
 /// What a shell would make of `path`: `~` and `~/x` are in the folder `home`, unless that is empty, and on
-/// Windows `/c/x`, as Git Bash writes it, is `C:/x`. Everything else stays as it is.
-pub fn plain_in(flavor: std.path.PathFlavor, home: str, path: str) -> str {
+/// Windows `/c/x`, as Git Bash writes it, is `C:/x`. Not when `root` or one of `folders` lies below a folder
+/// `C:/c` and holds the path as Windows reads it. Everything else stays as it is.
+pub fn plain_in(flavor: std.path.PathFlavor, home: str, path: str, root: str = "", folders: Vec<str> = []) -> str {
     let name = path.trim()
     if name.starts_with("~") && !home.is_empty() && ends_part(flavor, name, 1) {
         return to_slash_in(flavor, if name.len() <= 2 { home.clone() } else { resolve_in(flavor, home, "./${name[2..]}") })
     }
-    if flavor is .Windows && name.len() >= 2 && name.byte(0) == '/' && std.text.is_ascii_alpha(name.byte(1)) && ends_part(flavor, name, 2) {
-        let rest = if name.len() > 3 { name[3..].clone() } else { "" }
-        return to_slash_in(flavor, std.path.normalize_in(flavor, "${name[1..2].upper()}:/${rest}"))
+    if !(flavor is .Windows) || name.len() < 2 || name.byte(0) != '/' || !std.text.is_ascii_alpha(name.byte(1)) || !ends_part(flavor, name, 2) {
+        return path.clone()
     }
-    path.clone()
+    let (top, itself) = (resolve_in(flavor, root, name[0..2].clone()), resolve_in(flavor, root, name))
+    let known = folders.clone()
+    known.push(root.clone())
+    if !root.is_empty() && known.any({ folder => contains_in(flavor, top, folder) && contains_in(flavor, folder, itself) }) {
+        return path.clone()
+    }
+    let rest = if name.len() > 3 { name[3..].clone() } else { "" }
+    to_slash_in(flavor, std.path.normalize_in(flavor, "${name[1..2].upper()}:/${rest}"))
 }
 
-pub fn plain(home: str, path: str) -> str { plain_in(std.path.host_flavor(), home, path) }
+pub fn plain(home: str, path: str, root: str = "", folders: Vec<str> = []) -> str { plain_in(std.path.host_flavor(), home, path, root, folders) }
 
 /// A path as a tool reads it: spaces around it are not part of the name.
 pub fn clean(path: str) -> str { path.trim().clone() }
