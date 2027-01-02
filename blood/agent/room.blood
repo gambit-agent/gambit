@@ -67,11 +67,6 @@ struct Room {
     has_told: bool = false,
 }
 
-fn window_of(model: str) -> u64 needs { Model } {
-    let known = Model.window(model)
-    if known == 0 { DEFAULT_WINDOW } else { known }
-}
-
 /// Running work in a line, for the model.
 pub fn Task.line(task: Task, now: u64) -> str {
     if task.kind is .Loop {
@@ -252,26 +247,31 @@ fn summarize(
     let trouble: Option<str> = .None
     let now = cause == Cause.Asked
     let trigger = if now { "manual" } else { "auto" }
-    // Another model can take in more than the one of the conversation, and then it gets more to read.
     let noter = cfg.compaction_model ?? cfg.model
-    let reads = if noter == cfg.model { window } else { cfg.window_for(noter) }
-    let done = gambit.compaction.compact(messages, limit, now, focus, session_state(cfg, board, messages, gambit.compaction.state_room(limit)), { request =>
+    let blocked: Option<str> = .None
+    let done = gambit.compaction.compact_for(messages, limit, now, focus, session_state(cfg, board, messages, gambit.compaction.state_room(limit)), { =>
         let before = run_hooks(cfg, gambit.hooks.Occasion {
             event: "PreCompact", subject: trigger.clone(),
             data: [("trigger", gambit.hooks.text_value(trigger)), ("custom_instructions", gambit.hooks.text_value(focus))],
         })
-        held_back = before.blocked.clone()
-        if held_back.is_some() { .None } else {
-            Frontend.show(Event.Compacting)
-            let wishes: Vec<str> = [request.focus.trim().clone()]
-            wishes.append_move(before.context.clone())
-            let note = ask_note(cfg, board, room, window, messages, gambit.compaction.NoteRequest { focus: std.text.join(wishes, "\n\n").trim().clone(), ..request.clone() }, cause == Cause.Crowded, mut spent)
-            held_back = note.held_back.clone()
-            trouble = note.trouble.clone()
-            note.text.clone()
+        blocked = before.blocked.clone()
+        if blocked.is_some() { .None } else {
+            // Another model can take in more than the one of the conversation, and then it gets more to read. Not
+            // when nobody says how much.
+            let known = if noter == cfg.model { 0 } else { cfg.known_window(noter) }
+            .Some(gambit.compaction.Reader { tokens: if known == 0 { window } else { known }, wishes: before.context.clone() })
         }
-    }, reads)
+    }, { request =>
+        Frontend.show(Event.Compacting)
+        let note = ask_note(cfg, board, room, window, messages, request, cause == Cause.Crowded, mut spent)
+        held_back = note.held_back.clone()
+        trouble = note.trouble.clone()
+        note.text.clone()
+    })
     usage = spent
+    if blocked.is_some() {
+        held_back = blocked
+    }
     if held_back.is_some() {
         return Shortened { held_back }
     }

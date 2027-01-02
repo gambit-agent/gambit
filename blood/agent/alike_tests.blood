@@ -228,3 +228,30 @@ test "a model for summaries that takes in more gets more to read" {
     }
     assert lengths[0] < 30_000 && lengths[1] > 40_000
 }
+
+/// Counts how often it is asked for the window of a model, of which nobody knows it, and how long notes are.
+layer Model.Unknown(windows: view std.sync.Atomic<u64>, notes: view std.sync.Mutex<Vec<u64>>): Model {
+    fn step(request: gambit.providers.ChatRequest, shown: bool) -> gambit.providers.Turn fails { gambit.providers.ChatError } {
+        let size = size_of(request)
+        notes.with { mut all => all.push(size) }
+        gambit.providers.Turn { message: written("note"), usage: gambit.providers.Usage {}, finish_reason: .None, model: .None, reasoning: "" }
+    }
+    fn window(id: str) -> u64 {
+        let _ = bump(windows)
+        0
+    }
+}
+
+test "a model for summaries whose window nobody knows gets no more than before, and is asked about only for a note" {
+    for (pairs, block, is_written) in [(60u64, false, true), (60u64, true, false), (1u64, false, false)] {
+        let (windows, notes): (std.sync.Atomic<u64>, std.sync.Mutex<Vec<u64>>) = (std.sync.Atomic.new(0u64), std.sync.Mutex.new([]))
+        provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Stdio.Capture, Outside.Nothing, Frontend.Thrifty, Model.Unknown(windows, notes) } {
+            let base = with_plugin(if block { "plugin.on('PreCompact', function(event) return { block = 'Not now.' } end)" } else { "plugin.on('PreCompact', function(event) return 'Keep the numbers.' end)" })
+            let done = compact_now(AgentConfig { window: 30_000, compaction_model: .Some("custom:c"), ..base }, .None, talk(pairs), "")
+            assert done.done == is_written && done.held_back.is_some() == block
+        }
+        let sizes = std.sync.Mutex.into_inner(move notes)
+        assert sizes.len() == (if is_written { 1 } else { 0 }) && (windows.load(.Relaxed) > 0) == is_written
+        assert sizes.all { size => size < 30_000 }
+    }
+}
